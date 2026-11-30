@@ -529,6 +529,8 @@ class BenchmarkProfileSpec:
     env: dict[str, str] = field(default_factory=dict)
     guidellm: GuidellmBenchmarkSpec = field(default_factory=GuidellmBenchmarkSpec)
     aiperf: AiperfBenchmarkSpec = field(default_factory=AiperfBenchmarkSpec)
+    # AgentX uses the same CLI/export contract, in an isolated Python environment.
+    agentx: AiperfBenchmarkSpec = field(default_factory=AiperfBenchmarkSpec)
     inference_perf: InferencePerfBenchmarkSpec = field(
         default_factory=InferencePerfBenchmarkSpec
     )

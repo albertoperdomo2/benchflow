@@ -1,0 +1,23 @@
+apiVersion: benchflow.io/v1alpha1
+kind: BenchmarkProfile
+metadata:
+  name: agentx
+spec:
+  tool: agentx
+  agentx:
+    # Official agentx-harness==1.0.14 preset, executed by the agentx CLI.
+    # The preset supplies prefix priming, 10 warmup requests per lane,
+    # recorded think times, ignore_eos, and first-turn prefix cache busting.
+    scenario: agentx
+    public_dataset: semianalysis_cc_traces_weka_062126
+    endpoint_type: chat
+    endpoint_path: /v1/chat/completions
+    streaming: true
+    benchmark_duration: 3600
+    random_seed: 42
+    trajectory_start_min_ratio: 0.25
+    trajectory_start_max_ratio: 0.75
+    concurrency: 32
+    ui: simple
+    # Wall-clock limit includes corpus preparation, warmup, and profiling.
+    max_seconds: 10800

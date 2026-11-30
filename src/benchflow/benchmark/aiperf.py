@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import html
 import re
+import signal
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -136,8 +137,12 @@ def _configure_aiperf_runtime() -> dict[str, str]:
 
 
 def _aiperf_spec(plan: ResolvedRunPlan) -> AiperfBenchmarkSpec:
+    if plan.benchmark.tool == "agentx":
+        return plan.benchmark.agentx
     if plan.benchmark.tool != "aiperf":
-        raise ValidationError("AIPerf benchmark runner requires tool: aiperf")
+        raise ValidationError(
+            "AIPerf-compatible runner requires tool: aiperf or agentx"
+        )
     return plan.benchmark.aiperf
 
 
@@ -209,24 +214,54 @@ def _artifact_dir(output_dir: Path | None) -> Path:
     return path
 
 
-def _run_subprocess(argv: list[str], *, env: dict[str, str]) -> None:
+def _run_subprocess(
+    argv: list[str], *, env: dict[str, str], timeout: int | None = None
+) -> None:
     # Public dataset loaders currently cache downloads beneath a relative
     # .cache directory. Remote benchmark containers do not have a writable
     # default working directory, so give AIPerf a private writable workspace.
     # Keep it separate from the artifact directory to avoid uploading cached
     # dataset contents to MLflow.
     with tempfile.TemporaryDirectory(prefix="benchflow-aiperf-work-") as work_dir:
-        completed = subprocess.run(
-            argv,
-            env=env,
-            text=True,
-            check=False,
-            cwd=work_dir,
-        )
-    if completed.returncode != 0:
-        raise CommandError(
-            f"{' '.join(argv)} exited with status {completed.returncode}"
-        )
+        if timeout is None:
+            return_code = subprocess.run(
+                argv,
+                env=env,
+                text=True,
+                check=False,
+                cwd=work_dir,
+            ).returncode
+        else:
+            # AgentX starts worker processes. Stop the whole group when its
+            # wall-clock budget expires or a local user interrupts the run.
+            with subprocess.Popen(
+                argv,
+                env=env,
+                text=True,
+                cwd=work_dir,
+                start_new_session=True,
+            ) as process:
+                try:
+                    return_code = process.wait(timeout=timeout)
+                except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                        process.wait(timeout=10)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        pass
+                    finally:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
+                    raise CommandError(
+                        f"{argv[0]} exceeded max_seconds={timeout}"
+                    ) from exc
+    if return_code != 0:
+        raise CommandError(f"{' '.join(argv)} exited with status {return_code}")
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -274,11 +309,9 @@ def _log_summary_metrics(summary: dict[str, Any]) -> None:
         "total_output_tokens",
         "total_token_throughput",
     ):
-        value = summary.get(counter_key)
-        try:
-            mlflow.log_metric(counter_key, float(value))
-        except (TypeError, ValueError):
-            continue
+        value = _nested_metric_value(summary, counter_key)
+        if value is not None:
+            mlflow.log_metric(counter_key, value)
 
 
 def _log_artifacts(artifact_dir: Path) -> None:
@@ -295,9 +328,32 @@ def _summary_path(artifact_dir: Path) -> Path:
     path = artifact_dir / "profile_export_aiperf.json"
     if not path.exists():
         raise BenchmarkRunFailed(
-            f"AIPerf benchmark did not produce {path.name} in {artifact_dir}"
+            f"Benchmark did not produce {path.name} in {artifact_dir}"
         )
     return path
+
+
+def _validate_agentx_summary(summary: dict[str, Any], *, enable_mlflow: bool) -> None:
+    metadata = summary.get("metadata") or {}
+    valid = metadata.get("submission_valid")
+    reasons = metadata.get("submission_invalid_reasons") or []
+    if enable_mlflow:
+        mlflow.set_tags(
+            {
+                "agentx.submission_valid": str(valid).lower()
+                if isinstance(valid, bool)
+                else "unknown",
+                "agentx.submission_invalid_reasons": json.dumps(reasons),
+            }
+        )
+    if valid is not True:
+        raise BenchmarkRunFailed(
+            "AgentX workload validation did not pass: "
+            + (
+                ", ".join(str(reason) for reason in reasons)
+                or "metadata.submission_valid is not true"
+            )
+        )
 
 
 def _build_command(
@@ -315,13 +371,15 @@ def _build_command(
     )
     args.setdefault("tokenizer", plan.model.name)
     command = [
-        "aiperf",
+        plan.benchmark.tool,
         "profile",
         "--model",
         plan.model.name,
         "--url",
         target,
-        "--artifact-dir",
+        "--output-artifact-dir"
+        if plan.benchmark.tool == "agentx"
+        else "--artifact-dir",
         str(artifact_dir),
         "--ui",
         ui,
@@ -346,7 +404,7 @@ def _build_command(
 
 
 def _write_command_artifact(artifact_dir: Path, command: list[str]) -> Path:
-    command_path = artifact_dir / "aiperf-command.txt"
+    command_path = artifact_dir / f"{command[0]}-command.txt"
     command_path.write_text(f"{shlex.join(command)}\n", encoding="utf-8")
     return command_path
 
@@ -362,7 +420,9 @@ def run_benchmark(
     extra_tags: dict[str, str] | None = None,
     on_load_generator_launch: Callable[[], None] | None = None,
 ) -> tuple[str, str, str]:
-    require_command("aiperf")
+    tool = plan.benchmark.tool
+    label = "AgentX" if tool == "agentx" else "AIPerf"
+    require_command(tool)
     aiperf = _aiperf_spec(plan)
     benchmark_target = target or plan.deployment.target.base_url
     artifact_dir = _artifact_dir(output_dir)
@@ -398,12 +458,12 @@ def run_benchmark(
         tags.update(extra_tags)
     tags.setdefault("accelerator", resolved_accelerator(plan))
     tags.setdefault("version", benchmark_version_from_plan(plan))
-    tags.setdefault("benchmark_tool", "aiperf")
+    tags["benchmark_tool"] = tool
 
-    step(f"Preparing AIPerf benchmark run for {plan.model.name}")
+    step(f"Preparing {label} benchmark run for {plan.model.name}")
     detail(f"Target: {benchmark_target}")
     if public_dataset:
-        detail(f"AIPerf public dataset: {public_dataset}")
+        detail(f"{label} public dataset: {public_dataset}")
     elif aiperf.dataset_url:
         detail(f"Dataset: {dataset_path}")
     else:
@@ -428,7 +488,7 @@ def run_benchmark(
                 run_id = run.info.run_id
                 if mlflow_run_id:
                     mlflow.set_tags(tags)
-                mlflow.log_param("benchmark_tool", "aiperf")
+                mlflow.log_param("benchmark_tool", tool)
                 mlflow.log_param("backend_type", "openai_http")
                 if public_dataset:
                     mlflow.log_param("public_dataset", public_dataset)
@@ -452,17 +512,36 @@ def run_benchmark(
                 mlflow.log_param("version", benchmark_version_from_plan(plan))
                 if on_load_generator_launch is not None:
                     on_load_generator_launch()
-                _run_subprocess(command, env=benchmark_env)
-                summary = _load_json(_summary_path(artifact_dir))
-                _log_summary_metrics(summary)
-                _log_artifacts(artifact_dir)
+                try:
+                    _run_subprocess(
+                        command,
+                        env=benchmark_env,
+                        **({"timeout": aiperf.max_seconds} if tool == "agentx" else {}),
+                    )
+                    summary = _load_json(_summary_path(artifact_dir))
+                    _log_summary_metrics(summary)
+                    if tool == "agentx":
+                        _validate_agentx_summary(summary, enable_mlflow=True)
+                finally:
+                    # Include the harness' diagnostics even when it exits nonzero
+                    # or marks the workload invalid.
+                    _log_artifacts(artifact_dir)
         else:
             if on_load_generator_launch is not None:
                 on_load_generator_launch()
-            _run_subprocess(command, env=benchmark_env)
-            _summary_path(artifact_dir)
+            _run_subprocess(
+                command,
+                env=benchmark_env,
+                **({"timeout": aiperf.max_seconds} if tool == "agentx" else {}),
+            )
+            summary_path = _summary_path(artifact_dir)
+            if tool == "agentx":
+                _validate_agentx_summary(_load_json(summary_path), enable_mlflow=False)
     except Exception as exc:  # noqa: BLE001
         end_time = _iso8601_now()
+        if tool == "agentx":
+            remove_artifact_dir = False
+            detail(f"AgentX failure artifacts: {artifact_dir}")
         raise BenchmarkRunFailed(
             str(exc),
             run_id=run_id,
@@ -475,7 +554,7 @@ def run_benchmark(
 
     end_time = _iso8601_now()
     success(
-        f"AIPerf benchmark completed for {plan.model.name} "
+        f"{label} benchmark completed for {plan.model.name} "
         f"({'MLflow run ' + run_id if run_id else 'local output'})"
     )
     return run_id, start_time, end_time

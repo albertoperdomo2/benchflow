@@ -56,23 +56,24 @@ def _constraint_summary(benchmark_args: dict[str, object]) -> str:
 
 
 def _log_benchmark_details(plan: ResolvedRunPlan) -> None:
-    if plan.benchmark.tool == "aiperf":
-        aiperf = plan.benchmark.aiperf
+    if plan.benchmark.tool in {"aiperf", "agentx"}:
+        label = "AgentX" if plan.benchmark.tool == "agentx" else "AIPerf"
+        aiperf = getattr(plan.benchmark, plan.benchmark.tool)
         public_dataset = str(aiperf.args.get("public_dataset", "") or "").strip()
         if public_dataset:
-            detail(f"AIPerf public dataset: {public_dataset}")
+            detail(f"{label} public dataset: {public_dataset}")
         else:
             detail(
-                f"AIPerf dataset: {aiperf.dataset_name or aiperf.dataset_url} "
+                f"{label} dataset: {aiperf.dataset_name or aiperf.dataset_url} "
                 f"({aiperf.args.get('dataset_type', '')})"
             )
         detail(
-            "AIPerf endpoint: "
+            f"{label} endpoint: "
             f"{aiperf.args.get('endpoint_type', '')} "
             f"{aiperf.args.get('endpoint_path') or plan.deployment.target.path}"
         )
         detail(
-            "AIPerf mode: "
+            f"{label} mode: "
             f"streaming={bool(aiperf.args.get('streaming'))}, "
             f"fixed_schedule={bool(aiperf.args.get('fixed_schedule'))}"
         )

@@ -1226,10 +1226,10 @@ def collect_artifacts(
             json.dumps(guidellm_data, separators=(",", ":"))
             if plan.benchmark.tool == "guidellm"
             else (
-                plan.benchmark.aiperf.args.get("public_dataset")
-                or plan.benchmark.aiperf.dataset_name
-                or plan.benchmark.aiperf.dataset_url
-                if plan.benchmark.tool == "aiperf"
+                getattr(plan.benchmark, plan.benchmark.tool).args.get("public_dataset")
+                or getattr(plan.benchmark, plan.benchmark.tool).dataset_name
+                or getattr(plan.benchmark, plan.benchmark.tool).dataset_url
+                if plan.benchmark.tool in {"aiperf", "agentx"}
                 else json.dumps(
                     plan.benchmark.inference_perf.config.get("data") or {},
                     separators=(",", ":"),

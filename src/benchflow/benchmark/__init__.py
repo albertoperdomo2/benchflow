@@ -49,7 +49,11 @@ def _detect_mlflow_report_tool(
             detected.add("forge")
             continue
         if any(path.endswith("profile_export_aiperf.json") for path in artifact_paths):
-            detected.add("aiperf")
+            detected.add(
+                "agentx"
+                if run.data.tags.get("benchmark_tool") == "agentx"
+                else "aiperf"
+            )
         if inference_perf_backend.is_inference_perf_artifact_paths(artifact_paths):
             detected.add("inference-perf")
         if any(
@@ -86,7 +90,7 @@ def run_benchmark(
             extra_tags=extra_tags,
             on_load_generator_launch=on_load_generator_launch,
         )
-    if plan.benchmark.tool == "aiperf":
+    if plan.benchmark.tool in {"aiperf", "agentx"}:
         return aiperf_backend.run_benchmark(
             plan=plan,
             target=target,
@@ -150,7 +154,7 @@ def generate_report(
             )
         )
     )
-    if tool == "aiperf":
+    if tool in {"aiperf", "agentx"}:
         if forge_workload:
             raise ValidationError(
                 "--forge-workload is only supported for Forge MLflow runs"

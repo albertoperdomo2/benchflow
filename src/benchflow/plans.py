@@ -1080,16 +1080,23 @@ def resolve_run_plan(
         options["enable_auth"] = overrides.rhoai.enable_auth
 
     benchmark = deepcopy(benchmark_profile.spec)
+    if benchmark.tool == "agentx":
+        for field_name in ("rates", "max_requests", "request_type"):
+            if getattr(overrides.benchmark, field_name) is not None:
+                raise ValidationError(
+                    f"benchmark.{field_name} is not supported for agentx; "
+                    "use its closed-loop chat replay profile"
+                )
     if overrides.benchmark.concurrency is not None:
         concurrency = _scalar_override(
             overrides.benchmark.concurrency,
             "spec.overrides.benchmark.concurrency",
         )
-        if benchmark.tool != "aiperf":
+        if benchmark.tool not in {"aiperf", "agentx"}:
             raise ValidationError(
-                "benchmark.concurrency is currently supported only for aiperf"
+                "benchmark.concurrency is currently supported only for aiperf and agentx"
             )
-        benchmark.aiperf.args["concurrency"] = int(concurrency)
+        getattr(benchmark, benchmark.tool).args["concurrency"] = int(concurrency)
     if overrides.benchmark.rates is not None:
         if benchmark.tool == "guidellm":
             _set_guidellm_load_values(
@@ -1102,8 +1109,10 @@ def resolve_run_plan(
                 "define load.stages in the benchmark profile"
             )
     if overrides.benchmark.max_seconds is not None:
-        if benchmark.tool == "aiperf":
-            benchmark.aiperf.max_seconds = overrides.benchmark.max_seconds
+        if benchmark.tool in {"aiperf", "agentx"}:
+            getattr(
+                benchmark, benchmark.tool
+            ).max_seconds = overrides.benchmark.max_seconds
         elif benchmark.tool == "guidellm":
             _set_guidellm_constraint(
                 benchmark.guidellm.args,

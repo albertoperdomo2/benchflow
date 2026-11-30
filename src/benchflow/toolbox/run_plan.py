@@ -19,10 +19,10 @@ def resolve_run_plan_stages(
     stage_cleanup_path,
     verify_completions_path,
 ) -> None:
-    if plan.benchmark.tool not in {"guidellm", "aiperf", "inference-perf"}:
+    if plan.benchmark.tool not in {"guidellm", "aiperf", "agentx", "inference-perf"}:
         raise ValidationError(
             "unsupported benchmark tool: "
-            f"{plan.benchmark.tool}; supported tools are guidellm, aiperf, and inference-perf"
+            f"{plan.benchmark.tool}; supported tools are guidellm, aiperf, agentx, and inference-perf"
         )
     step(
         f"Resolved RunPlan for {plan.metadata.name} "

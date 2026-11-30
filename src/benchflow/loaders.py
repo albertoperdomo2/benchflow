@@ -1017,12 +1017,14 @@ def _guidellm_pre_warmup_from_dict(raw: Any) -> GuidellmPreWarmupSpec:
     return GuidellmPreWarmupSpec(enabled=enabled, args=args)
 
 
-def _aiperf_benchmark_from_dict(raw: dict[str, Any]) -> AiperfBenchmarkSpec:
+def _aiperf_benchmark_from_dict(
+    raw: dict[str, Any], *, tool: str = "aiperf"
+) -> AiperfBenchmarkSpec:
     args: dict[str, Any] = {}
     for key, value in raw.items():
         if key in _AIPERF_RESERVED_FIELDS:
             continue
-        field_name = f"spec.aiperf.{key}"
+        field_name = f"spec.{tool}.{key}"
         if key in {
             "endpoint_type",
             "endpoint_path",
@@ -1057,35 +1059,35 @@ def _aiperf_benchmark_from_dict(raw: dict[str, Any]) -> AiperfBenchmarkSpec:
         if not str(args.get(field_name, "") or "").strip()
     ]
     if missing:
-        joined = ", ".join(f"spec.aiperf.{field_name}" for field_name in missing)
-        raise ValidationError(f"aiperf benchmark profile is missing {joined}")
+        joined = ", ".join(f"spec.{tool}.{field_name}" for field_name in missing)
+        raise ValidationError(f"{tool} benchmark profile is missing {joined}")
     if public_dataset:
         if dataset_url:
             raise ValidationError(
-                "spec.aiperf.public_dataset cannot be combined with spec.aiperf.dataset_url"
+                f"spec.{tool}.public_dataset cannot be combined with spec.{tool}.dataset_url"
             )
         if dataset_type:
             raise ValidationError(
-                "spec.aiperf.public_dataset cannot be combined with spec.aiperf.dataset_type"
+                f"spec.{tool}.public_dataset cannot be combined with spec.{tool}.dataset_type"
             )
         if raw.get("dataset_cap") is not None:
             raise ValidationError(
-                "spec.aiperf.dataset_cap is not supported with spec.aiperf.public_dataset"
+                f"spec.{tool}.dataset_cap is not supported with spec.{tool}.public_dataset"
             )
     else:
         required_dataset_fields = []
         if dataset_type and not dataset_url:
-            required_dataset_fields.append("spec.aiperf.dataset_url")
+            required_dataset_fields.append(f"spec.{tool}.dataset_url")
         if dataset_url and not dataset_type:
-            required_dataset_fields.append("spec.aiperf.dataset_type")
+            required_dataset_fields.append(f"spec.{tool}.dataset_type")
         if required_dataset_fields:
             raise ValidationError(
-                "aiperf benchmark profile is missing "
+                f"{tool} benchmark profile is missing "
                 + ", ".join(required_dataset_fields)
             )
         if raw.get("dataset_cap") is not None and not dataset_url:
             raise ValidationError(
-                "spec.aiperf.dataset_cap requires spec.aiperf.dataset_url"
+                f"spec.{tool}.dataset_cap requires spec.{tool}.dataset_url"
             )
 
     return AiperfBenchmarkSpec(
@@ -1093,10 +1095,35 @@ def _aiperf_benchmark_from_dict(raw: dict[str, Any]) -> AiperfBenchmarkSpec:
         dataset_url=dataset_url,
         dataset_name=str(raw.get("dataset_name", "") or "").strip(),
         dataset_cap=_optional_positive_int(
-            raw.get("dataset_cap"), "spec.aiperf.dataset_cap"
+            raw.get("dataset_cap"), f"spec.{tool}.dataset_cap"
         ),
         max_seconds=int(raw.get("max_seconds", 7200)),
     )
+
+
+def _agentx_benchmark_from_dict(raw: dict[str, Any]) -> AiperfBenchmarkSpec:
+    """Use the official AgentX scenario and public corpus, without local slicing."""
+    if any(
+        raw.get(key) is not None
+        for key in ("dataset_url", "dataset_type", "dataset_cap", "dataset_name")
+    ):
+        raise ValidationError(
+            "spec.agentx requires public_dataset; local datasets and dataset caps are unsupported"
+        )
+    args = {"scenario": "agentx", "endpoint_type": "chat", "streaming": True, **raw}
+    if args["scenario"] != "agentx":
+        raise ValidationError("spec.agentx.scenario must be agentx")
+    if args.get("public_dataset") not in {
+        "semianalysis_cc_traces_weka_062126",
+        "semianalysis_cc_traces_weka_062126_256k",
+    }:
+        raise ValidationError(
+            "spec.agentx.public_dataset must select an official AgentX corpus"
+        )
+    args.setdefault("max_seconds", 10800)
+    spec = _aiperf_benchmark_from_dict(args, tool="agentx")
+    spec.max_seconds = _positive_int(args["max_seconds"], "spec.agentx.max_seconds")
+    return spec
 
 
 def _inference_perf_benchmark_from_dict(
@@ -1115,10 +1142,10 @@ def _inference_perf_benchmark_from_dict(
 
 def _benchmark_profile_spec_from_dict(raw: dict[str, Any]) -> BenchmarkProfileSpec:
     tool = str(raw.get("tool", "guidellm") or "guidellm").strip()
-    if tool not in {"guidellm", "aiperf", "inference-perf"}:
+    if tool not in {"guidellm", "aiperf", "agentx", "inference-perf"}:
         raise ValidationError(
             "unsupported benchmark tool: "
-            f"{tool}; supported tools are guidellm, aiperf, and inference-perf"
+            f"{tool}; supported tools are guidellm, aiperf, agentx, and inference-perf"
         )
     env = {str(key): str(value) for key, value in (raw.get("env") or {}).items()}
     guidellm_raw = raw.get("guidellm")
@@ -1137,6 +1164,10 @@ def _benchmark_profile_spec_from_dict(raw: dict[str, Any]) -> BenchmarkProfileSp
     if not isinstance(aiperf_raw, dict):
         raise ValidationError("spec.aiperf must be a mapping")
 
+    agentx_raw = raw.get("agentx")
+    if tool == "agentx" and not isinstance(agentx_raw, dict):
+        raise ValidationError("spec.agentx must be a mapping when spec.tool is agentx")
+
     inference_perf_raw = raw.get("inference_perf")
     if tool == "inference-perf" and inference_perf_raw is None:
         raise ValidationError(
@@ -1153,6 +1184,9 @@ def _benchmark_profile_spec_from_dict(raw: dict[str, Any]) -> BenchmarkProfileSp
         guidellm=_guidellm_benchmark_from_dict(guidellm_raw),
         aiperf=_aiperf_benchmark_from_dict(aiperf_raw)
         if tool == "aiperf"
+        else AiperfBenchmarkSpec(),
+        agentx=_agentx_benchmark_from_dict(agentx_raw)
+        if tool == "agentx"
         else AiperfBenchmarkSpec(),
         inference_perf=(
             _inference_perf_benchmark_from_dict(
@@ -1234,14 +1268,29 @@ def _resolved_benchmark_profile_spec_from_dict(
     raw: dict[str, Any],
 ) -> BenchmarkProfileSpec:
     tool = str(raw.get("tool", "guidellm") or "guidellm").strip()
-    if tool not in {"guidellm", "aiperf", "inference-perf"}:
+    if tool not in {"guidellm", "aiperf", "agentx", "inference-perf"}:
         raise ValidationError(
             "unsupported benchmark tool: "
-            f"{tool}; supported tools are guidellm, aiperf, and inference-perf"
+            f"{tool}; supported tools are guidellm, aiperf, agentx, and inference-perf"
         )
     env = {str(key): str(value) for key, value in (raw.get("env") or {}).items()}
     guidellm_raw = raw.get("guidellm") or {}
     aiperf_raw = raw.get("aiperf") or {}
+    agentx_raw = raw.get("agentx") or {}
+    if not isinstance(agentx_raw, dict):
+        raise ValidationError("benchmark.agentx must be a mapping")
+    if tool == "agentx" and "args" in agentx_raw:
+        agentx_args = agentx_raw["args"]
+        if not isinstance(agentx_args, dict):
+            raise ValidationError("benchmark.agentx.args must be a mapping")
+        agentx_raw = {
+            **{
+                key: value
+                for key, value in agentx_raw.items()
+                if key != "args" and value not in (None, "")
+            },
+            **agentx_args,
+        }
     inference_perf_raw = raw.get("inference_perf") or {}
     if not isinstance(guidellm_raw, dict):
         raise ValidationError("benchmark.guidellm must be a mapping")
@@ -1255,6 +1304,9 @@ def _resolved_benchmark_profile_spec_from_dict(
         guidellm=_resolved_guidellm_benchmark_from_dict(guidellm_raw),
         aiperf=_resolved_aiperf_benchmark_from_dict(aiperf_raw)
         if tool == "aiperf"
+        else AiperfBenchmarkSpec(),
+        agentx=_agentx_benchmark_from_dict(agentx_raw)
+        if tool == "agentx"
         else AiperfBenchmarkSpec(),
         inference_perf=(
             _resolved_inference_perf_benchmark_from_dict(
@@ -1563,9 +1615,9 @@ def list_profile_entries(profiles_dir: Path) -> list[ProfileIndexEntry]:
         elif kind == "BenchmarkProfile":
             tool = str(spec.get("tool", "guidellm") or "guidellm")
             guidellm = spec.get("guidellm") or {}
-            aiperf = spec.get("aiperf") or {}
+            aiperf = spec.get(tool) or {}
             details = {"tool": tool}
-            if tool == "aiperf":
+            if tool in {"aiperf", "agentx"}:
                 details["endpoint_type"] = str(aiperf.get("endpoint_type", ""))
                 details["dataset_type"] = str(aiperf.get("dataset_type", ""))
             elif tool == "inference-perf":

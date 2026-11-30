@@ -58,7 +58,8 @@ RUN if [ "${GUIDELLM_IMAGE_REPOSITORY}:${GUIDELLM_IMAGE_TAG}" = \
         "from importlib.metadata import version; actual = version('guidellm'); assert actual == '0.7.3', f'GuideLLM contract mismatch: expected 0.7.3, found {actual}'"; \
     fi
 
-# AIPerf and Inference Perf require incompatible exact Transformers versions.
+# AgentX ships the aiperf module; AIPerf and Inference Perf also require
+# incompatible exact Transformers versions.
 # BenchFlow only invokes their CLIs, so keep each tool in its own environment.
 RUN python -m venv /opt/benchflow/venvs/aiperf \
     && /opt/benchflow/venvs/aiperf/bin/pip install --no-cache-dir \
@@ -66,6 +67,13 @@ RUN python -m venv /opt/benchflow/venvs/aiperf \
     && /opt/benchflow/venvs/aiperf/bin/python -c \
         "from importlib.metadata import version; from aiperf.config.flags import CLIConfig; required = {'hf_weka_dataset', 'system_idle_gap_cap_seconds'}; missing = required - set(CLIConfig.model_fields); assert version('aiperf') == '0.12.0' and not missing, f'AIPerf contract mismatch: {sorted(missing)}'" \
     && ln -s /opt/benchflow/venvs/aiperf/bin/aiperf /usr/local/bin/aiperf
+
+RUN python -m venv /opt/benchflow/venvs/agentx \
+    && /opt/benchflow/venvs/agentx/bin/pip install --no-cache-dir \
+        "agentx-harness==1.0.14" \
+    && /opt/benchflow/venvs/agentx/bin/python -c \
+        "from importlib.metadata import version; from aiperf.common.scenario.registry import get_scenario; assert version('agentx-harness') == '1.0.14'; assert get_scenario('agentx').default_benchmark_duration_seconds == 3600" \
+    && ln -s /opt/benchflow/venvs/agentx/bin/agentx /usr/local/bin/agentx
 
 RUN python -m venv /opt/benchflow/venvs/inference-perf \
     && /opt/benchflow/venvs/inference-perf/bin/pip install --no-cache-dir \

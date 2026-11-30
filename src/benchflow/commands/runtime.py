@@ -696,10 +696,10 @@ def cmd_wait_completions(args: argparse.Namespace) -> int:
 
 def cmd_benchmark_run(args: argparse.Namespace) -> int:
     plan = load_runtime_plan(args)
-    if plan.benchmark.tool not in {"guidellm", "aiperf", "inference-perf"}:
+    if plan.benchmark.tool not in {"guidellm", "aiperf", "agentx", "inference-perf"}:
         raise ValidationError(
             "unsupported benchmark tool: "
-            f"{plan.benchmark.tool}; supported tools are guidellm, aiperf, and inference-perf"
+            f"{plan.benchmark.tool}; supported tools are guidellm, aiperf, agentx, and inference-perf"
         )
     output_dir = Path(args.output_dir).resolve() if args.output_dir else None
     benchmark_target, _ = resolve_target_url(plan, target_url=args.target_url)

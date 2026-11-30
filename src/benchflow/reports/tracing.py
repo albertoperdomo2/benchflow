@@ -496,10 +496,12 @@ def _workload_shape(run_plan: dict[str, Any], metadata: dict[str, Any]) -> str:
     benchmark = run_plan.get("benchmark") or {}
     tool = _display_value(benchmark.get("tool"), "benchmark")
 
-    if tool == "aiperf":
-        aiperf = benchmark.get("aiperf") or {}
+    if tool in {"aiperf", "agentx"}:
+        aiperf = benchmark.get(tool) or {}
         args = aiperf.get("args") or {}
         public_dataset = _display_value(args.get("public_dataset"), "")
+        if tool == "agentx" and public_dataset:
+            return f"AgentX traces · {public_dataset}"
         if public_dataset == "weka_hf":
             dataset = _display_value(
                 args.get("hf_weka_dataset")
