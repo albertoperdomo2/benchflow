@@ -439,9 +439,9 @@ def _list_run_artifact_paths(
 
 
 def _benchmark_workspace_artifact_root(relative_path: Path) -> str:
-    if relative_path.parts and relative_path.parts[0] == "pprof":
-        # Keep the diagnostic profile tree intact. Routing capture.json by its
-        # extension would otherwise split one pprof capture across roots.
+    if relative_path.parts and relative_path.parts[0] in {"pprof", "diagnostics"}:
+        # Keep capture metadata, logs and event streams together instead of
+        # splitting one diagnostic capture across artifact roots by extension.
         return "benchmark"
     suffix = relative_path.suffix.lower()
     if suffix == ".log":

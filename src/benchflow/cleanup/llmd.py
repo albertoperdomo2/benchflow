@@ -13,6 +13,7 @@ from ..cluster import (
     run_json_command,
 )
 from ..llmd_layout import uses_recipe_layout
+from ..serving_diagnostics import diagnostics_enabled, gateway_access_log_manifest
 from ..models import ResolvedRunPlan
 from ..storage_offloading import (
     STORAGE_OFFLOADING_TYPE_HOST_PATH,
@@ -392,6 +393,18 @@ def cleanup_llmd(
     existing = {entry.get("name") for entry in helm_releases}
     recipe_layout = _llmd_recipe_layout_from_repo_ref(plan.deployment.repo_ref)
     release_label = f"benchflow.io/release={plan.deployment.release_name}"
+    if diagnostics_enabled(plan):
+        run_command(
+            [
+                kubectl_cmd,
+                "delete",
+                "envoyfilter",
+                gateway_access_log_manifest(plan)["metadata"]["name"],
+                "-n",
+                namespace,
+                "--ignore-not-found=true",
+            ]
+        )
     pprof_resource_name = _epp_pprof_rbac_name(plan.deployment.release_name)
     for kind in ("clusterrolebinding", "clusterrole"):
         run_command(

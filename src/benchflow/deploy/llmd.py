@@ -23,6 +23,11 @@ from ..cluster import (
 )
 from ..llmd_layout import recipe_gateway_name as _llmd_recipe_gateway_name
 from ..llmd_epp import resolve_llmd_epp_identity
+from ..serving_diagnostics import (
+    diagnostics_enabled,
+    epp_node_name,
+    gateway_access_log_manifest,
+)
 from ..models import ResolvedRunPlan, model_storage_relative_path, sanitize_name
 from ..placement import runtime_node_selector, runtime_topology_spread_constraints
 from ..renderers.deployment import render_runtime_pvc_manifests
@@ -1278,6 +1283,22 @@ def _patch_scheduler_values(
     if router_chart:
         router = values.setdefault("router", {})
         epp = router.setdefault("epp", {})
+        node = epp_node_name(plan)
+        if node:
+            required = (
+                epp.setdefault("affinity", {})
+                .setdefault("nodeAffinity", {})
+                .setdefault("requiredDuringSchedulingIgnoredDuringExecution", {})
+            )
+            terms = required.setdefault("nodeSelectorTerms", [{}])
+            for term in terms:
+                term.setdefault("matchExpressions", []).append(
+                    {
+                        "key": "kubernetes.io/hostname",
+                        "operator": "In",
+                        "values": [node],
+                    }
+                )
         flags = epp.get("flags")
         if not isinstance(flags, dict):
             flags = {}
@@ -1395,6 +1416,10 @@ def _patch_scheduler_values(
         )
         return
 
+    if epp_node_name(plan) or diagnostics_enabled(plan):
+        raise CommandError(
+            "EPP placement and request diagnostics require the llm-d router-chart recipe"
+        )
     inference_extension = values.setdefault("inferenceExtension", {})
     if plan.metrics.epp_pprof is not None:
         flags = inference_extension.get("flags")
@@ -2041,6 +2066,13 @@ def _patch_recipe_gateway(plan: ResolvedRunPlan, gateway_dir: Path) -> None:
     # Replace the upstream base-plus-patch composition with the fully rendered
     # release Gateway. Retain only the resources BenchFlow needs to apply.
     kustomization["resources"] = ["gateway.yaml", "configmap.yaml"]
+    if diagnostics_enabled(plan):
+        log_manifest_path = gateway_dir / "benchflow-access-logs.yaml"
+        log_manifest_path.write_text(
+            yaml.safe_dump(gateway_access_log_manifest(plan), sort_keys=False),
+            encoding="utf-8",
+        )
+        kustomization["resources"].append(log_manifest_path.name)
     kustomization.pop("patches", None)
     kustomization_path.write_text(
         yaml.safe_dump(kustomization, sort_keys=False), encoding="utf-8"

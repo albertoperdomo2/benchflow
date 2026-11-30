@@ -17,6 +17,7 @@ from ..contracts import BenchmarkOutcome, ResolvedRunPlan
 from ..cluster import CommandError, require_any_command
 from ..lmcache import lmcache_spec, lmcache_readback_snapshot, verify_lmcache_readback
 from ..profiling import EppPprofCaptureError, EppPprofSession
+from ..serving_diagnostics import ServingDiagnosticsSession, diagnostics_enabled
 from ..remote_jobs import (
     RemoteJobFailed,
     copy_remote_results_directory,
@@ -239,6 +240,13 @@ def run_plan_benchmark(
         cache_kubectl = require_any_command("oc", "kubectl")
         cache_before = lmcache_readback_snapshot(plan, cache_kubectl)
     pprof_session: EppPprofSession | None = None
+    diagnostics_session: ServingDiagnosticsSession | None = None
+    if diagnostics_enabled(plan):
+        if output_dir is None:
+            raise BenchmarkRunFailed(
+                "Serving diagnostics requires a benchmark output directory"
+            )
+        diagnostics_session = ServingDiagnosticsSession(plan, Path(output_dir))
     effective_tags = dict(extra_tags or {})
     if plan.metrics.epp_pprof is not None:
         if output_dir is None:
@@ -257,6 +265,27 @@ def run_plan_benchmark(
                 ),
             }
         )
+
+    def start_captures() -> None:
+        if diagnostics_session is not None:
+            diagnostics_session.start()
+        if pprof_session is not None:
+            pprof_session.start()
+
+    def finish_captures(ended_at: str) -> list[str]:
+        errors: list[str] = []
+        if diagnostics_session is not None:
+            try:
+                diagnostics_session.finish()
+            except CommandError as exc:
+                errors.append(str(exc))
+        if pprof_session is not None:
+            try:
+                pprof_session.finish(ended_at)
+            except EppPprofCaptureError as exc:
+                errors.append(str(exc))
+        return errors
+
     try:
         if execution_name:
             os.environ["EXECUTION_NAME"] = execution_name
@@ -269,18 +298,19 @@ def run_plan_benchmark(
             extra_tags=effective_tags,
             mlflow_run_id=mlflow_run_id,
             on_load_generator_launch=(
-                pprof_session.start if pprof_session is not None else None
+                start_captures
+                if pprof_session is not None or diagnostics_session is not None
+                else None
             ),
         )
     except BenchmarkRunFailed as exc:
-        if pprof_session is not None:
-            try:
-                pprof_session.finish(exc.end_time)
-            except EppPprofCaptureError as capture_exc:
-                detail(
-                    "EPP pprof capture also failed while preserving benchmark failure: "
-                    f"{capture_exc}"
-                )
+        for error in finish_captures(exc.end_time):
+            detail(f"Capture also failed while preserving benchmark failure: {error}")
+        raise
+    except BaseException:
+        # Local interruption must stop the log followers as well as profiling.
+        for error in finish_captures(""):
+            detail(f"Capture stopped after benchmark interruption: {error}")
         raise
     finally:
         if execution_name:
@@ -289,16 +319,14 @@ def run_plan_benchmark(
             else:
                 os.environ["EXECUTION_NAME"] = previous_execution_name
 
-    if pprof_session is not None:
-        try:
-            pprof_session.finish(end_time)
-        except EppPprofCaptureError as exc:
-            raise BenchmarkRunFailed(
-                f"EPP pprof capture requirement failed: {exc}",
-                run_id=run_id,
-                start_time=start_time,
-                end_time=end_time,
-            ) from exc
+    capture_errors = finish_captures(end_time)
+    if capture_errors:
+        raise BenchmarkRunFailed(
+            "Benchmark capture requirement failed: " + "; ".join(capture_errors),
+            run_id=run_id,
+            start_time=start_time,
+            end_time=end_time,
+        )
 
     if cache_before is not None:
         try:
