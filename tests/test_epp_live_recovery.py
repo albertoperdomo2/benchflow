@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import sys
+import shutil
+import subprocess
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -15,6 +17,7 @@ from benchflow.deploy.llmd import _patch_recipe_gateway, _patch_scheduler_values
 from benchflow.loaders import ProfileCatalog, load_experiment, load_run_plan_data
 from benchflow.matrix import resolve_experiment_matrix
 from benchflow.serving_diagnostics import (
+    _watch_command,
     ServingDiagnosticsSession,
     gateway_access_log_manifest,
 )
@@ -72,6 +75,37 @@ def test_five_run_cohort_roundtrip_and_pinned_router_values(plans, tmp_path):
         } in expressions
         assert values["tracing"]["enabled"] == (index != 0)
         assert values["epp"]["flags"]["enable-pprof"] == (index == 4)
+
+
+def test_final_three_preserves_clean_reference_runs_and_serving_configuration(plans):
+    final = resolve_experiment_matrix(
+        load_experiment(
+            ROOT / "experiments/llm-d/epp-tracing/epp-tracing-v1-final-three.yaml"
+        ),
+        ProfileCatalog.load(ROOT / "profiles"),
+    )
+    assert [p.profiles.metrics for p in final] == [
+        "epp-tracing-ten-percent",
+        "epp-tracing-full",
+        "epp-tracing-full-pprof",
+    ]
+    for previous, current in zip(plans[2:], final, strict=True):
+        assert current.profiles.deployment == previous.profiles.deployment
+        assert current.benchmark == previous.benchmark
+        assert current.deployment.runtime == previous.deployment.runtime
+        assert current.deployment.options == previous.deployment.options
+        assert (
+            current.mlflow.tags["comparison_cohort"]
+            == previous.mlflow.tags["comparison_cohort"]
+        )
+        assert (
+            current.mlflow.tags["reference_off_run_id"]
+            == "a6adc07ec4044381b725739674b6b984"
+        )
+        assert (
+            current.mlflow.tags["reference_one_percent_run_id"]
+            == "765e1c4128554736940f70e8ef2d9cf1"
+        )
 
 
 def test_gateway_logging_is_release_scoped_and_in_kustomization(plans, tmp_path):
@@ -183,9 +217,16 @@ elif args[0] == "logs":
         sys.exit(0)
     while True:
         time.sleep(1)
-elif "--watch-only" in args:
-    assert any(arg.startswith("--resource-version=") for arg in args)
-    if args[1] == "pods":
+elif any(arg.startswith("--raw=") for arg in args):
+    from urllib.parse import urlparse, parse_qs
+    url = urlparse(next(arg.split("=", 1)[1] for arg in args if arg.startswith("--raw=")))
+    query = parse_qs(url.query)
+    assert query["watch"] == ["true"]
+    assert query["resourceVersion"] == (["100"] if url.path.endswith("/pods") else ["200"])
+    if os.environ.get("TEST_WATCH_ENDS"):
+        print("watch authentication failed", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if url.path.endswith("/pods"):
         pod = payload["pods"]["items"][0]
         pod["status"]["conditions"][0]["status"] = "False"
         if os.environ.get("TEST_RESTART"):
@@ -251,17 +292,22 @@ def test_full_window_streaming_and_native_readiness_events(fake_oc, tmp_path):
         )
 
 
-@pytest.mark.parametrize("setting", ["TEST_LOG_ENDS", "TEST_RESTART"])
+@pytest.mark.parametrize(
+    "setting", ["TEST_LOG_ENDS", "TEST_RESTART", "TEST_WATCH_ENDS"]
+)
 def test_incomplete_capture_fails_and_keeps_diagnostics(
     fake_oc, tmp_path, monkeypatch, setting
 ):
     monkeypatch.setenv(setting, "1")
     session = ServingDiagnosticsSession(fake_oc, tmp_path / "results")
-    session.start()
-    _wait_for_watch(session)
-    time.sleep(0.1)
-    with pytest.raises(CommandError, match="diagnostics incomplete"):
-        session.finish()
+    if setting in {"TEST_LOG_ENDS", "TEST_WATCH_ENDS"}:
+        with pytest.raises(CommandError, match="diagnostics incomplete"):
+            session.start()
+    else:
+        session.start()
+        _wait_for_watch(session)
+        with pytest.raises(CommandError, match="diagnostics incomplete"):
+            session.finish()
     assert (
         json.loads((session.output_dir / "status.json").read_text())["status"]
         == "incomplete"
@@ -391,3 +437,27 @@ def test_toolbox_starts_and_stops_both_capture_sessions(
         "diagnostics-finish",
         "pprof-finish",
     ]
+
+
+@pytest.mark.parametrize("kind", ["pods", "endpointslices.discovery.k8s.io"])
+def test_native_watch_argv_is_accepted_by_real_client(kind):
+    client = shutil.which("oc") or shutil.which("kubectl")
+    if client is None:
+        pytest.skip("oc/kubectl is not installed")
+    command = _watch_command(client, "benchflow", kind, "12345")
+    # Exercise the actual CLI parser, without using user credentials or a
+    # production API. An unreachable local endpoint must fail after parsing.
+    result = subprocess.run(
+        [
+            *command,
+            "--kubeconfig=/dev/null",
+            "--server=http://127.0.0.1:1",
+            "--request-timeout=1s",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode != 0
+    assert "unknown flag" not in result.stderr
+    assert "--resource-version" not in command

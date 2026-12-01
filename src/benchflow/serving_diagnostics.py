@@ -9,6 +9,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TextIO
+from urllib.parse import quote, urlencode
 
 from .cluster import CommandError, require_any_command, run_json_command
 from .llmd_epp import resolve_llmd_epp_identity
@@ -18,6 +19,24 @@ from .models import ResolvedRunPlan
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _watch_command(
+    kubectl: str, namespace: str, kind: str, resource_version: str
+) -> list[str]:
+    # oc/kubectl get does not expose a --resource-version CLI flag. Use the
+    # native watch endpoint to resume exactly at the initial LIST version.
+    root = "/api/v1" if kind == "pods" else "/apis/discovery.k8s.io/v1"
+    resource = "pods" if kind == "pods" else "endpointslices"
+    query = urlencode(
+        {
+            "watch": "true",
+            "resourceVersion": resource_version,
+            "allowWatchBookmarks": "true",
+        }
+    )
+    path = f"{root}/namespaces/{quote(namespace, safe='')}/{resource}?{query}"
+    return [kubectl, "get", f"--raw={path}", "--request-timeout=0"]
 
 
 def diagnostics_enabled(plan: ResolvedRunPlan) -> bool:
@@ -410,20 +429,20 @@ class ServingDiagnosticsSession:
                     )
                 self._spawn(
                     kind,
-                    [
-                        kubectl,
-                        "get",
-                        kind,
-                        "-n",
-                        namespace,
-                        "--watch-only",
-                        "--output-watch-events",
-                        "-o",
-                        "json",
-                        f"--resource-version={initial['metadata']['resourceVersion']}",
-                    ],
+                    _watch_command(
+                        kubectl, namespace, kind, initial["metadata"]["resourceVersion"]
+                    ),
                     watch=True,
                 )
+            # Catch immediate CLI/authentication failures before spending the
+            # benchmark window on a capture that is already incomplete.
+            self._stopping.wait(0.25)
+            for name, process, _ in self._processes:
+                if process.poll() is not None:
+                    error = (self.output_dir / f"{name}.stderr.log").read_text().strip()
+                    raise CommandError(
+                        f"Diagnostics stream {name} failed at startup: {error or process.returncode}"
+                    )
         except BaseException as exc:
             self._errors.append(str(exc))
             self.finish()
