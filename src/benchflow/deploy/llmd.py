@@ -23,6 +23,7 @@ from ..cluster import (
 )
 from ..llmd_layout import recipe_gateway_name as _llmd_recipe_gateway_name
 from ..llmd_epp import resolve_llmd_epp_identity
+from ..profiling.nsys import enabled as nsys_enabled, instrument as instrument_nsys
 from ..serving_diagnostics import (
     diagnostics_enabled,
     epp_node_name,
@@ -116,7 +117,7 @@ def _apply_pd_proxy_tracing(container: dict[str, Any], plan: ResolvedRunPlan) ->
 
 def _patch_pd_tracing_sources(guide_dir: Path, plan: ResolvedRunPlan) -> None:
     """Patch upstream P/D components when the selected guide references them."""
-    if not tracing_component_enabled(plan, "routing-proxy"):
+    if not tracing_component_enabled(plan, "routing-proxy") and not nsys_enabled(plan):
         return
     for path in guide_dir.rglob("*.yaml"):
         if path.name not in {
@@ -139,6 +140,7 @@ def _patch_pd_tracing_sources(guide_dir: Path, plan: ResolvedRunPlan) -> None:
             command = [str(item) for item in (container.get("command") or [])]
             if command[:2] == ["vllm", "serve"]:
                 _apply_vllm_tracing(container, plan, role=role)
+                instrument_nsys(container, pod_spec, plan)
                 changed = True
         if changed:
             path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
@@ -924,6 +926,8 @@ def _apply_runtime_pod_customizations(
             },
         )
         _upsert_named_item(volumes, _pvc_volume(pvc_mount))
+
+    instrument_nsys(container, pod_spec, plan)
 
 
 def _release_match_labels(release_name: str) -> dict[str, str]:

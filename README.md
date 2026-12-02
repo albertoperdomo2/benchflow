@@ -23,6 +23,11 @@ an opt-in local image builder configured by
 that verifies KV readback, collects metrics, and removes LMCache during final
 cleanup. GPU validation and image qualification are pending.
 
+[Nsight Systems profiling](docs/nsys-profiling.md) can instrument CUDA vLLM
+deployments on all three platforms for GuideLLM diagnostics. BenchFlow supplies
+the CLI and collects raw traces, SQLite exports, summaries, and worker coverage.
+Live GPU qualification is pending.
+
 ## Quickstart
 
 Install the CLI from the repository root:

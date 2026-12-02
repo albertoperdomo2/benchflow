@@ -158,7 +158,9 @@ def _ensure_release_gateway(
 
 
 def _profiling_enabled(plan: ResolvedRunPlan) -> bool:
-    return plan.execution.profiling.enabled
+    return (
+        plan.execution.profiling.enabled and plan.execution.profiling.backend == "torch"
+    )
 
 
 def _apply_runtime_pvc_manifests(plan: ResolvedRunPlan, kubectl_cmd: str) -> None:

@@ -215,6 +215,8 @@ def expand_experiment_matrix(experiment: Experiment) -> list[Experiment]:
                             enabled=experiment.spec.execution.profiling.enabled,
                             call_ranges=experiment.spec.execution.profiling.call_ranges,
                             idle_seconds=experiment.spec.execution.profiling.idle_seconds,
+                            backend=experiment.spec.execution.profiling.backend,
+                            duration_seconds=experiment.spec.execution.profiling.duration_seconds,
                         ),
                     ),
                     target=ExperimentTargetSpec(

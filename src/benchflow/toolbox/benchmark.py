@@ -17,6 +17,7 @@ from ..contracts import BenchmarkOutcome, ResolvedRunPlan
 from ..cluster import CommandError, require_any_command
 from ..lmcache import lmcache_spec, lmcache_readback_snapshot, verify_lmcache_readback
 from ..profiling import EppPprofCaptureError, EppPprofSession
+from ..profiling.nsys import NsysSession, enabled as nsys_enabled
 from ..serving_diagnostics import ServingDiagnosticsSession, diagnostics_enabled
 from ..remote_jobs import (
     RemoteJobFailed,
@@ -248,6 +249,20 @@ def run_plan_benchmark(
             )
         diagnostics_session = ServingDiagnosticsSession(plan, Path(output_dir))
     effective_tags = dict(extra_tags or {})
+    nsys_session: NsysSession | None = None
+    if nsys_enabled(plan):
+        if output_dir is None:
+            raise BenchmarkRunFailed(
+                "Nsight capture requires a benchmark output directory"
+            )
+        nsys_session = NsysSession(plan, Path(output_dir))
+        effective_tags.update(
+            {
+                "profiling_backend": "nsys",
+                "profiling_diagnostic": "true",
+                "nsys_duration_seconds": str(plan.execution.profiling.duration_seconds),
+            }
+        )
     if plan.metrics.epp_pprof is not None:
         if output_dir is None:
             raise BenchmarkRunFailed(
@@ -274,6 +289,11 @@ def run_plan_benchmark(
 
     def finish_captures(ended_at: str) -> list[str]:
         errors: list[str] = []
+        if nsys_session is not None:
+            try:
+                nsys_session.finish(ended_at)
+            except CommandError as exc:
+                errors.append(str(exc))
         if diagnostics_session is not None:
             try:
                 diagnostics_session.finish()
@@ -289,6 +309,8 @@ def run_plan_benchmark(
     try:
         if execution_name:
             os.environ["EXECUTION_NAME"] = execution_name
+        if nsys_session is not None:
+            nsys_session.prepare()
         run_id, start_time, end_time = run_benchmark(
             plan=plan,
             target=target_url,
@@ -297,6 +319,11 @@ def run_plan_benchmark(
             enable_mlflow=enable_mlflow,
             extra_tags=effective_tags,
             mlflow_run_id=mlflow_run_id,
+            **(
+                {"on_measurement_start": nsys_session.start}
+                if nsys_session is not None
+                else {}
+            ),
             on_load_generator_launch=(
                 start_captures
                 if pprof_session is not None or diagnostics_session is not None

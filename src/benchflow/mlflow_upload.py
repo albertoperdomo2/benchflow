@@ -439,7 +439,11 @@ def _list_run_artifact_paths(
 
 
 def _benchmark_workspace_artifact_root(relative_path: Path) -> str:
-    if relative_path.parts and relative_path.parts[0] in {"pprof", "diagnostics"}:
+    if relative_path.parts and relative_path.parts[0] in {
+        "pprof",
+        "diagnostics",
+        "profiling",
+    }:
         # Keep capture metadata, logs and event streams together instead of
         # splitting one diagnostic capture across artifact roots by extension.
         return "benchmark"

@@ -1163,6 +1163,7 @@ def run_benchmark_without_mlflow(
     tp_size: int = 1,
     runtime_args: str = "",
     replicas: int = 1,
+    on_measurement_start: Any = None,
 ) -> str:
     """Run benchmark without MLflow tracking, saving results to specified directory."""
     load_values = _guidellm_load_values(benchmark_args)
@@ -1191,6 +1192,8 @@ def run_benchmark_without_mlflow(
             output_dir=output_dir,
             pre_warmup=pre_warmup,
         )
+        if on_measurement_start is not None:
+            on_measurement_start()
         logger.info(f"Running {len(load_values)} separate benchmark commands")
 
         for load_value in load_values:
@@ -1242,6 +1245,8 @@ def run_benchmark_without_mlflow(
         pre_warmup=pre_warmup,
     )
 
+    if on_measurement_start is not None:
+        on_measurement_start()
     json_path, console_log_path, benchmarks = _run_and_process_benchmark(
         target=target,
         model=model,
@@ -1277,6 +1282,7 @@ def run_benchmark_with_mlflow(
     prefill_replicas: str = "N/A",
     decode_replicas: str = "N/A",
     output_dir: str | None = None,
+    on_measurement_start: Any = None,
 ) -> str:
     configure_mlflow_tracking(mlflow_tracking_uri)
 
@@ -1410,6 +1416,8 @@ def run_benchmark_with_mlflow(
                     mlflow.log_artifact(warmup_console_log, "warmup")
                     logger.info("Logged pre-warmup console output")
 
+            if on_measurement_start is not None:
+                on_measurement_start()
             # Multi-turn mode: loop over concurrencies and run separate commands
             if multiturn_mode:
                 if not load_values:

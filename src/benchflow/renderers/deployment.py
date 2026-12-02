@@ -14,6 +14,8 @@ from ..placement import (
     runtime_node_selector,
     runtime_topology_spread_constraints,
 )
+from ..profiling.nsys import instrument as instrument_nsys
+from ..profiling.nsys import validate as validate_nsys
 from ..rhoai_mooncake import (
     mooncake_configmap_name,
     rhoai_mooncake_model_env,
@@ -121,6 +123,9 @@ def _runtime_affinity(plan: ResolvedRunPlan) -> dict[str, Any]:
 
 def _validate_rhoai_profiling(plan: ResolvedRunPlan) -> None:
     if not plan.execution.profiling.enabled:
+        return
+    if plan.execution.profiling.backend == "nsys":
+        validate_nsys(plan)
         return
     if plan.deployment.platform != "rhoai":
         raise ValidationError(
@@ -576,7 +581,8 @@ def _rhoai_llminferenceservice_template_context(
         ),
         "precise_prefix_cache_enabled": plan.deployment.mode == "precise-prefix-cache",
         "precise_prefix_cache_tokenizer_model_path": (_rhoai_tokenizer_model_path()),
-        "profiling_enabled": plan.execution.profiling.enabled,
+        "profiling_enabled": plan.execution.profiling.enabled
+        and plan.execution.profiling.backend == "torch",
         "profiler_call_ranges": plan.execution.profiling.call_ranges,
         "profiler_idle_seconds": plan.execution.profiling.idle_seconds,
         "profiler_configmap_name": rhoai_profiler_configmap_name(plan),
@@ -614,7 +620,8 @@ def _rhoai_inferenceservice_template_context(plan: ResolvedRunPlan) -> dict[str,
         "runtime_pvc_volumes": _runtime_pvc_volumes(plan),
         "model_storage_pvc_name": plan.deployment.model_storage.pvc_name,
         "model_storage_mount_path": plan.deployment.model_storage.mount_path,
-        "profiling_enabled": plan.execution.profiling.enabled,
+        "profiling_enabled": plan.execution.profiling.enabled
+        and plan.execution.profiling.backend == "torch",
         "profiler_call_ranges": plan.execution.profiling.call_ranges,
         "profiler_idle_seconds": plan.execution.profiling.idle_seconds,
         "profiler_configmap_name": rhoai_profiler_configmap_name(plan),
@@ -624,20 +631,26 @@ def _rhoai_inferenceservice_template_context(plan: ResolvedRunPlan) -> dict[str,
 
 def render_rhoai_manifest(plan: ResolvedRunPlan) -> dict[str, Any]:
     if _rhoai_uses_isvc(plan):
-        return render_jinja_yaml_document(
+        manifest = render_jinja_yaml_document(
             "deployment/rhoai/inferenceservice.yaml.j2",
             _rhoai_inferenceservice_template_context(plan),
         )
+        pod_spec = manifest["spec"]["predictor"]
+        instrument_nsys(pod_spec["containers"][0], pod_spec, plan)
+        return manifest
     if plan.deployment.mode not in {
         "distributed-default",
         "approximate-prefix-cache",
         "precise-prefix-cache",
     }:
         raise ValueError(f"unsupported RHOAI deployment mode: {plan.deployment.mode}")
-    return render_jinja_yaml_document(
+    manifest = render_jinja_yaml_document(
         "deployment/rhoai/llminferenceservice.yaml.j2",
         _rhoai_llminferenceservice_template_context(plan),
     )
+    pod_spec = manifest["spec"]["template"]
+    instrument_nsys(pod_spec["containers"][0], pod_spec, plan)
+    return manifest
 
 
 def rhoai_profiler_configmap_name(plan: ResolvedRunPlan) -> str:
@@ -841,6 +854,7 @@ def _rhaiis_raw_vllm_pod_spec(
         pod_spec["serviceAccountName"] = runtime.service_account_name
     if runtime.image_pull_secrets:
         pod_spec["imagePullSecrets"] = list(runtime.image_pull_secrets)
+    instrument_nsys(container_spec, pod_spec, plan)
     return pod_spec
 
 
@@ -1165,7 +1179,10 @@ def write_deployment_assets(
                     yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8"
                 )
                 written.append(target)
-        if plan.execution.profiling.enabled:
+        if (
+            plan.execution.profiling.enabled
+            and plan.execution.profiling.backend == "torch"
+        ):
             profiler_target = output_dir / "vllm-profiler-configmap.yaml"
             profiler_target.write_text(
                 yaml.safe_dump(render_rhoai_profiler_configmap(plan), sort_keys=False),

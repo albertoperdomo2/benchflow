@@ -1068,6 +1068,7 @@ def collect_artifacts(
         include_workload
         and plan.deployment.platform == "rhoai"
         and plan.execution.profiling.enabled
+        and plan.execution.profiling.backend == "torch"
         and model_pod_names
     ):
         for pod_name in sorted(model_pod_names):

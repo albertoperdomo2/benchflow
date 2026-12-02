@@ -78,6 +78,7 @@ def run_benchmark(
     mlflow_run_id: str = "",
     extra_tags: dict[str, str] | None = None,
     on_load_generator_launch: Callable[[], None] | None = None,
+    on_measurement_start: Callable[[], None] | None = None,
 ) -> tuple[str, str, str]:
     if plan.benchmark.tool == "guidellm":
         return guidellm_backend.run_benchmark(
@@ -89,6 +90,11 @@ def run_benchmark(
             mlflow_run_id=mlflow_run_id,
             extra_tags=extra_tags,
             on_load_generator_launch=on_load_generator_launch,
+            **(
+                {"on_measurement_start": on_measurement_start}
+                if on_measurement_start is not None
+                else {}
+            ),
         )
     if plan.benchmark.tool in {"aiperf", "agentx"}:
         return aiperf_backend.run_benchmark(

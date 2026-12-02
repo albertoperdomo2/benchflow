@@ -195,12 +195,28 @@ class ProfilingSpec:
     enabled: bool = False
     call_ranges: str = "100-150"
     idle_seconds: int | None = None
+    backend: str = "torch"
+    duration_seconds: int = 30
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "ProfilingSpec":
         raw = raw or {}
         if not isinstance(raw, dict):
             raise ValidationError("execution.profiling must be a mapping")
+        backend = str(raw.get("backend", "torch")).strip()
+        if backend not in {"torch", "nsys"}:
+            raise ValidationError("execution.profiling.backend must be torch or nsys")
+        duration = raw.get("duration_seconds", 30)
+        if (
+            isinstance(duration, bool)
+            or not isinstance(duration, int)
+            or not 1 <= duration <= 300
+        ):
+            raise ValidationError(
+                "execution.profiling.duration_seconds must be an integer from 1 to 300"
+            )
+        if backend == "nsys" and raw.get("idle_seconds") is not None:
+            raise ValidationError("nsys profiling does not support idle_seconds")
         call_ranges_raw = raw.get("call_ranges")
         if call_ranges_raw is None and "profiling_ranges" in raw:
             call_ranges_raw = raw.get("profiling_ranges")
@@ -232,6 +248,8 @@ class ProfilingSpec:
             enabled=_as_bool(raw.get("enabled"), False),
             call_ranges=call_ranges,
             idle_seconds=idle_seconds,
+            backend=backend,
+            duration_seconds=duration,
         )
 
 

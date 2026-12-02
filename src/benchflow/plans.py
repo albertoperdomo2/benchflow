@@ -172,8 +172,12 @@ def _rhaiis_platform_version(image: str) -> str:
     return f"RHAIIS-{tag}"
 
 
-def _validate_profiling_support(*, platform: str, profiling_enabled: bool) -> None:
+def _validate_profiling_support(
+    *, platform: str, profiling_enabled: bool, backend: str = "torch"
+) -> None:
     if not profiling_enabled:
+        return
+    if backend == "nsys" and platform in {"rhaiis", "llm-d", "rhoai"}:
         return
     if platform != "rhoai":
         raise ValidationError(
@@ -1031,6 +1035,7 @@ def resolve_run_plan(
     _validate_profiling_support(
         platform=deployment_profile.spec.platform,
         profiling_enabled=experiment.spec.execution.profiling.enabled,
+        backend=experiment.spec.execution.profiling.backend,
     )
 
     repo_ref = deployment_profile.spec.repo_ref
@@ -1242,7 +1247,7 @@ def resolve_run_plan(
         tags=tags,
     )
 
-    return ResolvedRunPlan(
+    plan = ResolvedRunPlan(
         api_version="benchflow.io/v1alpha1",
         kind="RunPlan",
         metadata=experiment.metadata,
@@ -1262,3 +1267,7 @@ def resolve_run_plan(
         service_account=experiment.spec.service_account,
         ttl_seconds_after_finished=experiment.spec.ttl_seconds_after_finished,
     )
+    from .profiling.nsys import validate as validate_nsys
+
+    validate_nsys(plan)
+    return plan

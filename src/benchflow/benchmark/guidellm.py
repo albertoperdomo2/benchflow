@@ -114,6 +114,7 @@ def run_benchmark(
     mlflow_run_id: str = "",
     extra_tags: dict[str, str] | None = None,
     on_load_generator_launch: Callable[[], None] | None = None,
+    on_measurement_start: Callable[[], None] | None = None,
 ) -> tuple[str, str, str]:
     module = _load_guidellm_module()
     benchmark_target = target or plan.deployment.target.base_url
@@ -163,6 +164,11 @@ def run_benchmark(
                     model=plan.model.name,
                     benchmark_args=benchmark_args,
                     pre_warmup=guidellm.pre_warmup,
+                    **(
+                        {"on_measurement_start": on_measurement_start}
+                        if on_measurement_start is not None
+                        else {}
+                    ),
                     accelerator=accelerator,
                     experiment_name=plan.mlflow.experiment,
                     mlflow_tracking_uri=mlflow_tracking_uri
@@ -188,6 +194,11 @@ def run_benchmark(
                     model=plan.model.name,
                     benchmark_args=benchmark_args,
                     pre_warmup=guidellm.pre_warmup,
+                    **(
+                        {"on_measurement_start": on_measurement_start}
+                        if on_measurement_start is not None
+                        else {}
+                    ),
                     output_dir=str(output_dir),
                     accelerator=accelerator,
                     version=benchmark_version_from_plan(plan),
