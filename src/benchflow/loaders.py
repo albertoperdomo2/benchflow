@@ -884,10 +884,6 @@ def _rhaiis_raw_vllm_options_from_dict(raw: Any) -> dict[str, Any]:
             + ", ".join(unknown_distributed)
         )
     enabled = _as_bool(distributed_raw.get("enabled"), False)
-    if enabled and not model_path:
-        raise ValidationError(
-            "spec.options.model_path is required for distributed raw-vllm"
-        )
     if distributed_raw or enabled:
         master_port = int(distributed_raw.get("master_port", 29500))
         if not 1 <= master_port <= 65535:

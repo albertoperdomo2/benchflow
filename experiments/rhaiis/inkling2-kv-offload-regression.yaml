@@ -1,0 +1,27 @@
+# Two fresh deployments; HBM-only first, native CPU KV offload second.
+# Needs a BenchFlow image containing distributed raw-vLLM/PVC/GPU accounting support.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: inkling2-kv-offload-regression
+spec:
+  model:
+    name: thinkingmachines/Inkling-2-Small
+  deployment_profile:
+  - inkling2-h100-tp8-hbm
+  - inkling2-h100-tp8-cpu
+  benchmark_profile: inkling2-kv-offload-regression
+  metrics_profile: inkling2-kv-offload-diagnostics
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 2h
+  mlflow:
+    experiment: inkling2-kv-offload-regression
+    tags:
+      accelerator: H100
+      topology: tp8-pp1-dp1-two-nodes-four-gpus-per-node
+      vllm_commit: 1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84
+      model_revision_observed: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+      purpose: native-cpu-kv-offload-regression
+      seed: '42'

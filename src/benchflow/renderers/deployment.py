@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from ..assets import asset_text, render_jinja_text, render_jinja_yaml_document
+from ..gpu_resources import gpu_count_per_pod
 from ..models import ResolvedRunPlan, ValidationError, model_storage_relative_path
 from ..placement import (
     runtime_node_selector,
@@ -203,10 +204,7 @@ def _runtime_resource_requirements(
         "requests": dict(plan.deployment.runtime.resources.requests),
     }
     if include_gpu:
-        gpu_count = str(
-            plan.deployment.runtime.tensor_parallelism
-            * plan.deployment.runtime.pipeline_parallelism
-        )
+        gpu_count = str(gpu_count_per_pod(plan.deployment))
         resources["limits"]["nvidia.com/gpu"] = gpu_count
         resources["requests"]["nvidia.com/gpu"] = gpu_count
     return resources
@@ -926,7 +924,7 @@ def _render_rhaiis_distributed_raw_vllm_manifests(
     model_path = Path(_rhaiis_raw_vllm_model_path(plan))
     if not model_path.is_absolute():
         raise ValidationError("rhaiis raw-vllm options.model_path must be absolute")
-    if not any(
+    if not _rhaiis_raw_vllm_uses_model_pvc(plan) and not any(
         model_path == Path(item.mount_path)
         or model_path.is_relative_to(Path(item.mount_path))
         for item in runtime.host_paths

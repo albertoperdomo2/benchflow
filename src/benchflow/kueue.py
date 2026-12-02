@@ -22,6 +22,7 @@ from .cluster import (
     use_kubeconfig,
 )
 from .contracts import ExecutionSummary, ResolvedRunPlan, ValidationError
+from .gpu_resources import gpu_count_per_pod
 from .loaders import load_run_plan_data
 from .models import sanitize_name
 from .node_exclusive import (
@@ -139,8 +140,7 @@ def requested_gpus(plan: ResolvedRunPlan) -> int:
     if is_inference_sim_image(plan.deployment.runtime.image):
         return 0
     replicas = max(1, int(plan.deployment.runtime.replicas or 1))
-    tensor_parallelism = max(1, int(plan.deployment.runtime.tensor_parallelism or 1))
-    return replicas * tensor_parallelism
+    return replicas * gpu_count_per_pod(plan.deployment)
 
 
 def requested_gpus_for_matrix(plans: list[ResolvedRunPlan]) -> int:

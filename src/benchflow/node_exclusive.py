@@ -16,6 +16,7 @@ from .cluster import (
     use_kubeconfig,
 )
 from .models import ResolvedRunPlan
+from .gpu_resources import gpu_count_per_pod
 from .ui import detail
 
 NODE_EXCLUSIVE_RELEASE_LABEL = "benchflow.io/node-exclusive-release"
@@ -28,7 +29,7 @@ def _lease_name(node: str) -> str:
 
 def _needed(plan: ResolvedRunPlan) -> int:
     runtime = plan.deployment.runtime
-    return runtime.replicas * runtime.tensor_parallelism * runtime.pipeline_parallelism
+    return runtime.replicas * gpu_count_per_pod(plan.deployment)
 
 
 def _node_gpu_count(item: dict) -> int:
