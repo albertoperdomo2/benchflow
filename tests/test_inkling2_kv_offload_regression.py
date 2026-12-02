@@ -1,5 +1,9 @@
 from copy import deepcopy
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -81,6 +85,44 @@ def test_distributed_world_must_fit_the_node_count_and_local_reservation():
     plan.deployment.runtime.resources.limits["nvidia.com/gpu"] = "3"
     with pytest.raises(ValidationError, match="smaller than model parallelism"):
         render_rhaiis_raw_vllm_manifests(plan)
+
+
+@pytest.mark.parametrize("case", [0, 1], ids=["hbm", "cpu"])
+@pytest.mark.parametrize("rank", [0, 1], ids=["leader", "worker"])
+def test_distributed_launch_dispatches_through_serve_cli(tmp_path, case, rank):
+    plan = plans()[case]
+    sts = render_rhaiis_raw_vllm_manifests(plan)[0]
+    container = sts["spec"]["template"]["spec"]["containers"][0]
+    # Execute the rendered shell wrapper with harmless CLI recorders. Stubbing
+    # both entrypoints also keeps a regression from launching a real server.
+    for executable in ("vllm", "python3"):
+        recorder = tmp_path / executable
+        recorder.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "print(json.dumps([pathlib.Path(sys.argv[0]).name, *sys.argv[1:]]))\n"
+        )
+        recorder.chmod(0o755)
+    result = subprocess.run(
+        [*container["command"], *container["args"]],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.defpath}",
+            "HOSTNAME": f"{sts['metadata']['name']}-{rank}",
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    argv = json.loads(result.stdout)
+    assert argv[:2] == ["vllm", "serve"]
+    assert f"--node-rank={rank}" in argv
+    assert ("--headless" in argv) == (rank > 0)
+    assert "--nnodes=2" in argv
+    assert "--tensor-parallel-size=8" in argv
+    assert "--data-parallel-size=1" in argv
+    assert "--served-model-name=thinkingmachines/Inkling-2-Small" in argv
+    assert all(arg in argv for arg in plan.deployment.runtime.vllm_args)
 
 
 def test_existing_distributed_dp_keeps_its_gpu_reservation():

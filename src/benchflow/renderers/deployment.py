@@ -943,8 +943,11 @@ def _render_rhaiis_distributed_raw_vllm_manifests(
     metrics_target = {"benchflow.io/metrics-target": plan.deployment.release_name}
 
     container_spec = _rhaiis_raw_vllm_container(plan)
+    # The serve CLI dispatches --headless to the multi-node worker launcher;
+    # the legacy API-server module starts an API server even with that flag.
     base_argv = [
-        *container_spec.pop("command"),
+        "vllm",
+        "serve",
         *container_spec.pop("args"),
         f"--nnodes={runtime.replicas}",
         f"--master-addr={leader_host}",

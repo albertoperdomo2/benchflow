@@ -63,6 +63,31 @@ class RhaiisDistributedRawVllmTest(unittest.TestCase):
             ["Deployment", "Service", "ServiceMonitor"],
         )
 
+    def test_single_node_tp_preserves_api_server_entrypoint(self) -> None:
+        plan = resolve_experiment_matrix(
+            load_experiment(
+                REPO_ROOT / "experiments/rhaiis/llama-33-70b-release.yaml"
+            ),
+            ProfileCatalog.load(REPO_ROOT / "profiles"),
+        )[0]
+        for tp in (1, 2, 4, 8):
+            with self.subTest(tensor_parallelism=tp):
+                plan.deployment.runtime.tensor_parallelism = tp
+                manifests = render_rhaiis_raw_vllm_manifests(plan)
+                deployment = next(
+                    item for item in manifests if item["kind"] == "Deployment"
+                )
+                container = deployment["spec"]["template"]["spec"]["containers"][0]
+                self.assertEqual(
+                    container["command"],
+                    ["python3", "-m", "vllm.entrypoints.openai.api_server"],
+                )
+                self.assertIn(f"--tensor-parallel-size={tp}", container["args"])
+                self.assertNotIn("--headless", container["args"])
+                self.assertFalse(
+                    any(arg.startswith("--nnodes=") for arg in container["args"])
+                )
+
     def test_kimi_profile_resolves_characterized_topology(self) -> None:
         plan = _kimi_plan()
 
@@ -117,6 +142,7 @@ class RhaiisDistributedRawVllmTest(unittest.TestCase):
         self.assertEqual(container["command"], ["/bin/sh", "-c"])
         self.assertIn("${HOSTNAME##*-}", container["args"][0])
         self.assertIn("--headless", container["args"][0])
+        self.assertEqual(container["args"][2:4], ["vllm", "serve"])
         self.assertIn("--nnodes=4", container["args"])
         self.assertIn("--master-port=29500", container["args"])
         self.assertIn("--model=/models", container["args"])
