@@ -5,16 +5,21 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from benchflow.loaders import ProfileCatalog, load_experiment
 from benchflow.matrix import resolve_experiment_matrix
-from benchflow.rhoai_mooncake import render_rhoai_mooncake_manifests
+from benchflow.rhoai_mooncake import (
+    render_rhoai_mooncake_manifests,
+    rhoai_mooncake_store_sidecar,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -144,6 +149,41 @@ def test_help_validation_accepts_gflags_but_rejects_loaders_and_crashes(
                 check.check_flags("/tmp/mooncake_master", {})
         else:
             check.check_flags("/tmp/mooncake_master", {})
+
+
+def test_image_check_and_nvme_launcher_match_published_client_flags(tmp_path):
+    fixture = json.loads(
+        (ROOT / "tests/fixtures/mooncake-client-0.3.14-flags.json").read_text()
+    )
+    # These flags were recorded from the released executable, independently of
+    # our required set; generating help from FLAGS would conceal this mistake.
+    declared = set(fixture["flags"])
+    check = _helper("check")
+    output = "\n".join(f"-{name} (option)" for name in sorted(declared))
+    with patch.object(
+        check.subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess([], 1, output, ""),
+    ):
+        check.check_flags("/tmp/mooncake_client", {})
+
+    raw = yaml.safe_load(
+        (ROOT / "experiments/rhoai/offloading/mooncake-offloading.yaml").read_text()
+    )
+    raw["spec"]["deployment_profile"] = ["mooncake-nvme"]
+    path = tmp_path / "nvme.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    plan = resolve_experiment_matrix(
+        load_experiment(path), ProfileCatalog.load(ROOT / "profiles")
+    )[0]
+    sidecar = rhoai_mooncake_store_sidecar(plan)
+    used = set(re.findall(r"--([a-z][a-z0-9_]*)=", sidecar["args"][0]))
+    assert used <= declared, f"unsupported mooncake_client flags: {used - declared}"
+    assert "device_names" in used and "device_name" not in used
+    config = json.loads(
+        render_rhoai_mooncake_manifests(plan)[0]["data"]["mooncake_config.json"]
+    )
+    assert "device_name" in config  # vLLM's JSON configuration remains singular.
 
 
 def test_master_discovers_python_and_cuda_variant_paths(tmp_path):

@@ -31,7 +31,7 @@ FLAGS = {
         "master_server_address",
         "metadata_server",
         "protocol",
-        "device_name",
+        "device_names",
         "global_segment_size",
         "local_buffer_size",
         "enable_offload",
@@ -46,7 +46,7 @@ def check_flags(binary: str, environment: dict[str, str]) -> None:
     # gflags commonly exits 1 after printing help. Require the actual flags as
     # well, so loader failures and crashes can never pass as successful help.
     output = result.stdout + result.stderr
-    found = set(re.findall(r"-{1,2}([a-z][a-z0-9_]*)", output))
+    found = set(re.findall(r"(?m)^\s*-{1,2}([a-z][a-z0-9_]*)\s+\(", output))
     missing = sorted(FLAGS[Path(binary).name] - found)
     if result.returncode not in {0, 1} or missing:
         raise RuntimeError(

@@ -407,7 +407,7 @@ def rhoai_mooncake_store_sidecar(plan: ResolvedRunPlan) -> dict[str, Any] | None
             '--master_server_address="$MOONCAKE_MASTER" '
             '--metadata_server="$MOONCAKE_TE_META_DATA_SERVER" '
             '--protocol="$MOONCAKE_PROTOCOL" '
-            '--device_name="$MOONCAKE_DEVICE" '
+            '--device_names="$MOONCAKE_DEVICE" '
             '--global_segment_size="$MOONCAKE_GLOBAL_SEGMENT_SIZE" '
             "--local_buffer_size=0 --enable_offload=true",
         ]
