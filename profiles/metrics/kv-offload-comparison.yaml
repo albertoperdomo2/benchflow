@@ -1,0 +1,22 @@
+# Raw 15-second counters, histograms and resource samples for both connectors.
+# Missing GPU/connector series are unavailable telemetry, never implicit zero.
+apiVersion: benchflow.io/v1alpha1
+kind: MetricsProfile
+metadata:
+  name: kv-offload-comparison
+spec:
+  prometheus_url: https://thanos-querier.openshift-monitoring.svc:9091
+  query_step: 15s
+  query_timeout: 30s
+  verify_tls: false
+  queries:
+    vllm_raw: label_replace({__name__=~"(vllm|kserve_vllm):.*", namespace="$namespace", pod=~"$modelserver_pod_regex"}, "metric", "$1", "__name__", "(.*)")
+    mooncake_master_raw: label_replace({benchflow_release="$release", namespace="$namespace"}, "metric", "$1", "__name__", "(.*)")
+    model_cpu_seconds: container_cpu_usage_seconds_total{namespace="$namespace", pod=~"$modelserver_pod_regex", container!="", container!="POD"}
+    model_memory_working_set_bytes: container_memory_working_set_bytes{namespace="$namespace", pod=~"$modelserver_pod_regex", container!="", container!="POD"}
+    release_cpu_seconds: container_cpu_usage_seconds_total{namespace="$namespace", pod=~".*$release.*", container!="", container!="POD"}
+    release_memory_working_set_bytes: container_memory_working_set_bytes{namespace="$namespace", pod=~".*$release.*", container!="", container!="POD"}
+    model_cpu_throttling_raw: label_replace({__name__=~"container_cpu_cfs_(throttled_seconds_total|throttled_periods_total|periods_total)", namespace="$namespace", pod=~"$modelserver_pod_regex", container!="", container!="POD"}, "metric", "$1", "__name__", "(.*)")
+    model_restarts: kube_pod_container_status_restarts_total{namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    gpu_raw: label_replace({__name__=~"DCGM_FI_DEV_(GPU_UTIL|SM_ACTIVE|SM_OCCUPANCY|DRAM_ACTIVE|MEM_COPY_UTIL|FB_USED|FB_FREE|PCIE_TX_BYTES|PCIE_RX_BYTES|POWER_USAGE|XID_ERRORS)", exported_namespace="$namespace", exported_pod=~"$modelserver_pod_regex"}, "metric", "$1", "__name__", "(.*)")
+    node_memory_raw: label_replace({__name__=~"node_memory_(MemAvailable|MemFree|MemTotal|SwapFree|SwapTotal|Mlocked|Unevictable)_bytes"}, "metric", "$1", "__name__", "(.*)") * on(instance) group_left(nodename) node_uname_info{nodename="diadochos-hqxzk-gpu-h100-lljhv"}

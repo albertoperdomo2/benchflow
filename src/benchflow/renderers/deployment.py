@@ -1171,6 +1171,7 @@ def write_deployment_assets(
                     "mooncake-configmap.yaml",
                     "mooncake-master-service.yaml",
                     "mooncake-master-deployment.yaml",
+                    "mooncake-master-podmonitor.yaml",
                 ),
                 strict=True,
             ):

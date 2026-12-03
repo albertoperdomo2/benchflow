@@ -1,0 +1,33 @@
+# Two CPU-only arms; fresh native baseline, then Mooncake. Do not mix with historical results.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: qwen36-native-mooncake-cpu
+spec:
+  model:
+    name: Qwen/Qwen3.6-35B-A3B
+  deployment_profile:
+  - rhoai-native-cpu-qwen36-comparison
+  - rhoai-mooncake-cpu-qwen36-comparison
+  benchmark_profile: lmcache-agentx-060826
+  metrics_profile: kv-offload-comparison
+  namespace: benchflow
+  target:
+    endpoint_scope: internal
+  execution:
+    mode: sequential
+    timeout: 4h
+  mlflow:
+    experiment: native-mooncake-cpu-comparison
+    tags:
+      comparison: native-vs-mooncake-cpu
+      rhoai_build: 3.6.0-RC2
+      rhoai_catalog_source: rhods-fragment-catalog
+      rhoai_operator_image: registry.redhat.io/rhoai/odh-rhel9-operator@sha256:1256ab2e82f24b784fc67a186c78bccc13bf51e9f563e9289964659f3233dd43
+      accelerator: H100
+      vllm_version: 0.32.0
+      mooncake_version: 0.3.14
+      cpu_kv_gib: '64'
+      trace_corpus: semianalysisai/cc-traces-weka-with-subagents-060826
+      repetitions: '1'
+      historical_native_run: 37a693811a0748a5a2ea378c02c2172c

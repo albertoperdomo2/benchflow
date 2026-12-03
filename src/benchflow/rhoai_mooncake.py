@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from copy import deepcopy
 import hashlib
 import json
 from typing import Any
@@ -268,7 +269,12 @@ def render_rhoai_mooncake_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any
                         "name": "rpc",
                         "containerPort": MOONCAKE_MASTER_PORT,
                         "protocol": "TCP",
-                    }
+                    },
+                    {
+                        "name": "metrics",
+                        "containerPort": MOONCAKE_MASTER_METRICS_PORT,
+                        "protocol": "TCP",
+                    },
                 ],
                 "readinessProbe": {
                     "tcpSocket": {"port": "rpc"},
@@ -280,10 +286,23 @@ def render_rhoai_mooncake_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any
                     "initialDelaySeconds": 10,
                     "periodSeconds": 10,
                 },
-                "resources": {},
+                "resources": {
+                    "requests": {"cpu": "1", "memory": "512Mi"},
+                    "limits": {"cpu": "4", "memory": "4Gi"},
+                },
             }
         ]
     }
+    # Keep the coordinator on the same permitted nodes as the serving workload.
+    # Copy only placement fields; the master must never request model GPUs.
+    runtime = plan.deployment.runtime
+    for key, value in (
+        ("nodeSelector", runtime.node_selector),
+        ("affinity", runtime.affinity),
+        ("tolerations", runtime.tolerations),
+    ):
+        if value:
+            pod_spec[key] = deepcopy(value)
     if plan.deployment.runtime.image_pull_secrets:
         pod_spec["imagePullSecrets"] = list(plan.deployment.runtime.image_pull_secrets)
     deployment = {
@@ -303,7 +322,33 @@ def render_rhoai_mooncake_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any
             },
         },
     }
-    return [configmap, service, deployment]
+    monitor = {
+        "apiVersion": "monitoring.coreos.com/v1",
+        "kind": "PodMonitor",
+        "metadata": {
+            "name": master_name,
+            "namespace": plan.deployment.namespace,
+            "labels": master_labels,
+        },
+        "spec": {
+            "selector": {"matchLabels": master_labels},
+            "namespaceSelector": {"matchNames": [plan.deployment.namespace]},
+            "podMetricsEndpoints": [
+                {
+                    "port": "metrics",
+                    "path": "/metrics",
+                    "interval": "15s",
+                    "relabelings": [
+                        {
+                            "targetLabel": "benchflow_release",
+                            "replacement": plan.deployment.release_name,
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+    return [configmap, service, deployment, monitor]
 
 
 def rhoai_mooncake_model_volume(plan: ResolvedRunPlan) -> dict[str, Any] | None:

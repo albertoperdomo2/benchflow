@@ -1,0 +1,54 @@
+# Matched native/Mooncake CPU-only comparison. Use the same image digest for both arms.
+# 32 GiB per rank x TP8 = 256 GiB shared CPU KV capacity; 4 GiB/rank is extra staging.
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhoai-mooncake-cpu-nemotron253-comparison
+spec:
+  platform: rhoai
+  mode: distributed-default
+  # RHOAI 3.6 RC2 advertises OLM CSV 3.6.0 on stable-3.6.
+  platform_version: RHOAI-3.6.0
+  platform_channel: stable-3.6
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+  runtime:
+    image: quay.io/rh-ee-aperdomo/vllm:vllm-0.32.0-mooncake-0.3.14
+    replicas: 1
+    tensor_parallelism: 8
+    pipeline_parallelism: 1
+    shared_memory_size: 300Gi
+    node_selector:
+      kubernetes.io/hostname: diadochos-hqxzk-gpu-h100-lljhv
+    resources:
+      requests:
+        cpu: '64'
+        memory: 328Gi
+      limits:
+        memory: 776Gi
+    env:
+      USER: benchflow
+      HOME: /tmp
+      PYTHONHASHSEED: '0'
+    vllm_args:
+    - --max-model-len=131072
+    - --max-num-seqs=256
+    - --gpu-memory-utilization=0.8
+    - --kv-cache-dtype=auto
+    - --seed=0
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-prompt-tokens-details
+    - --kv-transfer-config={"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}
+  options:
+    enable_auth: false
+    startup_probe:
+      failureThreshold: 180
+    mooncake_store:
+      mode: embedded
+      global_segment_size: 32GB
+      local_buffer_size: 4GB
+      protocol: tcp
+      device_name: ''

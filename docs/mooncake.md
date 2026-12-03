@@ -73,6 +73,9 @@ describes the connector and its embedded and standalone store modes.
 
 ## Use the image in an experiment
 
+For fresh native-vLLM versus Mooncake runs on Qwen and Nemotron, use the
+[matched CPU comparison matrices](native-mooncake-cpu-comparison.md).
+
 Use the record's `image` digest as `--runtime-image` or in a deployment profile:
 
 ```bash
@@ -89,7 +92,8 @@ override replaces the profile's older vLLM image for all serving roles.
 
 BenchFlow's RHOAI integration deploys the master, Service, configuration,
 vLLM connector, and the store sidecar when using `mooncake-nvme`. Cleanup removes
-the release resources. RHOAI discovers the installed package and CUDA library
+the release resources, including the master's metrics PodMonitor. The master
+inherits model node selectors/affinity/tolerations. RHOAI discovers the installed package and CUDA library
 paths at runtime instead of assuming a Python version. Prepared NVMe mounts and
 working RDMA remain infrastructure prerequisites for the corresponding profiles.
 There is no managed Mooncake deployment path for `rhaiis` or llm-d yet.

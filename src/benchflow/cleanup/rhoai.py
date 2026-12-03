@@ -91,6 +91,7 @@ def _delete_mooncake_resources(
         ("deployment", mooncake_master_name(plan)),
         ("service", mooncake_master_service_name(plan)),
         ("configmap", mooncake_configmap_name(plan)),
+        ("podmonitor", mooncake_master_name(plan)),
     ):
         run_command(
             [
