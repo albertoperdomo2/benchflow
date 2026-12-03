@@ -1,0 +1,98 @@
+# Mooncake serving image
+
+Build and publish a vLLM + Mooncake image locally with the same command used for
+LMCache:
+
+```bash
+bflow image build config/images/mooncake-image.yaml --dry-run
+bflow image build config/images/mooncake-image.yaml
+```
+
+First edit the Quay destination in
+[`config/images/mooncake-image.yaml`](../config/images/mooncake-image.yaml):
+
+```yaml
+base_image: docker.io/vllm/vllm-openai:v0.32.0
+mooncake_version: "0.3.14"
+destination: quay.io/your-org/vllm-mooncake:vllm-0.32.0-mooncake-0.3.14
+```
+
+Use a pinned vLLM version tag or digest. The checked-in versions are a starting
+point for cluster qualification; they are not a claim of tested GPU offloading.
+The recipe requires an Ubuntu vLLM base with CUDA PyTorch, `uv`, and a registered
+`MooncakeStoreConnector`. Unsupported image/version combinations fail validation.
+
+A running Linux Podman server is required. Builds and checks target
+`linux/amd64`. On Apple Silicon or another ARM host, the server must already
+support amd64 execution through Rosetta/QEMU; BenchFlow checks base-image Python
+and PyTorch execution before building. It does not configure the Podman machine.
+No GPU is needed for the build-time checks.
+
+Authenticate with `podman login quay.io`, or set both `QUAY_USERNAME` and
+`QUAY_PASSWORD`. Passwords are sent through stdin and stay outside the YAML and
+image record. Private base images also need Podman pull credentials.
+
+## What the builder does
+
+1. Installs the NUMA/RDMA runtime libraries and matching CUDA driver development
+   package in the derived image. The base must have NVIDIA's CUDA apt repository.
+2. Selects the official PyPI wheel from the base's `torch.version.cuda`:
+   `mooncake-transfer-engine` for CUDA 12, or
+   `mooncake-transfer-engine-cuda13` for CUDA 13. Other CUDA majors are rejected.
+   Both package families use the same Python namespace, so an existing Mooncake
+   variant is removed before installing the requested version.
+3. Installs only the pinned Mooncake binary wheel, with dependency resolution
+   disabled. Existing Python package versions, including vLLM, PyTorch, Triton,
+   and NVIDIA packages, must remain unchanged. Missing or incompatible Mooncake
+   dependencies fail the build rather than replacing the base stack. There is
+   no source-build fallback if a matching wheel is unavailable.
+4. Checks native transfer/store imports, resolves `MooncakeStoreConnector`
+   through vLLM's connector registry, and executes the master/client help checks
+   without GPU access. Required flags cover both embedded CPU offloading and the
+   existing NVMe store sidecar. A copied master binary is checked with explicit
+   library paths, matching the RHOAI launch path; the client console entry point
+   is also checked. Any failure prevents push.
+   Because Mooncake links `libcuda.so.1`, validation uses the toolkit's driver
+   stub in a temporary subprocess library path. That path is never registered
+   globally or added to the serving environment; deployed GPU pods use the host
+   driver supplied by the NVIDIA container runtime.
+5. Publishes the exact checked image ID and writes
+   `config/images/mooncake-image.image.json`. The record includes the immutable
+   registry digest, vLLM/Mooncake/PyTorch/CUDA versions, selected wheel family,
+   wheel metadata, and native master/client binary hashes. A failed operation
+   leaves an existing record untouched.
+
+The recipe and helpers ship with the CLI under
+`src/benchflow/assets/images/vllm-mooncake/`. Serving-image builds are explicit
+local operations; CI and benchmark execution do not build these images.
+
+The CUDA package split follows the
+[upstream installation guidance](https://github.com/vllm-project/vllm/blob/main/docs/features/mooncake_connector_usage.md).
+The [Mooncake Store guide](https://docs.vllm.ai/en/stable/features/mooncake_store_connector_usage/)
+describes the connector and its embedded and standalone store modes.
+
+## Use the image in an experiment
+
+Use the record's `image` digest as `--runtime-image` or in a deployment profile:
+
+```bash
+bflow experiment run experiments/rhoai/offloading/mooncake-offloading.yaml \
+  --runtime-image quay.io/your-org/vllm-mooncake@sha256:<published-digest>
+```
+
+For a remote target managed by another cluster, also pass `--cluster-name`.
+The existing experiment uses Gemma 4 31B, TP2, detailed metrics, and the
+`mooncake-embedded-cpu` deployment profile; it is not a minimal smoke test.
+Review its node affinity and the profile's RHOAI version, host-memory sizing,
+and RDMA configuration before launching it on another cluster. The image
+override replaces the profile's older vLLM image for all serving roles.
+
+BenchFlow's RHOAI integration deploys the master, Service, configuration,
+vLLM connector, and the store sidecar when using `mooncake-nvme`. Cleanup removes
+the release resources. RHOAI discovers the installed package and CUDA library
+paths at runtime instead of assuming a Python version. Prepared NVMe mounts and
+working RDMA remain infrastructure prerequisites for the corresponding profiles.
+There is no managed Mooncake deployment path for `rhaiis` or llm-d yet.
+
+CPU-only image checks do not prove GPU transfers, RDMA connectivity, cache reuse,
+or disk offloading. Those require a successful cluster run and readback evidence.

@@ -18,8 +18,18 @@ from ..models import ValidationError
 from ..ui import detail, emit
 
 
-ASSET_DIRECTORY = "images/vllm-lmcache"
-CHECK_SCRIPT = "/usr/local/share/benchflow/lmcache-image-check.py"
+def _component(config: dict[str, str]) -> str:
+    return "mooncake" if "mooncake_version" in config else "lmcache"
+
+
+def _asset_directory(config: dict[str, str]) -> str:
+    return f"images/vllm-{_component(config)}"
+
+
+def _check_script(config: dict[str, str]) -> str:
+    return f"/usr/local/share/benchflow/{_component(config)}-image-check.py"
+
+
 _DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 _REPOSITORY = r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
 _TAG = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
@@ -53,7 +63,7 @@ def _ensure_amd64_execution(config: dict[str, str]) -> None:
             "The Podman server needs working Rosetta/QEMU emulation or native amd64. "
             f"Underlying error: {exc}"
         ) from exc
-    detail("amd64 base-image check passed; compilation will run through emulation")
+    detail("amd64 base-image check passed")
 
 
 def load_image_build_config(path: Path) -> dict[str, str]:
@@ -61,10 +71,14 @@ def load_image_build_config(path: Path) -> dict[str, str]:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise ValidationError(f"invalid image build YAML: {exc}") from exc
-    fields = {"base_image", "lmcache_version", "destination"}
-    if not isinstance(data, dict) or set(data) != fields:
+    fields = {"base_image", "destination"}
+    if not isinstance(data, dict) or set(data) not in (
+        fields | {"lmcache_version"},
+        fields | {"mooncake_version"},
+    ):
         raise ValidationError(
-            "image build config requires exactly base_image, lmcache_version, destination"
+            "image build config requires base_image, destination, and exactly one of "
+            "lmcache_version or mooncake_version"
         )
     if any(not isinstance(value, str) or not value.strip() for value in data.values()):
         raise ValidationError("image build config values must be nonempty strings")
@@ -82,12 +96,11 @@ def load_image_build_config(path: Path) -> dict[str, str]:
             "tag or sha256 digest (not latest)"
         )
     data["base_image"] = base
+    version_key = f"{_component(data)}_version"
     if not re.fullmatch(
-        r"[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?", data["lmcache_version"]
+        r"[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+|\.post[0-9]+)?", data[version_key]
     ):
-        raise ValidationError(
-            "lmcache_version must be an exact release version, for example '0.5.7'"
-        )
+        raise ValidationError(f"{version_key} must be an exact release version")
     destination = data["destination"]
     if (
         not re.fullmatch(rf"quay\.io/{_REPOSITORY}/{_REPOSITORY}:{_TAG}", destination)
@@ -115,7 +128,7 @@ def _commands(config: dict[str, str], context: Path) -> list[list[str]]:
             "--build-arg",
             f"BASE_IMAGE={config['base_image']}",
             "--build-arg",
-            f"LMCACHE_VERSION={config['lmcache_version']}",
+            f"{_component(config).upper()}_VERSION={config[_component(config) + '_version']}",
             "--tag",
             config["destination"],
             str(context),
@@ -130,7 +143,7 @@ def _commands(config: dict[str, str], context: Path) -> list[list[str]]:
             "--entrypoint",
             "python3",
             "<built-image-id>",
-            CHECK_SCRIPT,
+            _check_script(config),
         ],
         [
             "podman",
@@ -169,12 +182,12 @@ def _quay_login() -> None:
             )
 
 
-def build_lmcache_image(
-    config_path: Path, *, dry_run: bool = False
-) -> dict[str, Any] | None:
+def build_image(config_path: Path, *, dry_run: bool = False) -> dict[str, Any] | None:
     config = load_image_build_config(config_path)
+    component = _component(config)
+    asset_directory = _asset_directory(config)
     if dry_run:
-        emit(asset_text(f"{ASSET_DIRECTORY}/Containerfile"))
+        emit(asset_text(f"{asset_directory}/Containerfile"))
         detail("Requires a Linux Podman server, amd64 execution, and Quay credentials.")
         detail("On non-amd64 servers, check base-image execution before building:")
         emit(shlex.join(_amd64_probe_command(config)))
@@ -195,15 +208,19 @@ def build_lmcache_image(
         or str(server_version.get("OsArch", "")).split("/")[0]
     )
     if server_os != "linux":
-        raise ValidationError("local LMCache builds require a Linux Podman server")
+        raise ValidationError(
+            "local serving-image builds require a Linux Podman server"
+        )
     _quay_login()
     if host.get("arch") != "amd64":
         _ensure_amd64_execution(config)
-    with tempfile.TemporaryDirectory(prefix="benchflow-lmcache-image-") as temporary:
+    with tempfile.TemporaryDirectory(
+        prefix=f"benchflow-{component}-image-"
+    ) as temporary:
         context = Path(temporary)
         for name in ("Containerfile", "install.py", "check.py"):
             (context / name).write_text(
-                asset_text(f"{ASSET_DIRECTORY}/{name}"), encoding="utf-8"
+                asset_text(f"{asset_directory}/{name}"), encoding="utf-8"
             )
         build, check, push = _commands(config, context)
         detail(f"Building {config['destination']} from {config['base_image']}")
@@ -227,10 +244,10 @@ def build_lmcache_image(
             ) from exc
         if (
             not isinstance(software, dict)
-            or software.get("lmcache") != config["lmcache_version"]
+            or software.get(component) != config[f"{component}_version"]
         ):
             raise CommandError(
-                "Image check did not confirm the requested LMCache version; image was not pushed"
+                f"Image check did not confirm the requested {component} version; image was not pushed"
             )
         detail(f"Publishing {config['destination']}")
         run_command(push)

@@ -51,5 +51,7 @@ where = ["src"]
   "assets/**/*.md",
   "assets/images/vllm-lmcache/Containerfile",
   "assets/images/vllm-lmcache/*.py",
+  "assets/images/vllm-mooncake/Containerfile",
+  "assets/images/vllm-mooncake/*.py",
 ]
 "benchflow.benchmark.processor" = ["config/*.yaml"]

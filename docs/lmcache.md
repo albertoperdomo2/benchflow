@@ -86,6 +86,7 @@ performance qualification.
 `bflow image build` builds, checks, and publishes one vLLM+LMCache image using
 Podman. The recipe and Python helpers live in
 `src/benchflow/assets/images/vllm-lmcache/` and ship with the CLI wheel.
+The same command also supports a [Mooncake image configuration](mooncake.md).
 
 The checked-in build configuration is
 [`config/images/lmcache-image.yaml`](../config/images/lmcache-image.yaml).

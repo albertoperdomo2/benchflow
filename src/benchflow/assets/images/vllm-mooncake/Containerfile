@@ -1,0 +1,12 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+USER 0
+ARG BASE_IMAGE
+ARG MOONCAKE_VERSION
+LABEL io.benchflow.vllm-base="${BASE_IMAGE}" \
+      io.benchflow.mooncake-version="${MOONCAKE_VERSION}"
+COPY install.py /tmp/benchflow-mooncake-install.py
+COPY check.py /usr/local/share/benchflow/mooncake-image-check.py
+RUN python3 /tmp/benchflow-mooncake-install.py "${MOONCAKE_VERSION}" \
+    && python3 /usr/local/share/benchflow/mooncake-image-check.py \
+    && rm /tmp/benchflow-mooncake-install.py

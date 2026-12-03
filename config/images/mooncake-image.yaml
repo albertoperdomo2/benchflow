@@ -1,0 +1,5 @@
+# Use a version tag or immutable digest, and edit the Quay destination.
+# The CUDA 12/13 Mooncake wheel is selected from the base image's PyTorch runtime.
+base_image: docker.io/vllm/vllm-openai:v0.32.0
+mooncake_version: "0.3.14"
+destination: quay.io/rh-ee-aperdomo/vllm:vllm-0.32.0-mooncake-0.3.14

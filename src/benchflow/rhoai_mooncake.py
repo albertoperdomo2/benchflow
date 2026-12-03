@@ -12,10 +12,6 @@ MOONCAKE_CONFIG_FILENAME = "mooncake_config.json"
 MOONCAKE_MASTER_PORT = 50051
 MOONCAKE_STORE_PORT = 50053
 MOONCAKE_MASTER_METRICS_PORT = 9003
-MOONCAKE_PACKAGE_DIR = "/usr/local/lib/python3.12/dist-packages/mooncake"
-MOONCAKE_TRANSFER_ENGINE_LIB_DIR = (
-    "/usr/local/lib/python3.12/dist-packages/mooncake_transfer_engine.libs"
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,12 +239,19 @@ def render_rhoai_mooncake_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any
     # Python package directory under OpenShift's restricted runtime policy.
     master_script = "\n".join(
         [
-            f'MOONCAKE_DIR="{MOONCAKE_PACKAGE_DIR}"',
+            "set -eu",
+            "MOONCAKE_DIR=\"$(python3 -c 'from importlib.util import find_spec; "
+            'print(next(iter(find_spec("mooncake").submodule_search_locations)))'
+            "')\"",
+            "MOONCAKE_LIB_DIRS=\"$(python3 -c 'from pathlib import Path; "
+            "from importlib.util import find_spec; "
+            'p = Path(next(iter(find_spec("mooncake").submodule_search_locations))); '
+            'print(":".join(str(d) for d in sorted(p.parent.glob("mooncake_transfer_engine*.libs"))))'
+            "')\"",
             'cp "$MOONCAKE_DIR/mooncake_master" /tmp/mooncake_master',
             "chmod +x /tmp/mooncake_master",
             (
-                'export LD_LIBRARY_PATH="$MOONCAKE_DIR:'
-                f'{MOONCAKE_TRANSFER_ENGINE_LIB_DIR}:${{LD_LIBRARY_PATH:-}}"'
+                'export LD_LIBRARY_PATH="$MOONCAKE_DIR:$MOONCAKE_LIB_DIRS:${LD_LIBRARY_PATH:-}"'
             ),
             "exec /tmp/mooncake_master " + " ".join(master_flags),
         ]

@@ -23,6 +23,10 @@ an opt-in local image builder configured by
 that verifies KV readback, collects metrics, and removes LMCache during final
 cleanup. GPU validation and image qualification are pending.
 
+[Mooncake image preparation](docs/mooncake.md) uses the same local build command
+with [config/images/mooncake-image.yaml](config/images/mooncake-image.yaml).
+The RHOAI deployment path manages the Mooncake master and store configuration.
+
 [Nsight Systems profiling](docs/nsys-profiling.md) can instrument CUDA vLLM
 deployments on all three platforms for GuideLLM diagnostics. BenchFlow supplies
 the CLI and collects raw traces, SQLite exports, summaries, and worker coverage.
