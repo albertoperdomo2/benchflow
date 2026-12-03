@@ -165,6 +165,47 @@ def test_disabled_instrumentation_is_noop(plan):
     assert pod == original
 
 
+def test_install_leaves_volume_root_permissions_untouched(plan, tmp_path):
+    container = {"name": "vllm", "command": ["vllm", "serve"]}
+    spec = {}
+    nsys.instrument(container, spec, plan)
+    init = spec["initContainers"][0]
+    source = tmp_path / "source"
+    source.mkdir()
+    binary = source / "nsys"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o700)
+    library = source / ".library"
+    library.write_text("library")
+    library.chmod(0o600)
+    volume = tmp_path / "tools"
+    volume.mkdir()
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    # Model a writable kubelet-owned volume root that the init UID cannot chmod.
+    chmod = commands / "chmod"
+    chmod.write_text(
+        "#!/bin/sh\nfor path do\n"
+        '  if [ "$path" = "$VOLUME_ROOT" ]; then exit 1; fi\n'
+        'done\nexec /bin/chmod "$@"\n'
+    )
+    chmod.chmod(0o755)
+    subprocess.run(
+        [*init["command"], init["args"][0].replace("/tools", str(volume))],
+        env={
+            "NSYS_INSTALL_DIR": str(source),
+            "VOLUME_ROOT": str(volume),
+            "PATH": f"{commands}:{os.environ['PATH']}",
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert (volume / "benchflow-nsys").resolve() == volume / "nsys"
+    assert (volume / "nsys").stat().st_mode & 0o005 == 0o005
+    assert (volume / ".library").stat().st_mode & 0o004
+
+
 @pytest.mark.parametrize("change", ["agentx", "ray", "fork", "inference-sim"])
 def test_unsupported_paths_fail_explicitly(plan, change):
     if change == "agentx":

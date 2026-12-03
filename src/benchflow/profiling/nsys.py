@@ -107,10 +107,11 @@ def instrument(
                 "command": ["/bin/sh", "-ec"],
                 "args": [
                     'cp -R "${NSYS_INSTALL_DIR}/." /tools/\n'
-                    "binary=$(find /tools -type f -name nsys -perm /111)\n"
-                    'test -n "$binary" && test "$(printf "%s\\n" "$binary" | wc -l)" -eq 1\n'
+                    "binary=$(find /tools -type f -name nsys)\n"
+                    'test -n "$binary" && test "$(printf "%s\\n" "$binary" | wc -l)" -eq 1 && test -x "$binary"\n'
                     'ln -sf "${binary#/tools/}" /tools/benchflow-nsys\n'
-                    "chmod -R a+rX /tools\n"
+                    # The volume root belongs to kubelet, not the OpenShift UID.
+                    "find /tools -mindepth 1 -exec chmod a+rX {} +\n"
                 ],
                 "volumeMounts": [
                     {"name": "benchflow-nsys-tools", "mountPath": "/tools"}
