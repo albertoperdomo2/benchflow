@@ -6,7 +6,7 @@ spec:
   model:
     name: Qwen/Qwen3-32B
   deployment_profile:
-    # - rhaiis-raw-vllm
+    # - vllm
     # - llm-d-optimized-baseline-standalone
     # - llm-d-optimized-baseline-gateway
     - llm-d-precise-prefix-cache-routing-standalone

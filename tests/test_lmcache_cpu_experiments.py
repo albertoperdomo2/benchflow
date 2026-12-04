@@ -11,7 +11,7 @@ from benchflow.matrix import resolve_experiment_matrix
 from benchflow.models import ValidationError
 from benchflow.orchestration.tekton import render_pipelinerun
 from benchflow.renderers.deployment import render_rhoai_manifest
-from benchflow.toolbox import run_plan as run_plan_toolbox
+from benchflow.orchestration.stages import resolve_run_plan_stages
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -125,9 +125,7 @@ def test_model_cache_and_pipeline_rendering_survive_remote_run_plan_roundtrip(pl
         )
         if restored.model.name == QWEN:
             assert "--mamba-cache-mode=align" in container["args"]
-        pipeline = render_pipelinerun(
-            restored, pipeline_name="benchflow-e2e", setup_mode="auto"
-        )
+        pipeline = render_pipelinerun(restored, pipeline_name="benchflow-e2e")
         assert json.loads(
             next(
                 p["value"]
@@ -205,10 +203,9 @@ def test_stage_resolution_does_not_require_a_legacy_aiperf_runtime(
             "stage_download_path",
             "stage_deploy_path",
             "stage_benchmark_path",
+            "stage_wait_path",
             "stage_collect_path",
-            "stage_cleanup_path",
-            "verify_completions_path",
         )
     }
-    run_plan_toolbox.resolve_run_plan_stages(plans[0], **outputs)
+    resolve_run_plan_stages(plans[0], **outputs)
     assert all(path.exists() for path in outputs.values())

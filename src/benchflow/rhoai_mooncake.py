@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import Any
 
-from .models import ResolvedRunPlan, ValidationError
+from .contracts.models import ResolvedRunPlan, ValidationError
 
 MOONCAKE_CONFIG_MOUNT_PATH = "/etc/benchflow/mooncake"
 MOONCAKE_CONFIG_FILENAME = "mooncake_config.json"

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import sys
-from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from benchflow import loaders, mlflow_upload
+from benchflow import loaders
 from benchflow.benchmark import runtime
 from benchflow.models import GuidellmReplaySpec, ValidationError
 
@@ -137,7 +136,7 @@ def test_local_replay_freezes_before_warmup_then_audits_measured_requests(
     monkeypatch, tmp_path
 ):
     events = _fake_replay(monkeypatch, tmp_path)
-    result = runtime.run_benchmark_without_mlflow(
+    result = runtime.run_guidellm(
         target="http://localhost",
         model="model",
         benchmark_args={},
@@ -148,64 +147,20 @@ def test_local_replay_freezes_before_warmup_then_audits_measured_requests(
     assert events == ["prepare", "warmup", "warmup-audit", "measure", "audit"]
 
 
-def test_failed_replay_keeps_raw_results_and_audit_in_mlflow(monkeypatch, tmp_path):
+def test_failed_replay_keeps_raw_results_and_audit(monkeypatch, tmp_path):
     events = _fake_replay(monkeypatch, tmp_path, valid=False)
-    archived = []
-    fake_mlflow = SimpleNamespace(
-        set_experiment=lambda *_: None,
-        start_run=lambda **_: nullcontext(
-            SimpleNamespace(info=SimpleNamespace(run_id="run-1"))
-        ),
-        log_params=lambda *_: None,
-        log_param=lambda *_: None,
-        set_tags=lambda *_: None,
-        log_artifact=lambda path, root: archived.append((Path(path).name, root)),
-        log_artifacts=lambda path, artifact_path: archived.extend(
-            (p.name, artifact_path) for p in Path(path).iterdir()
-        ),
-    )
-    monkeypatch.setattr(runtime, "mlflow", fake_mlflow)
-    monkeypatch.setattr(runtime, "configure_mlflow_tracking", lambda *_: None)
-    monkeypatch.setattr(
-        runtime.requests,
-        "get",
-        lambda *_, **__: SimpleNamespace(json=lambda: {"version": "test"}),
-    )
-    with pytest.raises(
-        runtime.BenchmarkExecutionError, match="late dispatch"
-    ) as failure:
-        runtime.run_benchmark_with_mlflow(
+    with pytest.raises(runtime.BenchmarkExecutionError, match="late dispatch"):
+        runtime.run_guidellm(
             target="http://localhost",
             model="model",
             benchmark_args={},
             output_dir=str(tmp_path),
             replay=GuidellmReplaySpec(4, 1800, REVISION),
         )
-    assert failure.value.run_id == "run-1"
     assert events == ["prepare", "warmup", "warmup-audit", "measure", "audit"]
-    assert ("manifest.json", "replay") in archived
-    assert ("audit.json", "replay") in archived
-    assert ("benchmark_output.json", "results") in archived
-    assert ("pre_warmup_output.json", "warmup") in archived
-
-
-def test_fallback_upload_keeps_replay_inputs_and_audit_together(monkeypatch, tmp_path):
-    replay = tmp_path / "replay"
-    replay.mkdir()
-    (replay / "manifest.json").write_text("{}")
-    (replay / "requests.jsonl").write_text("{}\n")
-    archived = []
-    monkeypatch.setattr(mlflow_upload, "_list_run_artifact_paths", lambda *_: set())
-    monkeypatch.setattr(
-        mlflow_upload,
-        "_upload_artifact_with_recovery",
-        lambda *_, **kwargs: archived.append(kwargs["remote_path"]),
-    )
-    count = mlflow_upload._upload_missing_benchmark_artifacts(
-        client=object(), mlflow_run_id="run-1", benchmark_dir=tmp_path
-    )
-    assert count == 2
-    assert sorted(archived) == ["replay/manifest.json", "replay/requests.jsonl"]
+    assert (tmp_path / "replay/audit.json").is_file()
+    assert (tmp_path / "benchmark_output.json").is_file()
+    assert (tmp_path / "pre_warmup_output.json").is_file()
 
 
 def test_invalid_warmup_prevents_measured_traffic(monkeypatch, tmp_path):
@@ -213,7 +168,7 @@ def test_invalid_warmup_prevents_measured_traffic(monkeypatch, tmp_path):
     with pytest.raises(
         runtime.BenchmarkExecutionError, match="missing warmup requests"
     ):
-        runtime.run_benchmark_without_mlflow(
+        runtime.run_guidellm(
             target="http://localhost",
             model="model",
             benchmark_args={},
@@ -231,7 +186,7 @@ def test_preflight_failure_prevents_any_warmup_traffic(monkeypatch, tmp_path):
         raise RuntimeError("wrong physical GPU UUIDs")
 
     with pytest.raises(RuntimeError, match="wrong physical GPU UUIDs"):
-        runtime.run_benchmark_without_mlflow(
+        runtime.run_guidellm(
             target="http://localhost",
             model="model",
             benchmark_args={},
@@ -242,7 +197,6 @@ def test_preflight_failure_prevents_any_warmup_traffic(monkeypatch, tmp_path):
     assert events == ["prepare", "preflight"]
 
 
-@pytest.mark.parametrize("tracked", [False, True])
 @pytest.mark.parametrize(
     "existing",
     [
@@ -254,26 +208,18 @@ def test_preflight_failure_prevents_any_warmup_traffic(monkeypatch, tmp_path):
     ],
 )
 def test_reused_replay_output_refused_before_execution_or_upload(
-    monkeypatch, tmp_path, tracked, existing
+    monkeypatch, tmp_path, existing
 ):
     stale = tmp_path / existing
     stale.parent.mkdir(parents=True, exist_ok=True)
     stale.write_text("previous run evidence")
-    uploads = []
 
     def unexpected(*args, **kwargs):
         pytest.fail("reused output must be rejected before preparing or tracking")
 
     monkeypatch.setattr(runtime, "_prepare_replay_run", unexpected)
-    monkeypatch.setattr(runtime, "configure_mlflow_tracking", unexpected)
-    monkeypatch.setattr(runtime, "_log_replay_artifacts", uploads.append)
-    run = (
-        runtime.run_benchmark_with_mlflow
-        if tracked
-        else runtime.run_benchmark_without_mlflow
-    )
     with pytest.raises(runtime.BenchmarkExecutionError, match="requires fresh output"):
-        run(
+        runtime.run_guidellm(
             target="http://localhost",
             model="model",
             benchmark_args={},
@@ -281,7 +227,6 @@ def test_reused_replay_output_refused_before_execution_or_upload(
             replay=GuidellmReplaySpec(4, 1800, REVISION),
         )
     assert stale.read_text() == "previous run evidence"
-    assert uploads == []
     if existing != "replay/audit.json":
         assert not (tmp_path / "replay").exists()
 
@@ -290,7 +235,7 @@ def test_replay_output_refuses_dangling_prior_result_symlink(tmp_path):
     stale = tmp_path / "benchmark_output.json"
     stale.symlink_to(tmp_path / "missing-prior-result.json")
     with pytest.raises(runtime.BenchmarkExecutionError, match="requires fresh output"):
-        runtime.run_benchmark_without_mlflow(
+        runtime.run_guidellm(
             target="http://localhost",
             model="model",
             benchmark_args={},
@@ -310,7 +255,7 @@ def test_non_replay_output_keeps_existing_reuse_behavior(monkeypatch, tmp_path):
         "_run_and_process_benchmark",
         lambda **_: (str(path), str(tmp_path / "console.log"), []),
     )
-    result = runtime.run_benchmark_without_mlflow(
+    result = runtime.run_guidellm(
         target="http://localhost",
         model="model",
         benchmark_args={},

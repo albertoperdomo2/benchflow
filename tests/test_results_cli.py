@@ -103,3 +103,40 @@ def test_metrics_command_plots_samples_from_a_local_archive(tmp_path, monkeypatc
         if trace.get("name") == "demo-0"
     ]
     assert any(trace["x"] == times and trace["y"] == [0, 123] for trace in traces)
+
+
+def test_metrics_command_renders_a_named_profile(tmp_path):
+    metrics = tmp_path / "bundle/metrics"
+    (metrics / "raw").mkdir(parents=True)
+    (metrics / "metrics_summary.json").write_text('{"queries": {}}')
+    (metrics / "raw/queue.json").write_text(json.dumps([
+        {"series": "worker", "labels": {}, "time": "2026-01-01T00:00:00Z", "timestamp": 1767225600, "value": 7},
+    ]))
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+    (catalog / "queue.yaml").write_text("""kind: ReportMetricsProfile
+metadata: {name: serving-queue}
+spec:
+  title: Serving queue depth
+  metrics:
+    - {metric: queue, title: Requests waiting, yaxis: requests}
+""")
+    output = tmp_path / "queue.html"
+    _bflow("report", "metrics", metrics.parent, "--profile", "serving-queue", "--profiles-dir", catalog, "-o", output)
+    assert "<title>Serving queue depth</title>" in output.read_text()
+    assert any(trace.get("y") == [7] for plot in _series(output) for trace in plot)
+
+
+def test_inference_perf_native_directory_imports_reports_and_compares(tmp_path):
+    raw = tmp_path / "input"
+    (raw / "reports").mkdir(parents=True)
+    native = raw / "reports/summary_lifecycle_metrics.json"
+    native.write_text(json.dumps({"successes": {"count": 10, "throughput": {"requests_per_sec": 2.5}}, "failures": {"count": 0}}))
+    a, b = tmp_path / "first", tmp_path / "second"
+    for src, out in ((raw, a), (native, b)):
+        _bflow("bundle", "init", src, "--tool", "inference-perf", "--model", "model", "-o", out)
+    assert json.loads(_bflow("bundle", "validate", a))["tool"] == "inference-perf"
+    _bflow("report", "run", a)
+    _bflow("report", "compare", a, b, "-o", tmp_path / "comparison.html")
+    for output in (a / "reports/run.html", tmp_path / "comparison.html"):
+        assert any(trace.get("y") == [2.5] for plot in _series(output) for trace in plot)

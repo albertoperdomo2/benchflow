@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from benchflow.deploy.llmd import _patch_recipe_modelserver_overlay, _patch_values
+from benchflow.deploy.llmd import _patch_recipe_modelserver_overlay
 from benchflow.benchmark.gpu_preflight import _DEVICE_PROBE, run_fixed_gpu_preflight
 from benchflow.cluster import CommandError
 from benchflow.gpu_resources import gpu_count_per_replica
@@ -89,7 +89,7 @@ def test_recipe_gpu_allocation_follows_tensor_parallelism(
     plan.deployment.runtime.pipeline_parallelism = 1
     overlay_dir = _recipe_overlay(tmp_path)
 
-    _patch_recipe_modelserver_overlay(plan, overlay_dir, router_chart=True)
+    _patch_recipe_modelserver_overlay(plan, overlay_dir)
 
     rendered_patch = yaml.safe_load(
         (overlay_dir / "patch-vllm.yaml").read_text(encoding="utf-8")
@@ -107,9 +107,8 @@ def test_recipe_gpu_allocation_follows_tensor_parallelism(
     }
 
 
-@pytest.mark.parametrize("layout", ["recipe", "helm"])
 def test_whole_node_reservation_keeps_model_parallelism_and_cuda_uuid_selection(
-    tmp_path: Path, plan: ResolvedRunPlan, layout: str
+    tmp_path: Path, plan: ResolvedRunPlan
 ) -> None:
     """Both deployment paths must retain the allocated-eight, TP-two contract."""
     runtime = plan.deployment.runtime
@@ -119,17 +118,10 @@ def test_whole_node_reservation_keeps_model_parallelism_and_cuda_uuid_selection(
     runtime.resources.limits["nvidia.com/gpu"] = "8"
     pair = "GPU-aaaaaaaa-1111-2222-3333-444444444444,GPU-bbbbbbbb-1111-2222-3333-444444444444"
     runtime.env["CUDA_VISIBLE_DEVICES"] = pair
-    if layout == "recipe":
-        overlay_dir = _recipe_overlay(tmp_path)
-        _patch_recipe_modelserver_overlay(plan, overlay_dir, router_chart=True)
-        patch = yaml.safe_load((overlay_dir / "patch-vllm.yaml").read_text())
-        container = patch["spec"]["template"]["spec"]["containers"][0]
-    else:
-        values_file = tmp_path / "values.yaml"
-        values_file.write_text("decode:\n  containers:\n    - name: vllm\n")
-        values = _patch_values(plan, values_file)
-        container = values["decode"]["containers"][0]
-        assert values["decode"]["parallelism"]["tensor"] == 2
+    overlay_dir = _recipe_overlay(tmp_path)
+    _patch_recipe_modelserver_overlay(plan, overlay_dir)
+    patch = yaml.safe_load((overlay_dir / "patch-vllm.yaml").read_text())
+    container = patch["spec"]["template"]["spec"]["containers"][0]
     for kind in ("requests", "limits"):
         assert container["resources"][kind]["nvidia.com/gpu"] == "8"
     assert [

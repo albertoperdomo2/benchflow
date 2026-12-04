@@ -1,6 +1,5 @@
 import json
 import re
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -60,7 +59,11 @@ def test_pipeline_task_bindings(path, tasks):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_completion_probe_obeys_resolved_experiment(enabled, tasks, tmp_path):
+def test_completion_probe_obeys_resolved_experiment(
+    enabled, tasks, tmp_path, monkeypatch
+):
+    from benchflow.kube import executors
+
     source = ROOT / "experiments" / "smoke" / "qwen3-06b-llm-d-smoke.yaml"
     experiment = yaml.safe_load(source.read_text())
     experiment["spec"].setdefault("execution", {})["verify_completions"] = enabled
@@ -69,56 +72,33 @@ def test_completion_probe_obeys_resolved_experiment(enabled, tasks, tmp_path):
     (plan,) = resolve_experiment_matrix(
         load_experiment(experiment_path), ProfileCatalog.load(ROOT / "profiles")
     )
+    # External serving endpoints need no deployment reference. Exercise the
+    # actual shipped wait command with network probes replaced by recorders.
+    plan.stages.deploy = False
     run = render_execution_manifest(plan)
-    run_plan = next(
+    serialized = next(
         p["value"] for p in run["spec"]["params"] if p["name"] == "RUN_PLAN"
     )
-
-    resolve = tasks["resolve-run-plan"]
-    substitutions = {
-        f"$(results.{r['name']}.path)": str(tmp_path / r["name"])
-        for r in resolve["results"]
+    wait = tasks["wait"]["steps"][0]
+    values = {
+        "$(params.RUN_PLAN)": serialized,
+        "$(workspaces.bundle.path)": str(tmp_path),
     }
-    substitutions["$(params.RUN_PLAN)"] = run_plan
-    args = [substitutions.get(arg, arg) for arg in resolve["steps"][0]["args"]]
-    result = CliRunner().invoke(cli, args, catch_exceptions=False)
-    assert result.exit_code == 0, result.output
-
-    pipeline = yaml.safe_load((TEKTON / "pipelines" / "e2e.yaml").read_text())
-    verify = next(
-        t
-        for t in pipeline["spec"]["tasks"]
-        if t["name"] == "verify-completions-endpoint"
+    calls = []
+    monkeypatch.setattr(
+        executors, "select_executor", lambda *_, **kw: executors.LocalExecutor(False)
     )
-    bindings = {p["name"]: p["value"] for p in verify["params"]}
-    assert bindings["ENABLED"] == "$(tasks.resolve-run-plan.results.verify-completions)"
-    flag = (tmp_path / "verify-completions").read_text()
-    assert flag == str(enabled).lower()
-
-    # Execute the shipped Task step with a local stand-in for the endpoint probe.
-    stub = tmp_path / "bflow"
-    stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$PROBE_ARGS"\n')
-    stub.chmod(0o755)
-    probe_args = tmp_path / "probe-args"
-    step = tasks[verify["taskRef"]["name"]]["steps"][0]
-    subprocess.run(
-        [
-            *step["command"],
-            *(a.replace("$(params.ENABLED)", flag) for a in step["args"]),
-        ],
-        env={
-            "PATH": str(tmp_path),
-            "RUN_PLAN_JSON": run_plan,
-            "PROBE_ARGS": str(probe_args),
-        },
-        check=True,
+    monkeypatch.setattr(
+        executors, "resolve_target_base_url", lambda *_: "http://example.test"
     )
-    if enabled:
-        assert probe_args.read_text().splitlines() == [
-            "wait",
-            "completions",
-            "--run-plan-json",
-            run_plan,
-        ]
-    else:
-        assert not probe_args.exists()
+    monkeypatch.setattr(
+        executors, "wait_for_endpoint", lambda **_: calls.append("models")
+    )
+    monkeypatch.setattr(
+        executors, "wait_for_completions", lambda **_: calls.append("completion")
+    )
+    result = CliRunner().invoke(
+        cli, [values.get(a, a) for a in wait["args"]], catch_exceptions=False
+    )
+    assert result.exit_code == 0
+    assert calls == (["models", "completion"] if enabled else ["models"])

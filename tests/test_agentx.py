@@ -10,8 +10,11 @@ import mlflow
 import pytest
 from click.testing import CliRunner
 
-from benchflow.benchmark import _detect_mlflow_report_tool, run_benchmark
-from benchflow.benchmark import aiperf
+from benchflow.mlflow import download_bundle
+from benchflow.bundle import load_bundle
+from benchflow.reporting.comparison import report_compare
+from benchflow.toolbox.benchmark import run_plan_benchmark
+from benchflow.mlflow import publish_bundle
 from benchflow.benchmark.common import BenchmarkRunFailed
 from benchflow.cli import cli
 from benchflow.loaders import ProfileCatalog, load_benchmark_profile, load_run_plan_data
@@ -25,7 +28,7 @@ from benchflow.models import (
     OverrideSpec,
     ValidationError,
 )
-from benchflow.toolbox.run_plan import resolve_run_plan_stages
+from benchflow.orchestration.stages import resolve_run_plan_stages
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,9 +76,8 @@ def test_profile_matrix_and_run_plan_roundtrip(plans, tmp_path):
                 "stage_download_path",
                 "stage_deploy_path",
                 "stage_benchmark_path",
+                "stage_wait_path",
                 "stage_collect_path",
-                "stage_cleanup_path",
-                "verify_completions_path",
             )
         }
         resolve_run_plan_stages(restored, **outputs)
@@ -141,8 +143,6 @@ sys.exit(int(os.environ.get("TEST_AGENTX_EXIT", "0")))
     )
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", f"{executable.parent}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(aiperf, "resolved_accelerator", lambda _plan: "test")
-    monkeypatch.setattr(aiperf, "benchmark_version_from_plan", lambda _plan: "test")
 
 
 @pytest.mark.parametrize(
@@ -170,22 +170,20 @@ def test_execution_metrics_validation_and_failure_artifacts(
         plan.mlflow.experiment = "agentx-test"
         output = tmp_path / "results"
         if valid == "true" and exit_code == 0:
-            run_id, _, _ = run_benchmark(
-                plan=plan,
-                target="http://localhost:8000",
-                output_dir=output,
-                mlflow_tracking_uri=uri,
+            run_plan_benchmark(
+                plan=plan, target_url="http://localhost:8000", bundle=output
             )
         else:
             with pytest.raises(BenchmarkRunFailed) as failure:
-                run_benchmark(
-                    plan=plan,
-                    target="http://localhost:8000",
-                    output_dir=output,
-                    mlflow_tracking_uri=uri,
+                run_plan_benchmark(
+                    plan=plan, target_url="http://localhost:8000", bundle=output
                 )
-            run_id = failure.value.run_id
             assert failure.value.start_time and failure.value.end_time
+        client = mlflow.MlflowClient(tracking_uri=uri)
+        assert not client.search_runs([experiment_id])
+        run_id = publish_bundle(
+            output, tracking_uri=uri, experiment=plan.mlflow.experiment
+        )
         client = mlflow.MlflowClient(tracking_uri=uri)
         run = client.get_run(run_id)
         assert run.info.experiment_id == experiment_id
@@ -209,14 +207,18 @@ def test_execution_metrics_validation_and_failure_artifacts(
             "benchmark/profile_export.jsonl",
             "benchmark/logs",
         } <= paths
-        assert (output / "logs/aiperf.log").is_file()
-        assert _detect_mlflow_report_tool([run_id], uri) == "agentx"
+        assert (output / "benchmark/logs/aiperf.log").is_file()
+        restored = download_bundle(run_id, tmp_path / "restored-agentx", tracking_uri=uri)
+        assert load_bundle(restored).tool == "agentx"
         if valid == "true" and exit_code == 0:
             with mlflow.start_run(tags={"benchmark_tool": "aiperf"}) as other:
                 other_id = other.info.run_id
-                mlflow.log_artifact(str(output / "profile_export_aiperf.json"))
-            with pytest.raises(ValidationError, match="mixed benchmark tools"):
-                _detect_mlflow_report_tool([run_id, other_id], uri)
+                mlflow.log_artifact(
+                    str(output / "benchmark/profile_export_aiperf.json")
+                )
+            second = download_bundle(other_id, tmp_path / "restored-aiperf", tracking_uri=uri)
+            with pytest.raises(ValidationError, match="one benchmark tool"):
+                report_compare((restored, second), tmp_path / "mixed.html")
     finally:
         mlflow.set_tracking_uri(previous_uri)
 
@@ -226,18 +228,17 @@ def test_local_execution_checks_validity(plans, fake_cli, tmp_path, monkeypatch,
     monkeypatch.setenv("TEST_AGENTX_VALID", valid)
     kwargs = dict(
         plan=plans[0],
-        target="http://localhost:8000",
-        output_dir=tmp_path / "results",
-        enable_mlflow=False,
+        target_url="http://localhost:8000",
+        bundle=tmp_path / "results",
     )
     if valid == "true":
-        assert run_benchmark(**kwargs)[0] == ""
+        assert run_plan_benchmark(**kwargs).end_time
     else:
         with pytest.raises(
             BenchmarkRunFailed, match="workload validation did not pass"
         ):
-            run_benchmark(**kwargs)
-    assert (tmp_path / "results/profile_export_aiperf.json").exists()
+            run_plan_benchmark(**kwargs)
+    assert (tmp_path / "results/benchmark/profile_export_aiperf.json").exists()
 
 
 def test_bflow_benchmark_cli_accepts_agentx_run_plan(plans, fake_cli, tmp_path):
@@ -248,17 +249,15 @@ def test_bflow_benchmark_cli_accepts_agentx_run_plan(plans, fake_cli, tmp_path):
         [
             "benchmark",
             "run",
-            "--run-plan-file",
             str(plan_file),
-            "--output-dir",
+            "--bundle",
             str(tmp_path / "results"),
             "--target-url",
             "http://localhost:8000",
-            "--no-mlflow",
         ],
     )
     assert result.exit_code == 0, result.output
-    assert (tmp_path / "results/agentx-command.txt").exists()
+    assert (tmp_path / "results/benchmark/agentx-command.txt").exists()
 
 
 def test_wall_clock_limit_preserves_artifacts(plans, fake_cli, tmp_path, monkeypatch):
@@ -266,10 +265,9 @@ def test_wall_clock_limit_preserves_artifacts(plans, fake_cli, tmp_path, monkeyp
     plan = deepcopy(plans[0])
     plan.benchmark.agentx.max_seconds = 1
     with pytest.raises(BenchmarkRunFailed, match="exceeded max_seconds=1"):
-        run_benchmark(
+        run_plan_benchmark(
             plan=plan,
-            target="http://localhost:8000",
-            output_dir=tmp_path / "results",
-            enable_mlflow=False,
+            target_url="http://localhost:8000",
+            bundle=tmp_path / "results",
         )
-    assert (tmp_path / "results/logs/aiperf.log").exists()
+    assert (tmp_path / "results/benchmark/logs/aiperf.log").exists()

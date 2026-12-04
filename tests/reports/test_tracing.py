@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from benchflow.reports.tracing import (
+from benchflow.reporting.tracing import (
     _kernel_density,
     _workload_line,
     _workload_shape,

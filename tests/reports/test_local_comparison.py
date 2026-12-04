@@ -45,16 +45,16 @@ def _archived(root, tool, rows, **metadata):
 
 @pytest.fixture
 def charts(monkeypatch):
-    from benchflow.benchmark import aiperf
+    from benchflow.reporting import html as report_html
 
     result = {}
-    render = aiperf._render_report_html
+    render = report_html.render_report_html
 
     def capture(**kwargs):
         result.update({fig.layout.title.text: fig for fig in kwargs["figures"]})
         render(**kwargs)
 
-    monkeypatch.setattr(aiperf, "_render_report_html", capture)
+    monkeypatch.setattr(report_html, "render_report_html", capture)
     return result
 
 
@@ -178,8 +178,8 @@ def test_rejects_mixed_tools_missing_measurements_and_invalid_output(tmp_path):
     other = _archived(tmp_path / "c", "aiperf", [("request_count", 0, 20, 1)])
     with pytest.raises(ValidationError, match="one benchmark tool"):
         report_compare((a, other), output)
-    unsupported = _archived(tmp_path / "d", "inference-perf", [])
-    with pytest.raises(ValidationError, match="inference-perf"):
+    unsupported = _archived(tmp_path / "d", "custom-load-generator", [])
+    with pytest.raises(ValidationError, match="custom-load-generator"):
         report_compare((unsupported,), output)
     with pytest.raises(ValidationError, match="at least two"):
         report_compare((a,), output)

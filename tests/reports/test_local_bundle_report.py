@@ -72,7 +72,7 @@ def test_imported_raw_guidellm_plots_available_measurements(tmp_path: Path) -> N
 def test_per_gpu_plots_use_the_recorded_hardware(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_count: int | None
 ) -> None:
-    from benchflow.benchmark import run_report
+    from benchflow.reporting import guide_run as run_report
 
     location = "custom/load-sweep" if explicit_count else "results"
     _write(tmp_path / location / "benchmark_output.json", _guide_output())

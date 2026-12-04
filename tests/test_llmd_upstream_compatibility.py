@@ -59,17 +59,19 @@ def test_current_upstream_nested_render_overlays_are_not_deployed(
     for filename in ("deployment.yaml", "service.yaml", "kustomization.yaml"):
         (nested_render_dir / filename).touch()
 
-    assert _llmd_recipe_render_dir(tmp_path, plan, router_chart=True) is None
+    assert _llmd_recipe_render_dir(tmp_path, plan) is None
 
 
-def test_legacy_root_render_overlay_remains_supported(tmp_path: Path) -> None:
+def test_legacy_dedicated_render_overlay_is_rejected(tmp_path: Path) -> None:
     plan = _precise_plan(tmp_path)
     render_dir = tmp_path / "guides" / "precise-prefix-cache-routing" / "render"
     render_dir.mkdir(parents=True)
     for filename in ("deployment.yaml", "service.yaml", "kustomization.yaml"):
         (render_dir / filename).touch()
 
-    assert _llmd_recipe_render_dir(tmp_path, plan, router_chart=True) == render_dir
+    from benchflow.cluster import CommandError
+    with pytest.raises(CommandError, match="model pods"):
+        _llmd_recipe_render_dir(tmp_path, plan)
 
 
 def test_current_upstream_endpoint_discovery_is_not_rewritten_to_render_service(
@@ -101,8 +103,6 @@ def test_current_upstream_endpoint_discovery_is_not_rewritten_to_render_service(
     _patch_scheduler_values(
         plan,
         values_path,
-        recipe_layout=True,
-        router_chart=True,
         render_service_name=None,
     )
 
@@ -136,8 +136,6 @@ def test_upstream_tokenizer_pool_uses_a_deployed_render_endpoint(
     _patch_scheduler_values(
         plan,
         values_path,
-        recipe_layout=True,
-        router_chart=True,
         render_service_name=render_service_name,
     )
 
@@ -174,7 +172,7 @@ def test_profile_owned_precise_config_keeps_its_render_endpoint(tmp_path: Path) 
     values_path = tmp_path / "precise.values.yaml"
     values_path.write_bytes(PRECISE_ROUTER_FIXTURE.read_bytes())
 
-    _patch_scheduler_values(plan, values_path, recipe_layout=True, router_chart=True)
+    _patch_scheduler_values(plan, values_path)
 
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
     epp = values["router"]["epp"]
@@ -221,7 +219,7 @@ spec:
         encoding="utf-8",
     )
 
-    _patch_recipe_modelserver_overlay(plan, overlay_dir, router_chart=True)
+    _patch_recipe_modelserver_overlay(plan, overlay_dir)
 
     patch = yaml.safe_load(
         (overlay_dir / "patch-vllm.yaml").read_text(encoding="utf-8")

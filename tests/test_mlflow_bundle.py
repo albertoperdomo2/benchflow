@@ -384,3 +384,20 @@ def test_unclassified_historical_runs_keep_evidence_and_status(store, tmp_path):
                 destination / directory / "events.log"
             ).read_text() == "stopped by operator"
             assert directory.split("/")[0] in manifest.evidence
+
+
+def test_prewarmup_keeps_historical_paths_and_downloads_once(store, bundle, tmp_path):
+    uri, client, _ = store
+    for name in ("pre_warmup_output.json", "pre_warmup_output_console.log"):
+        (bundle / "benchmark" / name).write_text("{}")
+    run_id = publish_bundle(bundle, tracking_uri=uri, experiment="test")
+    paths = _run_artifact_sizes(client, run_id)
+    assert {
+        "warmup/pre_warmup_output.json",
+        "warmup/pre_warmup_output_console.log",
+        "results/pre_warmup_output.json",
+        "logs/pre_warmup_output_console.log",
+    } <= set(paths)
+    out = download_bundle(run_id, tmp_path / "out", tracking_uri=uri)
+    assert not (out / "warmup").exists()
+    assert (out / "benchmark/pre_warmup_output.json").read_text() == "{}"

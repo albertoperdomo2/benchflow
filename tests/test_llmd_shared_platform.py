@@ -20,9 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def study_plan():
     return resolve_experiment_matrix(
         load_experiment(
-            ROOT / "experiments/llm-d/epp-tracing/epp-tracing-v1-primary.yaml"
+            ROOT / "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-primary.yaml"
         ),
-        ProfileCatalog.load(ROOT / "profiles"),
+        ProfileCatalog.load(ROOT / "studies/profiles"),
     )[0]
 
 
@@ -42,9 +42,6 @@ def shared_cluster(monkeypatch):
         "_reset_platform_for_state",
         "persist_cluster_platform_state",
         "clear_cluster_platform_state",
-        "setup_llmd",
-        "setup_rhoai",
-        "ensure_lmcache",
     ):
         monkeypatch.setattr(
             platform, name, lambda *a, **kw: pytest.fail("shared platform changed")
@@ -66,7 +63,7 @@ def test_setup_validates_shared_prerequisites_before_changing_services(
     )
     monkeypatch.setattr(llmd, "run_command", lambda cmd, **kw: calls.append(cmd))
     monkeypatch.setattr(
-        platform, "ensure_tracing_plane", lambda *_: calls.append("tracing")
+        "benchflow.tracing.ensure_tracing_plane", lambda *_: calls.append("tracing")
     )
     state_path = tmp_path / "state.json"
     if crds_ready and istio_ready:
@@ -108,9 +105,9 @@ def test_teardown_does_not_reset_the_other_installed_platform(
 def test_study_matrices_preserve_protected_node_affinity(phase, size):
     plans = resolve_experiment_matrix(
         load_experiment(
-            ROOT / f"experiments/llm-d/epp-tracing/epp-tracing-v1-{phase}.yaml"
+            ROOT / f"studies/experiments/llm-d/epp-tracing/epp-tracing-v1-{phase}.yaml"
         ),
-        ProfileCatalog.load(ROOT / "profiles"),
+        ProfileCatalog.load(ROOT / "studies/profiles"),
     )
     assert len(plans) == size
     for plan in plans:

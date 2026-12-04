@@ -38,7 +38,7 @@ For local benchmark execution, install it separately and expose its CLI:
 python3 -m venv /tmp/benchflow-agentx
 /tmp/benchflow-agentx/bin/pip install 'agentx-harness==1.0.14'
 export PATH="/tmp/benchflow-agentx/bin:$PATH"
-bflow benchmark run --run-plan-file runplan.json --output-dir ./results
+bflow benchmark run runplan.json --bundle ./results
 ```
 
 The harness supports Python 3.11–3.13. Keep its environment separate from
@@ -50,7 +50,7 @@ Model families requiring the official 256K corpus should use
 `semianalysis_cc_traces_weka_062126_256k` in their benchmark profile.
 
 BenchFlow saves the command, JSON/CSV exports, request records, and logs.
-It uploads available artifacts to MLflow even when the CLI fails.
+The pipeline finalizer publishes available files to MLflow after a failure. A standalone benchmark leaves them in the bundle for `bflow mlflow publish`.
 Throughput, TTFT, ITL, latency, and request errors use the existing
 AIPerf-compatible metrics/report path. MLflow identifies these runs as
 `benchmark_tool=agentx`; comparisons keep them separate from AIPerf runs.

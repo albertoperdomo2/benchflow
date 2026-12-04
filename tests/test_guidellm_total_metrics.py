@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from benchflow.benchmark.processor.processor import BenchmarkProcessor
-from benchflow.benchmark.run_report_insights import summarize_benchmarks
+from benchflow.reporting.processor import BenchmarkProcessor
+from benchflow.reporting.guidellm import summarize_benchmarks
 from benchflow.benchmark.runtime import extract_metrics_from_benchmark
 
 

@@ -14,7 +14,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from ..models import GuidellmPreWarmupSpec, GuidellmReplaySpec
+from ..contracts.models import GuidellmPreWarmupSpec, GuidellmReplaySpec
 
 
 SYNTHETIC_V073_SHA256 = (

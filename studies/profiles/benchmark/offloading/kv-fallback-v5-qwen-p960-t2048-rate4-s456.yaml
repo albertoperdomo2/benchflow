@@ -1,0 +1,13 @@
+apiVersion: benchflow.io/v1alpha1
+kind: BenchmarkProfile
+metadata:
+  name: kv-fallback-v5-qwen-p960-t2048-rate4-s456
+extends: kv-fallback-v5-qwen-p960-t2048-rate4-s42
+spec:
+  guidellm:
+    backend:
+      extras:
+        body:
+          seed: 456
+    seed:
+      value: 456

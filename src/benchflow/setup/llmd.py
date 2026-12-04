@@ -21,7 +21,7 @@ from ..cluster import (
     run_command,
     run_json_command,
 )
-from ..models import ResolvedRunPlan
+from ..contracts.models import ResolvedRunPlan
 from ..repository import clone_repo
 from ..ui import detail, step, success
 

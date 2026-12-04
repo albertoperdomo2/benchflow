@@ -1,137 +1,160 @@
 from __future__ import annotations
 
 import json
+import os
+from importlib.metadata import PackageNotFoundError, version
+
+import requests
 from pathlib import Path
 
 from ..artifacts import collect_artifacts, collect_execution_logs
-from ..contracts import ExecutionContext, ResolvedRunPlan, ValidationError
-from ..remote_jobs import (
-    generate_remote_job_name,
-    remote_job_artifacts_dir,
-    remote_run_plan_json,
-    run_remote_job,
+from ..cluster import (
+    CommandError,
+    require_any_command,
+    resolve_target_base_url,
+    run_command,
 )
+from ..contracts import ResolvedRunPlan
+from ..remote_jobs import remote_run_plan_json
+from .run_bundle import prepare_bundle, record_step
 
 
-def _write_remote_reference(
-    path: Path,
-    *,
-    job_name: str,
-    remote_path: str,
-    uploaded_to_mlflow: bool,
-    status: str,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(
-            {
-                "remote_job_name": job_name,
-                "remote_path": remote_path,
-                "uploaded_to_mlflow": uploaded_to_mlflow,
-                "status": status,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+def _grafana_base_url(namespace: str) -> str:
+    kubectl = require_any_command("oc", "kubectl")
+    for candidate in dict.fromkeys(
+        (
+            f"{namespace}-grafana",
+            namespace,
+            "benchflow",
+            "grafana",
+            "openshift-monitoring",
+        )
+    ):
+        result = run_command(
+            [kubectl, "get", "route", "-n", candidate, "-o", "json"],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            for route in json.loads(result.stdout or "{}").get("items", []):
+                if "grafana" in route.get("metadata", {}).get("name", ""):
+                    host = route.get("spec", {}).get("host")
+                    if host:
+                        return f"https://{host}"
+    return ""
+
+
+def _capture_versions(plan: ResolvedRunPlan) -> dict[str, str]:
+    versions = {}
+    if plan.benchmark.tool == "guidellm":
+        try:
+            versions["guidellm_version"] = version("guidellm")
+        except PackageNotFoundError:
+            if value := os.environ.get("GUIDELLM_VERSION"):
+                versions["guidellm_version"] = value
+    try:
+        base_url = resolve_target_base_url(
+            plan.deployment.target, plan.deployment.namespace
+        )
+        response = requests.get(
+            f"{base_url.rstrip('/')}/version", timeout=3, verify=False
+        )
+        response.raise_for_status()
+        value = response.json().get("version")
+        if isinstance(value, str) and value:
+            versions["vllm_version"] = value
+    except (CommandError, requests.RequestException, ValueError, AttributeError):
+        pass
+    return versions
 
 
 def collect_plan_artifacts(
     plan: ResolvedRunPlan,
     *,
-    context: ExecutionContext,
-    mlflow_run_id: str = "",
+    bundle: Path,
+    execution_name: str = "",
     benchmark_start_time: str = "",
     benchmark_end_time: str = "",
 ) -> Path:
-    if context.artifacts_dir is None:
-        raise ValidationError("artifacts collection requires an artifacts directory")
-    if plan.target_cluster.enabled():
-        reference_path = context.artifacts_dir / "remote-target-artifacts.json"
-        reference = {}
-        if reference_path.exists():
-            reference = json.loads(reference_path.read_text(encoding="utf-8") or "{}")
-        reference_status = str(reference.get("status") or "").strip()
-        if reference_status in {"materialized", "uploaded"}:
-            return context.artifacts_dir
+    from ..kube.executors import select_executor, TargetJobExecutor
 
-        execution_pod_count = 0
-        if context.execution_name:
-            execution_pod_count = collect_execution_logs(
-                plan,
-                artifacts_dir=context.artifacts_dir,
-                execution_name=context.execution_name,
-            )
-        job_name = str(reference.get("remote_job_name") or "").strip()
-        if not job_name:
-            job_name = generate_remote_job_name(plan, "artifacts")
-        remote_path = str(reference.get("remote_path") or "").strip()
-        if not remote_path:
-            remote_path = remote_job_artifacts_dir(job_name)
-        _write_remote_reference(
-            reference_path,
-            job_name=job_name,
-            remote_path=remote_path,
-            uploaded_to_mlflow=False,
-            status="collecting",
+    root = Path(bundle)
+    manifest = prepare_bundle(plan, root)
+    start = benchmark_start_time or manifest.measurement_window.get("start", "")
+    end = benchmark_end_time or manifest.measurement_window.get("end", "")
+    executor = select_executor(plan, target_api=True)
+
+    def local(scoped):
+        external = (
+            scoped.deployment.target.discovery == "static" and not scoped.stages.deploy
         )
+        collect_artifacts(
+            scoped,
+            artifacts_dir=root,
+            execution_name=execution_name,
+            include_workload=not external,
+            include_manifests=not external,
+            benchmark_start_time=start,
+            benchmark_end_time=end,
+        )
+        path = root / "metadata.json"
+        if path.is_file():
+            metadata = json.loads(path.read_text())
+            metadata.update(_capture_versions(scoped))
+            try:
+                url = scoped.target_cluster.grafana_url or _grafana_base_url(
+                    scoped.deployment.namespace
+                )
+            except (CommandError, ValueError):
+                url = ""
+            if url:
+                metadata["grafana"] = {
+                    "base_url": url,
+                    "namespace": scoped.deployment.namespace,
+                    "release": scoped.deployment.target.scoped_release_name(
+                        scoped.deployment.release_name
+                    ),
+                }
+            path.write_text(json.dumps(metadata, indent=2))
 
-        remote = run_remote_job(
+    try:
+        executor.run_bundle(
             plan,
             job_kind="artifacts",
-            job_name=job_name,
-            args_builder=lambda _job_name: [
-                "artifacts",
+            bundle=root,
+            local=local,
+            args=lambda remote: [
                 "collect",
+                "artifacts",
                 "--run-plan-json",
                 remote_run_plan_json(plan),
-                *(
-                    ["--benchmark-start-time", benchmark_start_time]
-                    if benchmark_start_time
-                    else []
-                ),
-                *(
-                    ["--benchmark-end-time", benchmark_end_time]
-                    if benchmark_end_time
-                    else []
-                ),
-                "--artifacts-dir",
-                remote_path,
+                "--bundle",
+                str(remote),
+                *(["--start", start] if start else []),
+                *(["--end", end] if end else []),
             ],
-            mount_results_pvc=True,
+            evidence=(
+                "metadata.json",
+                "logs",
+                "manifests",
+                "platform-state",
+                "profiling",
+                "runtime-artifacts",
+                "traces",
+            ),
         )
-        metadata_path = context.artifacts_dir / "metadata.json"
-        metadata = {}
-        if metadata_path.exists():
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8") or "{}")
-        metadata["execution_name"] = context.execution_name
-        metadata["execution_pods"] = execution_pod_count
-        metadata["target_artifacts_job"] = remote.job_name
-        metadata["target_artifacts_uploaded_to_mlflow"] = False
-        metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-        _write_remote_reference(
-            reference_path,
-            job_name=remote.job_name,
-            remote_path=remote_path,
-            uploaded_to_mlflow=False,
-            status="collected",
+        if execution_name and isinstance(executor, TargetJobExecutor):
+            count = collect_execution_logs(
+                plan, artifacts_dir=root, execution_name=execution_name
+            )
+            path = root / "metadata.json"
+            metadata = json.loads(path.read_text())
+            metadata.update(execution_name=execution_name, execution_pods=count)
+            path.write_text(json.dumps(metadata, indent=2))
+    except Exception as exc:
+        record_step(
+            plan, root, "collect-artifacts", "failed", outcome="failed", error=str(exc)
         )
-        return context.artifacts_dir
-    if plan.deployment.target.discovery == "static" and not plan.stages.deploy:
-        return collect_artifacts(
-            plan,
-            artifacts_dir=context.artifacts_dir,
-            execution_name=context.execution_name or "",
-            include_execution_logs=True,
-            include_workload=False,
-            include_manifests=False,
-            benchmark_start_time=benchmark_start_time,
-            benchmark_end_time=benchmark_end_time,
-        )
-    return collect_artifacts(
-        plan,
-        artifacts_dir=context.artifacts_dir,
-        execution_name=context.execution_name,
-        benchmark_start_time=benchmark_start_time,
-        benchmark_end_time=benchmark_end_time,
-    )
+        raise
+    record_step(plan, root, "collect-artifacts", "succeeded")
+    return root

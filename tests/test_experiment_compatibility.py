@@ -28,15 +28,16 @@ EXPECTED = json.loads(FIXTURE.read_text())
 # These examples were part of the original compatibility audit, but Git
 # intentionally ignores *.experimental.yaml. Check their fingerprints when present.
 OPTIONAL_EXAMPLES = {
-    "llm-d/offloading/qwen3-32b-storage-offloading.experimental.yaml",
-    "rhaiis/glm-5-2-fp8.experimental.yaml",
+    "experiments/llm-d/offloading/qwen3-32b-storage-offloading.experimental.yaml",
+    "experiments/vllm/glm-5-2-fp8.experimental.yaml",
 }
 
 
 def _examples() -> set[str]:
     return {
-        path.relative_to(EXPERIMENTS).as_posix()
-        for path in EXPERIMENTS.rglob("*.yaml")
+        path.relative_to(ROOT).as_posix()
+        for directory in (EXPERIMENTS, ROOT / "studies/experiments")
+        for path in directory.rglob("*.yaml")
         if not path.name.endswith(".experimental.yaml")
     }
 
@@ -76,7 +77,7 @@ def _snapshot(path: Path, catalog: ProfileCatalog) -> dict[str, str | int]:
 
 @pytest.fixture(scope="module")
 def catalog():
-    return ProfileCatalog.load(ROOT / "profiles")
+    return {"experiments": ProfileCatalog.load(), "studies": ProfileCatalog.load(ROOT / "studies/profiles")}
 
 
 def test_snapshot_covers_catalog():
@@ -85,21 +86,21 @@ def test_snapshot_covers_catalog():
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))
 def test_experiment_renders_and_reloads(name, catalog):
-    path = EXPERIMENTS / name
+    path = ROOT / name
     if name in OPTIONAL_EXAMPLES and not path.exists():
         pytest.skip("local experimental example")
-    assert _snapshot(path, catalog) == EXPECTED[name]
+    assert _snapshot(path, catalog[name.split("/")[0]]) == EXPECTED[name]
 
 
 if __name__ == "__main__":
     if sys.argv[1:] != ["--update"]:
         raise SystemExit("Pass --update to regenerate the compatibility snapshot")
-    profiles = ProfileCatalog.load(ROOT / "profiles")
+    profiles = {"experiments": ProfileCatalog.load(), "studies": ProfileCatalog.load(ROOT / "studies/profiles")}
     snapshot = {}
     for name in sorted(_examples() | OPTIONAL_EXAMPLES):
-        path = EXPERIMENTS / name
+        path = ROOT / name
         if name in OPTIONAL_EXAMPLES and not path.exists():
             snapshot[name] = EXPECTED[name]
         else:
-            snapshot[name] = _snapshot(path, profiles)
+            snapshot[name] = _snapshot(path, profiles[name.split("/")[0]])
     FIXTURE.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n")

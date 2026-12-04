@@ -69,8 +69,8 @@ These couplings, more than missing base classes, are what stop steps from runnin
    PVC, ServiceAccount and Secret names are also hardcoded ([PVC](../src/benchflow/orchestration/tekton.py#L140)). The controller watches a single namespace.
 7. **Reservations follow PipelineRuns only.** The controller releases a reservation when its PipelineRun finishes, or when both the PipelineRun and its submission ConfigMap are gone. It derives the active setup key only from admitted reservations. A deployment without a reservation is invisible to setup-key ordering. [Release](../src/benchflow/kueue.py#L1301) · [Active key](../src/benchflow/kueue.py#L1356)
 8. **The matrix supervisor bypasses admission.** It runs platform setup before its children are admitted. [Supervisor](../src/benchflow/orchestration/service.py#L474)
-9. **llm-d deploys can't be previewed.** `deploy_llmd` clones the guide, edits files in place and runs `helm install` in one function. RHOAI and RHAIIS already have renderers. [deploy_llmd](../src/benchflow/deploy/llmd.py#L2865)
-10. **Deployment `options` is an untyped dict.** About 16 keys, including `lmcache`, `storage_offloading`, `distributed`, `mooncake_store`, `epp_config` and `startup_probe`. [DeploymentProfileSpec](../src/benchflow/models.py#L483)
+9. **llm-d deploys can't be previewed.** `deploy_llmd` clones the guide, edits files in place and runs `helm install` in one function. RHOAI and vLLM already have renderers. [deploy_llmd](../src/benchflow/deploy/llmd.py#L2865)
+10. **Deployment `options` is an untyped dict.** About 16 keys, including `lmcache`, `storage_offloading`, `distributed`, `mooncake_store`, `epp_config` and `startup_probe`. [DeploymentProfileSpec](../src/benchflow/contracts/models.py)
 11. **Platform branching is scattered.** There are 31 `platform ==` / `platform in` branches across 10 files.
 12. **The installed package can't find its profiles.** `profiles/` and `tekton/` live at the repo root and are found by searching upward for `pyproject.toml`. [Discovery](../src/benchflow/cluster.py#L86)
 13. **The CLI has two layers and 21 top-level groups.** Click commands are converted to `argparse.Namespace` ([adapter](../src/benchflow/commands/shared.py#L57)). Each experiment command carries 34 options ([options](../src/benchflow/commands/shared.py#L538)). The Tekton tasks mix `bflow task …`, public commands, and inline shell that coordinates through marker files.
@@ -88,7 +88,7 @@ src/benchflow/
   contracts/     Experiment, profile kinds, RunPlan, BundleManifest, DeploymentRef (data only)
   config/        profile catalog (built-in + user dirs, extends), resolver, matrix expansion, --set
   kube/          KubeContext (explicit kubeconfig + namespace), client helpers, executors
-  platforms/     Platform base class; llmd/, rhoai/, rhaiis/
+  platforms/     Platform base class; llmd/, rhoai/, vllm/
   features/      lmcache, tracing, storage_offloading, mooncake, host_paths, ... (typed options + hooks)
   benchmarks/    BenchmarkRunner and ResultReader base classes; guidellm/, aiperf/ (+agentx), inference_perf/, forge/ (reader only)
   captures/      nsys, epp_pprof, serving_diagnostics, lmcache_readback
@@ -117,7 +117,7 @@ Base classes exist only where two or more implementations do. Single-implementat
 
 ### 5.1 `Platform`
 
-Implementations: `llm-d`, `rhoai`, `rhaiis`. Replaces the platform branches in `toolbox/platform.py`, `renderers/deployment.py`, `artifacts.py`, `gpu_resources.py` and others.
+Implementations: `llm-d`, `rhoai`, `vllm`. Replaces the platform branches in `toolbox/platform.py`, `renderers/deployment.py`, `artifacts.py`, `gpu_resources.py` and others.
 
 ```python
 class Platform(ABC):
@@ -156,7 +156,7 @@ The pipeline iterates over the features enabled for a plan, phase by phase. Each
 
 ### 5.3 `BenchmarkRunner` and `ResultReader`
 
-Running and reading are separate, because the tools differ: Forge only has results to read, and Inference Perf has no comparison reader yet.
+Execution and reading have separate interfaces. Forge imports existing results, and Inference Perf reads lifecycle measurements from its native summary.
 
 ```python
 class BenchmarkRunner(ABC):
@@ -170,7 +170,7 @@ class ResultReader(ABC):
     def read(self, bundle) -> BenchmarkResults: ...
 ```
 
-Runners: GuideLLM, AIPerf (AgentX shares it), Inference Perf. Readers: GuideLLM, AIPerf/AgentX, Forge.
+Runners: GuideLLM, AIPerf (AgentX shares it), Inference Perf. Readers: GuideLLM, AIPerf/AgentX, Inference Perf, Forge.
 
 ### 5.4 `Executor`
 
@@ -413,7 +413,7 @@ A test checks every pipeline parameter binding against the task's declared param
 | `bundle` | `init`, `validate`, `compare-replays` |
 | `profiles` | `list`, `show` |
 | `image`, `skill` | `build`, `install` (unchanged) |
-| `internal` (hidden) | `resolve-stages`, `finalize`, `publish-matrix-result`, `matrix-supervisor`, `capacity-controller` |
+| `internal` (hidden) | `resolve-stages`, `finalize`, `matrix-supervisor`, `capacity-controller`, `probe` |
 
 **Rules:**
 
@@ -446,7 +446,7 @@ A test checks every pipeline parameter binding against the task's declared param
 
 ### 12.1 Overrides and `--set`
 
-- **The schema doesn't change.** `spec.overrides` and `spec.model_overrides` keep their current shape and merge rules (documented in [ADVANCED.md](ADVANCED.md#experiments)). No fields move.
+- **The schema doesn't change.** `spec.overrides` and `spec.model_overrides` keep their current shape and merge rules (documented in [ADVANCED.md](ADVANCED.md#profiles-and-runplans)). No fields move.
 - **`--set` patches the Experiment before resolution.** Paths are relative to `spec`, and values parse as YAML: `--set overrides.scale.replicas=2`, `--set overrides.benchmark.concurrency=[4,8,16]`, `--set stages.cleanup=false`, `--set execution.priority=100`.
 - **`--set` is limited to documented fields:** `overrides.*`, `model_overrides.*`, `stages.*`, `mlflow.*`, `execution.*`, `target.*`. The result is validated by the same loader as YAML, so CLI and YAML can't drift, and precedence is simply the Experiment's own.
 
@@ -470,13 +470,28 @@ Profiles, Tekton tasks and pipelines, and bootstrap manifests ship in the packag
 
 ---
 
+### 12.4 Public documentation on GitHub Pages
+
+Ship a searchable documentation site alongside the CLI. Keep the README as the short entry point and give users a clear route from installation to the result they need. The site has four sections.
+
+- **Get started.** Import a saved benchmark and open its HTML report on a laptop. A separate cluster quickstart takes a small experiment through resolution, admission and retrieval.
+- **How-to guides.** Cover platform setup, deployment and deletion, running an external endpoint benchmark, collecting evidence, publishing to MLflow, restoring a historical run and comparing results. Each guide states what the reader needs, the commands to run and how to recognize success.
+- **Concepts.** Explain profiles, immutable RunPlans, Tekton, Kueue, deployment ownership, namespaces and local versus target execution. Show both cluster topologies.
+- **Reference and troubleshooting.** Generate the command reference from the actual Click groups. Document profile inheritance and the bundle layout with runnable examples. Explain how to inspect a queued execution, recover an interrupted publication and find a retained deployment.
+
+Build the site with Sphinx and the Read the Docs theme. Use accessible navigation, search, syntax highlighting and copyable examples. CI builds documentation changes with warnings treated as errors and checks the examples against the CLI. Publishing uses GitHub Pages on the default branch. Pull requests build the same site for review. [Sphinx documentation](https://www.sphinx-doc.org/en/master/usage/quickstart.html) · [GitHub Pages workflow](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages)
+
 ## 13. Delivery plan
 
 ### Implemented on the refactor branch
 
-- The compatibility fixture records each experiment's rendered children, serialized RunPlans and matrix supervisor, or its expected validation error. Task binding tests cover the corrected `verify_completions` switch. Import checks cover the package boundaries. [Compatibility tests](../tests/test_experiment_compatibility.py)
-- Local files can now move through raw import, single-run or comparison reporting, MLflow publication and download. A metrics archive can be plotted directly. Publication has offline tests for interrupted uploads and lost run-creation responses. [Standalone results guide](ADVANCED.md#standalone-results)
-- Pipeline runs still use the existing benchmark, upload and finalization tasks. Moving their MLflow writes to a single finalizer and capturing Grafana context during collection belong to slice 2. Standalone publication uses Grafana metadata already present in the bundle. Deployment reservations, platform lifecycle extraction and bootstrap roles follow in later slices.
+- Saved and external results support bundle import, HTML reporting, local comparison, resumable MLflow publication and restoration. Prometheus archives support named report profiles. Inference Perf exposes its lifecycle measurements alongside the GuideLLM, AIPerf and AgentX readers. [Results guide](site/guides/publish.rst)
+- Tekton calls the same operational commands as the CLI. Benchmark steps write files. A single finalizer records the outcome, collects remaining evidence, deletes or hands off the deployment, generates reports and publishes to MLflow. Cancellation preserves finalization time. [Pipeline](../tekton/pipelines/e2e.yaml)
+- Standalone releases carry an owner, a saved RunPlan and a reservation. The bootstrap roles configure execution, deployment and coordination namespaces, credentials and persistent claims. Direct serving uses the platform identifier `vllm`. [Lifecycle guide](site/guides/lifecycle.rst) · [Cluster guide](site/guides/cluster.rst)
+- The wheel carries the base profile and Tekton catalogs. Single-parent inheritance and an opt-in study catalog replace duplicate definitions. The missing 24 GiB RHOAI offload profile now resolves. LMCache examples require a supplied runtime image. [Study catalog](../studies/README.md)
+- The searchable GitHub Pages site has working quickstarts, an extension guide, troubleshooting and a CLI reference generated from Click. [Site source](site/index.rst) · [Build and deployment workflow](../.github/workflows/docs.yaml)
+
+Local qualification covers the shipped catalogs, rendered PipelineRuns, fake cluster APIs, actual llm-d Helm and Kustomize inputs, and a local MLflow tracking store. The real-cluster checks in the delivery table still require a separately authorized run. This section records current behavior; the original problem statements and compatibility baseline below describe the starting point.
 
 ### Sequence
 
@@ -524,8 +539,9 @@ Starting at v0.9.0 removes BenchFlow's dedicated render-service path along with 
 
 ## 14. Open items
 
-1. Where study profiles, experiments, reports and launcher scripts live: a separate directory or repository, outside the built-in set. This doesn't block any slice.
-2. Whether held reservations need a maximum lifetime. They start without one; `bflow cluster status` and `bflow deploy list` make them visible.
+Study-specific assets live in the repository under `studies/`.
+
+One operational question remains. Decide whether held reservations need a maximum lifetime. They start without one; `bflow cluster status` and `bflow deploy list` make them visible.
 
 ---
 

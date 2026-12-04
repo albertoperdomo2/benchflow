@@ -1,6 +1,6 @@
 ---
 name: benchflow
-description: Use BenchFlow to author, validate, run, monitor, diagnose, cancel, or clean up profile-based LLM inference benchmark experiments and inspect their MLflow outputs.
+description: Use BenchFlow to author, validate, run, monitor, diagnose, cancel, or clean up profile-based LLM inference benchmark experiments and import, report on or transfer saved benchmark results.
 ---
 
 # BenchFlow

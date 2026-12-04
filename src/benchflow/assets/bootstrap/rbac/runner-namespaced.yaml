@@ -48,7 +48,7 @@ metadata:
     benchflow.io/purpose: runner-rbac
 subjects:
   - kind: ServiceAccount
-    name: benchflow-runner
+    name: "{{ BENCHFLOW_RUNNER }}"
     namespace: "{{ BENCHFLOW_NAMESPACE }}"
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -65,7 +65,7 @@ metadata:
     benchflow.io/purpose: runner-rbac
 subjects:
   - kind: ServiceAccount
-    name: benchflow-runner
+    name: "{{ BENCHFLOW_RUNNER }}"
     namespace: "{{ BENCHFLOW_NAMESPACE }}"
 roleRef:
   apiGroup: rbac.authorization.k8s.io

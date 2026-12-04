@@ -1,0 +1,26 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: benchflow-coordination, namespace: "{{ COORDINATION_NAMESPACE }}"}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps", "services"]
+    verbs: ["create", "get", "list", "watch", "patch", "update", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create", "get", "list", "watch", "patch", "update", "delete", "deletecollection"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "daemonsets"]
+    verbs: ["create", "get", "list", "watch", "patch", "update", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "get", "list", "watch", "patch", "update", "delete"]
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["podmonitors", "servicemonitors"]
+    verbs: ["create", "get", "list", "watch", "patch", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: "bflow-{{ BENCHFLOW_NAMESPACE }}-{{ BENCHFLOW_RUNNER }}", namespace: "{{ COORDINATION_NAMESPACE }}"}
+subjects:
+  - {kind: ServiceAccount, name: "{{ BENCHFLOW_RUNNER }}", namespace: "{{ BENCHFLOW_NAMESPACE }}"}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: benchflow-coordination}

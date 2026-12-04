@@ -1,14 +1,14 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: benchflow-runner-admin
+  name: "benchflow-runner-admin-{{ BENCHFLOW_NAMESPACE }}"
   namespace: istio-system
   labels:
     app.kubernetes.io/name: benchflow
     benchflow.io/purpose: runner-rbac
 subjects:
   - kind: ServiceAccount
-    name: benchflow-runner
+    name: "{{ BENCHFLOW_RUNNER }}"
     namespace: "{{ BENCHFLOW_NAMESPACE }}"
 roleRef:
   apiGroup: rbac.authorization.k8s.io

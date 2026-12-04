@@ -6,7 +6,7 @@ Start with BenchFlow's own surface and then use cluster-native evidence:
 
 ```bash
 bflow experiment list --namespace benchflow
-bflow logs <execution-name> --namespace benchflow --all
+bflow experiment logs <execution-name> --namespace benchflow --all
 ```
 
 Use the relevant command's `--help`; select a single failed step when full logs
@@ -29,7 +29,8 @@ Use BenchFlow commands when they cover the operation:
 
 ```bash
 bflow experiment cancel <execution-name>
-bflow experiment cleanup <experiment.yaml>
+bflow deploy list --namespace <execution-namespace>
+bflow deploy delete --deployment-ref ./release/deployment-ref.json
 ```
 
 Confirm exact syntax with `--help`. After cancellation or cleanup, verify both
@@ -45,3 +46,8 @@ otherwise mutating MLflow runs, experiments, or artifacts.
 When reporting a failure or comparison, include the run link or run ID, profile
 names, resolved model/runtime shape, benchmark load, validity caveats, and the
 specific artifacts or metrics supporting the conclusion.
+
+
+## Offline results
+
+Use `bflow bundle init` to import native benchmark output. Run `bflow report run BUNDLE` for one run or `bflow report compare A B -o comparison.html` to compare like workloads. For collected Prometheus samples, use `bflow report metrics BUNDLE -o metrics.html`. Use `bflow mlflow download RUN_ID -o DIRECTORY` to recover an existing run. Publication uses `bflow mlflow publish BUNDLE --experiment NAME`; keep the receipt to resume an interrupted transfer.

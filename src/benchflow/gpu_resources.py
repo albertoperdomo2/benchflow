@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from .models import ResolvedDeployment, RuntimeSpec, ValidationError
+from .contracts.models import ResolvedDeployment, RuntimeSpec, ValidationError
 
 NVIDIA_GPU_RESOURCE = "nvidia.com/gpu"
 
@@ -52,7 +52,7 @@ def gpu_count_per_pod(deployment: ResolvedDeployment) -> int:
     runtime = deployment.runtime
     distributed = deployment.options.get("distributed") or {}
     if not (
-        deployment.platform == "rhaiis"
+        deployment.platform == "vllm"
         and deployment.mode == "raw-vllm"
         and distributed.get("enabled") is True
     ):

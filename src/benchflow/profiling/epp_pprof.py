@@ -10,7 +10,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from ..cluster import require_any_command, run_json_command
 from ..llmd_epp import resolve_llmd_epp_identity
-from ..models import EppPprofSpec, ResolvedRunPlan
+from ..contracts.models import EppPprofSpec, ResolvedRunPlan
 from ..ui import detail, step
 
 _METRICS_PORT = 9090

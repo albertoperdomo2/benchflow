@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 import yaml
 
+from benchflow import captures
 from benchflow.deploy.llmd import (
-    _ensure_epp_pprof_rbac,
+    render_epp_pprof_rbac,
     _patch_scheduler_values,
 )
 from benchflow.benchmark import BenchmarkRunFailed
@@ -20,7 +21,7 @@ from benchflow.loaders import (
     load_run_plan_data,
 )
 from benchflow.matrix import resolve_experiment_matrix
-from benchflow.mlflow_upload import _benchmark_workspace_artifact_root
+from benchflow.mlflow.artifacts import _benchmark_workspace_artifact_root
 from benchflow.models import EppPprofSpec, ValidationError
 from benchflow.profiling.epp_pprof import EppPprofCaptureError, EppPprofSession
 from benchflow.toolbox import benchmark as benchmark_toolbox
@@ -47,7 +48,7 @@ spec:
 """,
         encoding="utf-8",
     )
-    catalog = ProfileCatalog.load(REPO_ROOT / "profiles")
+    catalog = ProfileCatalog.load(REPO_ROOT / "studies/profiles")
     return resolve_experiment_matrix(load_experiment(experiment), catalog)[0]
 
 
@@ -98,7 +99,7 @@ spec:
 
 def test_packaged_epp_pprof_profile_uses_reliable_cpu_queries() -> None:
     profile = load_metrics_profile(
-        REPO_ROOT / "profiles/metrics/epp-tracing/epp-tracing-full-pprof.yaml"
+        REPO_ROOT / "studies/profiles/metrics/epp-tracing/epp-tracing-full-pprof.yaml"
     )
 
     assert profile.spec.queries["epp_cpu_cores"] == (
@@ -164,7 +165,7 @@ spec:
 """,
         encoding="utf-8",
     )
-    catalog = ProfileCatalog.load(REPO_ROOT / "profiles")
+    catalog = ProfileCatalog.load(REPO_ROOT / "studies/profiles")
 
     with pytest.raises(ValidationError, match="only for llm-d"):
         resolve_experiment_matrix(load_experiment(experiment_path), catalog)
@@ -177,33 +178,22 @@ def test_router_values_make_pprof_explicitly_opt_in(
     values_path.write_text("router: {}\n", encoding="utf-8")
 
     _patch_scheduler_values(
-        tracing_plan, values_path, recipe_layout=True, router_chart=True
+        tracing_plan, values_path
     )
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
     assert values["router"]["epp"]["flags"]["enable-pprof"] is False
 
     tracing_plan.metrics.epp_pprof = EppPprofSpec()
     _patch_scheduler_values(
-        tracing_plan, values_path, recipe_layout=True, router_chart=True
+        tracing_plan, values_path
     )
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
     assert values["router"]["epp"]["flags"]["enable-pprof"] is True
 
 
-def test_epp_pprof_rbac_is_scoped_to_debug_endpoint(monkeypatch, tracing_plan) -> None:
+def test_epp_pprof_rbac_is_scoped_to_debug_endpoint(tracing_plan) -> None:
     tracing_plan.metrics.epp_pprof = EppPprofSpec()
-    calls: list[tuple[list[str], str]] = []
-
-    def fake_run_command(args, *, input_text=None, **_kwargs):
-        calls.append((args, input_text or ""))
-        return type("Result", (), {"returncode": 0})()
-
-    monkeypatch.setattr("benchflow.deploy.llmd.run_command", fake_run_command)
-
-    _ensure_epp_pprof_rbac(tracing_plan, "oc")
-
-    documents = list(yaml.safe_load_all(calls[0][1]))
-    role, binding = documents
+    role, binding = render_epp_pprof_rbac(tracing_plan)
     assert role["kind"] == "ClusterRole"
     assert role["rules"] == [
         {
@@ -378,6 +368,7 @@ def test_mlflow_fallback_preserves_pprof_subtree() -> None:
 def test_benchmark_starts_pprof_at_load_generator_launch(
     monkeypatch, tmp_path: Path, tracing_plan
 ) -> None:
+    monkeypatch.setenv("BENCHFLOW_TARGET_JOB", "1")
     tracing_plan.metrics.epp_pprof = EppPprofSpec(
         start_delay_seconds=7, cpu_duration_seconds=11, collect_heap=False
     )
@@ -394,24 +385,22 @@ def test_benchmark_starts_pprof_at_load_generator_launch(
             events.append(("finish", ended_at))
 
     def fake_run_benchmark(**kwargs):
-        events.append(kwargs["extra_tags"])
         kwargs["on_load_generator_launch"]()
         return "run-id", "start", "end"
 
-    monkeypatch.setattr(benchmark_toolbox, "EppPprofSession", FakeSession)
+    monkeypatch.setattr(captures, "EppPprofSession", FakeSession)
     monkeypatch.setattr(benchmark_toolbox, "run_benchmark", fake_run_benchmark)
 
     outcome = benchmark_toolbox.run_plan_benchmark(
         tracing_plan,
         target_url="http://example.test",
-        output_dir=tmp_path,
-        enable_mlflow=False,
+        bundle=tmp_path,
     )
 
-    assert outcome.run_id == "run-id"
+    assert outcome.start_time and outcome.end_time
     assert "start" in events
-    assert ("finish", "end") in events
-    tags = next(event for event in events if isinstance(event, dict))
+    assert ("finish", outcome.end_time) in events
+    tags = json.loads((tmp_path / "bundle.json").read_text())["tags"]
     assert tags["epp_pprof"] == "true"
     assert tags["epp_pprof_start_delay_seconds"] == "7"
     assert tags["epp_pprof_cpu_duration_seconds"] == "11"
@@ -420,6 +409,7 @@ def test_benchmark_starts_pprof_at_load_generator_launch(
 def test_successful_benchmark_fails_when_required_pprof_is_incomplete(
     monkeypatch, tmp_path: Path, tracing_plan
 ) -> None:
+    monkeypatch.setenv("BENCHFLOW_TARGET_JOB", "1")
     tracing_plan.metrics.epp_pprof = EppPprofSpec(start_delay_seconds=0)
 
     class FakeSession:
@@ -432,7 +422,7 @@ def test_successful_benchmark_fails_when_required_pprof_is_incomplete(
         def finish(self, _ended_at):
             raise EppPprofCaptureError("expected 2 EPP pods, discovered 1")
 
-    monkeypatch.setattr(benchmark_toolbox, "EppPprofSession", FakeSession)
+    monkeypatch.setattr(captures, "EppPprofSession", FakeSession)
     monkeypatch.setattr(
         benchmark_toolbox,
         "run_benchmark",
@@ -443,13 +433,11 @@ def test_successful_benchmark_fails_when_required_pprof_is_incomplete(
         benchmark_toolbox.run_plan_benchmark(
             tracing_plan,
             target_url="http://example.test",
-            output_dir=tmp_path,
-            enable_mlflow=False,
-        )
+            bundle=tmp_path,
+            )
 
-    assert exc.value.run_id == "run-id"
-    assert exc.value.start_time == "start"
-    assert exc.value.end_time == "end"
+    assert exc.value.start_time
+    assert exc.value.end_time
     assert (
         _benchmark_workspace_artifact_root(Path("pprof/epp/pod-a/cpu.pprof"))
         == "benchmark"

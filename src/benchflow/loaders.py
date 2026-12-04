@@ -9,7 +9,11 @@ from typing import Any
 
 import yaml
 
-from .models import (
+from .llmd_layout import validate_repo_ref
+from .platforms.options import platform_options
+from .config.profiles import documents, file_document, read_mapping
+from .contracts.models import (
+    resource_name,
     AiperfBenchmarkSpec,
     InferencePerfBenchmarkSpec,
     BenchmarkProfile,
@@ -739,6 +743,9 @@ def _target_cluster_from_dict(raw: dict[str, Any] | None) -> ClusterTargetSpec:
     if not isinstance(host_aliases_raw, dict):
         raise ValidationError("target_cluster.host_aliases must be a mapping")
     return ClusterTargetSpec(
+        grafana_url=str(raw.get("grafana_url") or ""),
+        name=str(raw.get("name") or ""),
+        coordination_namespace=str(raw.get("coordination_namespace") or "benchflow"),
         kubeconfig=str(raw.get("kubeconfig", "") or ""),
         kubeconfig_secret=str(raw.get("kubeconfig_secret", "") or ""),
         host_aliases={
@@ -780,12 +787,7 @@ def _experiment_target_from_dict(raw: dict[str, Any] | None) -> ExperimentTarget
     )
 
 
-def load_yaml_file(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    if not isinstance(data, dict):
-        raise ValidationError(f"{path} does not contain a mapping document")
-    return data
+load_yaml_file = read_mapping
 
 
 def _runtime_from_dict(raw: dict[str, Any] | None) -> RuntimeSpec:
@@ -855,14 +857,14 @@ def _storage_from_dict(raw: dict[str, Any] | None) -> ModelStorageSpec:
     )
 
 
-def _rhaiis_raw_vllm_options_from_dict(raw: Any) -> dict[str, Any]:
+def _vllm_options_from_dict(raw: Any) -> dict[str, Any]:
     raw = raw or {}
     if not isinstance(raw, dict):
         raise ValidationError("spec.options must be a mapping")
     unknown = sorted(set(raw) - {"model_path", "distributed"})
     if unknown:
         raise ValidationError(
-            "unsupported rhaiis raw-vllm spec.options fields: " + ", ".join(unknown)
+            "unsupported vllm spec.options fields: " + ", ".join(unknown)
         )
 
     normalized: dict[str, Any] = {}
@@ -922,13 +924,18 @@ def _benchmark_requirements_from_dict(
 
 
 def load_experiment(path: Path) -> Experiment:
-    raw = load_yaml_file(path)
+    return load_experiment_data(load_yaml_file(path), path)
+
+
+def load_experiment_data(raw: dict, path: Path | str = "experiment") -> Experiment:
     if raw.get("kind") != "Experiment":
         raise ValidationError(f"{path} is not an Experiment")
 
     metadata = parse_metadata(raw)
     spec = raw.get("spec") or {}
 
+    if set(spec.get("target_cluster") or {}) & {"name", "coordination_namespace", "grafana_url"}:
+        raise ValidationError("Target registration controls the target name and coordination namespace")
     experiment_spec = ExperimentSpec(
         model=parse_model_spec(spec.get("model") or {}),
         deployment_profile=normalize_profile_refs(
@@ -940,7 +947,8 @@ def load_experiment(path: Path) -> Experiment:
         metrics_profile=normalize_profile_refs(
             spec.get("metrics_profile", "detailed"), "spec.metrics_profile"
         ),
-        namespace=str(spec.get("namespace", "benchflow")),
+        namespace=resource_name(spec.get("namespace", "benchflow"), "spec.namespace"),
+        _namespace_explicit="namespace" in spec,
         service_account=str(spec.get("service_account", "benchflow-runner")),
         ttl_seconds_after_finished=int(spec.get("ttl_seconds_after_finished", 3600)),
         stages=StageSpec.from_dict(spec.get("stages")),
@@ -1357,15 +1365,20 @@ def _resolved_benchmark_profile_spec_from_dict(
     )
 
 
-def load_deployment_profile(path: Path) -> DeploymentProfile:
-    raw = load_yaml_file(path)
+def _platform_id(value: object) -> str:
+    # Old saved RunPlans still identify direct vLLM deployment by its former name.
+    return "vllm" if value == "rhaiis" else str(value)
+
+
+def load_deployment_profile(path: Path, *, raw: dict | None = None) -> DeploymentProfile:
+    raw = file_document(path) if raw is None else raw
     if raw.get("kind") != "DeploymentProfile":
         raise ValidationError(f"{path} is not a DeploymentProfile")
 
     metadata = parse_metadata(raw)
     spec = raw.get("spec") or {}
     profile_spec = DeploymentProfileSpec(
-        platform=str(spec.get("platform", "")),
+        platform=_platform_id(spec.get("platform", "")),
         mode=str(spec.get("mode", "")),
         runtime=_runtime_from_dict(spec.get("runtime")),
         model_storage=_storage_from_dict(spec.get("model_storage")),
@@ -1381,14 +1394,14 @@ def load_deployment_profile(path: Path) -> DeploymentProfile:
         ),
         scheduler_profile=str(spec.get("scheduler_profile", "")),
         scheduler_image=str(spec.get("scheduler_image", "")),
-        options=dict(spec.get("options") or {}),
+        options=platform_options(_platform_id(spec.get("platform", "")), spec.get("options")),
     )
+    if profile_spec.platform == "llm-d":
+        validate_repo_ref(profile_spec.repo_ref)
     if not profile_spec.platform:
         raise ValidationError(f"{path} is missing spec.platform")
     if not profile_spec.mode:
         raise ValidationError(f"{path} is missing spec.mode")
-    if profile_spec.platform == "rhaiis" and profile_spec.mode == "raw-vllm":
-        profile_spec.options = _rhaiis_raw_vllm_options_from_dict(spec.get("options"))
 
     return DeploymentProfile(
         api_version=str(raw.get("apiVersion", "benchflow.io/v1alpha1")),
@@ -1398,8 +1411,8 @@ def load_deployment_profile(path: Path) -> DeploymentProfile:
     )
 
 
-def load_benchmark_profile(path: Path) -> BenchmarkProfile:
-    raw = load_yaml_file(path)
+def load_benchmark_profile(path: Path, *, raw: dict | None = None) -> BenchmarkProfile:
+    raw = file_document(path) if raw is None else raw
     if raw.get("kind") != "BenchmarkProfile":
         raise ValidationError(f"{path} is not a BenchmarkProfile")
 
@@ -1483,8 +1496,8 @@ def _epp_pprof_spec_from_dict(raw: object, field_name: str) -> EppPprofSpec | No
     )
 
 
-def load_metrics_profile(path: Path) -> MetricsProfile:
-    raw = load_yaml_file(path)
+def load_metrics_profile(path: Path, *, raw: dict | None = None) -> MetricsProfile:
+    raw = file_document(path) if raw is None else raw
     if raw.get("kind") != "MetricsProfile":
         raise ValidationError(f"{path} is not a MetricsProfile")
 
@@ -1534,7 +1547,7 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
     deployment_raw = raw.get("deployment") or {}
     target_raw = deployment_raw.get("target") or {}
     deployment = ResolvedDeployment(
-        platform=str(_require(deployment_raw.get("platform"), "deployment.platform")),
+        platform=_platform_id(_require(deployment_raw.get("platform"), "deployment.platform")),
         mode=str(_require(deployment_raw.get("mode"), "deployment.mode")),
         namespace=str(
             _require(deployment_raw.get("namespace"), "deployment.namespace")
@@ -1553,7 +1566,7 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
         gateway=str(deployment_raw.get("gateway", "istio")),
         scheduler_profile=str(deployment_raw.get("scheduler_profile", "")),
         scheduler_image=str(deployment_raw.get("scheduler_image", "")),
-        options=dict(deployment_raw.get("options") or {}),
+        options=platform_options(_platform_id(deployment_raw.get("platform", "")), deployment_raw.get("options")),
         target=TargetSpec(
             discovery=str(
                 _require(target_raw.get("discovery"), "deployment.target.discovery")
@@ -1571,7 +1584,7 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
 
     from .lmcache import configure_lmcache
 
-    deployment = configure_lmcache(deployment, model_name=model.name)
+    deployment = configure_lmcache(deployment, model_name=model.name, namespace=(raw.get("target_cluster") or {}).get("coordination_namespace") or deployment.namespace)
     benchmark_raw = raw.get("benchmark") or {}
     benchmark = _resolved_benchmark_profile_spec_from_dict(benchmark_raw)
 
@@ -1593,13 +1606,15 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
         ),
     )
 
-    return ResolvedRunPlan(
-        api_version=str(raw.get("apiVersion", "benchflow.io/v1alpha1")),
+    from .contracts.models import NamespaceResources
+
+    plan = ResolvedRunPlan(
+        resources=NamespaceResources.from_dict(raw.get("resources")),        api_version=str(raw.get("apiVersion", "benchflow.io/v1alpha1")),
         kind="RunPlan",
         metadata=metadata,
         profiles=profiles,
-        execution=ExecutionSpec.from_dict(raw.get("execution")),
-        target_cluster=_target_cluster_from_dict(raw.get("target_cluster")),
+        execution=ExecutionSpec.from_dict({"namespace": deployment.namespace, **(raw.get("execution") or {})}),
+        target_cluster=_target_cluster_from_dict({"coordination_namespace": deployment.namespace, **(raw.get("target_cluster") or {})}),
         model=model,
         deployment=deployment,
         benchmark=benchmark,
@@ -1609,6 +1624,9 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
         service_account=str(raw.get("service_account", "benchflow-runner")),
         ttl_seconds_after_finished=int(raw.get("ttl_seconds_after_finished", 3600)),
     )
+
+    from .platforms.options import validate_features
+    return validate_features(plan)
 
 
 def load_run_plan_file(path: Path) -> ResolvedRunPlan:
@@ -1626,20 +1644,14 @@ class ProfileIndexEntry:
         return asdict(self)
 
 
-def list_profile_entries(profiles_dir: Path) -> list[ProfileIndexEntry]:
+def list_profile_entries(profiles_dir: Path | None = None) -> list[ProfileIndexEntry]:
     entries: list[ProfileIndexEntry] = []
 
-    for path in sorted(profiles_dir.rglob("*.yaml")):
-        raw = load_yaml_file(path)
-        kind = raw.get("kind")
-        metadata = raw.get("metadata") or {}
-        name = metadata.get("name")
-        if not isinstance(name, str) or not name:
-            continue
-
-        spec = raw.get("spec") or {}
-        relative_path = str(path.relative_to(profiles_dir))
-
+    for (kind, name), document in documents(profiles_dir).items():
+        spec = document.data["spec"]
+        relative_path = str(document.path.relative_to(document.root))
+        if kind == "ReportMetricsProfile":
+            entries.append(ProfileIndexEntry(name, "report-metrics", relative_path, {"metric_count": len(spec.get("metrics", []))}))
         if kind == "DeploymentProfile":
             details = {
                 "platform": str(spec.get("platform", "")),
@@ -1704,22 +1716,21 @@ class ProfileCatalog:
     metrics: dict[str, MetricsProfile]
 
     @classmethod
-    def load(cls, profiles_dir: Path) -> "ProfileCatalog":
+    def load(cls, profiles_dir: Path | None = None) -> "ProfileCatalog":
         deployments: dict[str, DeploymentProfile] = {}
         benchmarks: dict[str, BenchmarkProfile] = {}
         metrics: dict[str, MetricsProfile] = {}
 
-        for path in sorted(profiles_dir.rglob("*.yaml")):
-            raw = load_yaml_file(path)
-            kind = raw.get("kind")
+        for (kind, _), document in documents(profiles_dir).items():
+            path, raw = document.path, document.data
             if kind == "DeploymentProfile":
-                profile = load_deployment_profile(path)
+                profile = load_deployment_profile(path, raw=raw)
                 deployments[profile.metadata.name] = profile
             elif kind == "BenchmarkProfile":
-                profile = load_benchmark_profile(path)
+                profile = load_benchmark_profile(path, raw=raw)
                 benchmarks[profile.metadata.name] = profile
             elif kind == "MetricsProfile":
-                profile = load_metrics_profile(path)
+                profile = load_metrics_profile(path, raw=raw)
                 metrics[profile.metadata.name] = profile
 
         return cls(deployments=deployments, benchmarks=benchmarks, metrics=metrics)

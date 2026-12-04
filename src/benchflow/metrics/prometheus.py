@@ -13,9 +13,8 @@ from pathlib import Path
 
 from ..cluster import CommandError, require_any_command
 from ..llmd_epp import resolve_llmd_epp_identity
-from ..llmd_layout import uses_recipe_layout as _llmd_uses_recipe_layout
 from ..lmcache import METRICS_SCRAPE_INTERVAL_SECONDS, lmcache_spec
-from ..models import ResolvedRunPlan
+from ..contracts.models import ResolvedRunPlan
 from ..ui import detail, step, success, warning
 
 _NO_POD_MATCH = "a^"
@@ -163,11 +162,8 @@ def _query_template_values(
     scheduler_endpoint_regex = _NO_POD_MATCH
 
     if platform == "llm-d":
-        if _llmd_uses_recipe_layout(plan.deployment.repo_ref):
-            modelserver_pod_regex = f"ms-{metrics_release_name}-.*"
-            scheduler_pod_regex = f"gaie-{metrics_release_name}-epp.*"
-        else:
-            scheduler_pod_regex = f".*{metrics_release_name}.*"
+        modelserver_pod_regex = f"ms-{metrics_release_name}-.*"
+        scheduler_pod_regex = f"gaie-{metrics_release_name}-epp.*"
         scheduler_endpoint_regex = "(metrics|http-metrics)"
     elif platform == "rhoai":
         if mode != "isvc":
@@ -179,6 +175,7 @@ def _query_template_values(
 
     return {
         "$namespace": plan.deployment.namespace,
+        "$coordination_namespace": plan.target_cluster.coordination_namespace,
         "$release": metrics_release_name,
         "$modelserver_pod_regex": modelserver_pod_regex,
         "$scheduler_pod_regex": scheduler_pod_regex,
@@ -198,9 +195,7 @@ def _resolved_scheduler_pod_regex(
 ) -> str:
     if str(
         plan.deployment.platform or ""
-    ).strip().lower() != "llm-d" or not _llmd_uses_recipe_layout(
-        plan.deployment.repo_ref
-    ):
+    ).strip().lower() != "llm-d":
         return ""
     identity = resolve_llmd_epp_identity(
         plan.deployment.namespace,

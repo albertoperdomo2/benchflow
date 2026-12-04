@@ -1,0 +1,21 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: cancel-matrix-children
+spec:
+  description: Cancel the active and queued children of an interrupted matrix supervisor.
+  params:
+    - name: IMAGE
+      type: string
+    - name: PARENT
+      type: string
+  steps:
+    - name: cancel
+      image: $(params.IMAGE)
+      env:
+        - name: BENCHFLOW_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+      command: [bflow]
+      args: [internal, cancel-matrix-children, --namespace, $(BENCHFLOW_NAMESPACE), --parent, $(params.PARENT)]

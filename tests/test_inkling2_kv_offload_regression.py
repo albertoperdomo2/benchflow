@@ -12,7 +12,7 @@ from benchflow.matrix import resolve_experiment_matrix
 from benchflow.models import ValidationError
 from benchflow.orchestration import tekton as _tekton  # noqa: F401
 from benchflow.kueue import requested_gpus, requested_gpus_for_matrix
-from benchflow.renderers.deployment import render_rhaiis_raw_vllm_manifests
+from benchflow.renderers.deployment import render_vllm_manifests
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def plans():
     return resolve_experiment_matrix(
         load_experiment(
-            ROOT / "experiments/rhaiis/inkling2-kv-offload-regression.yaml"
+            ROOT / "experiments/vllm/inkling2-kv-offload-regression.yaml"
         ),
         ProfileCatalog.load(ROOT / "profiles"),
     )
@@ -49,7 +49,7 @@ def test_two_cases_differ_only_in_native_cpu_connector():
 def test_ranked_pods_share_model_pvc_and_reserve_eight_total_gpus():
     for plan in plans():
         restored = load_run_plan_data(plan.to_dict())
-        manifests = render_rhaiis_raw_vllm_manifests(restored)
+        manifests = render_vllm_manifests(restored)
         sts = next(item for item in manifests if item["kind"] == "StatefulSet")
         assert sts["spec"]["replicas"] == 2
         pod = sts["spec"]["template"]["spec"]
@@ -84,14 +84,14 @@ def test_distributed_world_must_fit_the_node_count_and_local_reservation():
     plan.deployment.runtime.resources.requests["nvidia.com/gpu"] = "3"
     plan.deployment.runtime.resources.limits["nvidia.com/gpu"] = "3"
     with pytest.raises(ValidationError, match="smaller than model parallelism"):
-        render_rhaiis_raw_vllm_manifests(plan)
+        render_vllm_manifests(plan)
 
 
 @pytest.mark.parametrize("case", [0, 1], ids=["hbm", "cpu"])
 @pytest.mark.parametrize("rank", [0, 1], ids=["leader", "worker"])
 def test_distributed_launch_dispatches_through_serve_cli(tmp_path, case, rank):
     plan = plans()[case]
-    sts = render_rhaiis_raw_vllm_manifests(plan)[0]
+    sts = render_vllm_manifests(plan)[0]
     container = sts["spec"]["template"]["spec"]["containers"][0]
     # Execute the rendered shell wrapper with harmless CLI recorders. Stubbing
     # both entrypoints also keeps a regression from launching a real server.
@@ -127,11 +127,11 @@ def test_distributed_launch_dispatches_through_serve_cli(tmp_path, case, rank):
 
 def test_existing_distributed_dp_keeps_its_gpu_reservation():
     plan = resolve_experiment_matrix(
-        load_experiment(ROOT / "experiments/rhaiis/kimi-k3-tp8-dp4-ep32.yaml"),
+        load_experiment(ROOT / "experiments/vllm/kimi-k3-tp8-dp4-ep32.yaml"),
         ProfileCatalog.load(ROOT / "profiles"),
     )[0]
     assert requested_gpus(plan) == 32
-    sts = render_rhaiis_raw_vllm_manifests(plan)[0]
+    sts = render_vllm_manifests(plan)[0]
     assert (
         sts["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"][
             "nvidia.com/gpu"

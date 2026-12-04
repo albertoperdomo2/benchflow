@@ -1,0 +1,156 @@
+"""Namespace configuration written by onboarding and read during live plan resolution."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import replace
+from pathlib import Path
+
+from ..cluster import require_any_command, run_command
+from ..contracts.models import (
+    NamespaceResources,
+    ResolvedRunPlan,
+    ValidationError,
+    resource_name,
+)
+
+CONFIG_NAME = "benchflow-config"
+TARGETS_NAME = "benchflow-targets"
+NAMESPACES_NAME = "benchflow-namespaces"
+
+
+def config_data(namespace: str, name: str) -> dict[str, str] | None:
+    binary = require_any_command("oc", "kubectl")
+    result = run_command(
+        [
+            binary,
+            "get",
+            "configmap",
+            name,
+            "-n",
+            namespace,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
+        capture_output=True,
+    )
+    if not result.stdout.strip():
+        return None
+    return json.loads(result.stdout).get("data") or {}
+
+
+def current_namespace() -> str:
+    """Read the caller's execution namespace without contacting the Kubernetes API."""
+    pod_namespace = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+    if pod_namespace.is_file():
+        return pod_namespace.read_text().strip() or "benchflow"
+    if not (shutil.which("oc") or shutil.which("kubectl")):
+        return "benchflow"
+    binary = require_any_command("oc", "kubectl")
+    result = run_command(
+        [binary, "config", "view", "--minify", "-o", "jsonpath={..namespace}"],
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        return "benchflow"
+    return result.stdout.strip() or "benchflow"
+
+
+def configure_plan(
+    plan: ResolvedRunPlan, *, config: dict[str, str] | None = None
+) -> ResolvedRunPlan:
+    if plan.target_cluster.kubeconfig and not (
+        plan.target_cluster.kubeconfig_secret or plan.target_cluster.name
+    ):
+        # A direct target has no registration on this management cluster.
+        return plan
+    execution = plan.execution.namespace
+    if config is None:
+        if not (
+            os.environ.get("KUBERNETES_SERVICE_HOST")
+            or os.environ.get("KUBECONFIG")
+            or (Path.home() / ".kube/config").is_file()
+        ):
+            return plan
+        if not shutil.which("oc") and not shutil.which("kubectl"):
+            return plan
+        if not plan.execution._namespace_explicit:
+            selected = current_namespace()
+            if selected:
+                config = config_data(selected, CONFIG_NAME)
+                if config is not None:
+                    execution = selected
+        if config is None:
+            config = config_data(execution, CONFIG_NAME)
+    if not config:
+        return plan
+    name = (
+        plan.target_cluster.name
+        or plan.target_cluster.kubeconfig_secret
+        or config.get("default-target", "local")
+    )
+    registration = config.get(f"target.{name}")
+    if not registration:
+        if plan.target_cluster.kubeconfig and not plan.target_cluster.kubeconfig_secret:
+            return plan
+        raise ValidationError(
+            f"Target {name!r} is not onboarded in namespace {execution}"
+        )
+    target = json.loads(registration)
+    resources = NamespaceResources.from_dict(json.loads(config.get("resources", "{}")))
+    workload = plan.deployment.namespace
+    if workload == "benchflow" and not plan.deployment._namespace_explicit:
+        workload = target.get("deployment_namespace") or workload
+    binding = json.loads(config.get(f"workload.{name}.{workload}") or "{}")
+    if not binding and workload != target["deployment_namespace"]:
+        raise ValidationError(
+            f"Target {name!r} is onboarded for {target['deployment_namespace']!r} in {execution}"
+        )
+    if binding:
+        resources = replace(
+            resources,
+            target_results_pvc=binding["target_results_pvc"],
+            target_service_account=binding["target_service_account"],
+        )
+    model_claim = (
+        (binding.get("models_pvc") or config.get("models-pvc"))
+        if plan.deployment.model_storage.pvc_name == "models-storage"
+        else None
+    )
+    deployment = replace(
+        plan.deployment,
+        namespace=workload,
+        model_storage=replace(
+            plan.deployment.model_storage,
+            pvc_name=model_claim or plan.deployment.model_storage.pvc_name,
+        ),
+    )
+    from ..lmcache import configure_lmcache
+
+    deployment = configure_lmcache(
+        deployment,
+        model_name=plan.model.name,
+        namespace=target["coordination_namespace"],
+        previous_namespace=plan.target_cluster.coordination_namespace,
+    )
+    return replace(
+        plan,
+        deployment=deployment,
+        resources=resources,
+        execution=replace(plan.execution, namespace=execution),
+        service_account=config.get("runner", plan.service_account),
+        target_cluster=replace(
+            plan.target_cluster,
+            name=name,
+            grafana_url=target.get("grafana_url", ""),
+            coordination_namespace=resource_name(
+                target["coordination_namespace"], "coordination_namespace"
+            ),
+            kubeconfig_secret=target.get("secret", ""),
+            host_aliases=target.get("host_aliases") or plan.target_cluster.host_aliases,
+        ),
+    )

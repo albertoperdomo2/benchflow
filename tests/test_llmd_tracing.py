@@ -152,7 +152,7 @@ def test_epp_scope_preserves_uninstrumented_model_and_proxy(tracing_plan, tmp_pa
     values_path = tmp_path / "router.yaml"
     values_path.write_text("router: {}\n")
     _patch_scheduler_values(
-        tracing_plan, values_path, recipe_layout=True, router_chart=True
+        tracing_plan, values_path
     )
     values = yaml.safe_load(values_path.read_text())
     assert values["router"]["tracing"]["enabled"] is True
@@ -188,7 +188,7 @@ def test_router_tracing_values_enable_epp(tracing_plan, tmp_path: Path) -> None:
     values_path.write_text("router: {}\n", encoding="utf-8")
 
     _patch_scheduler_values(
-        tracing_plan, values_path, recipe_layout=True, router_chart=True
+        tracing_plan, values_path
     )
 
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
@@ -213,7 +213,7 @@ def test_router_values_allow_experimental_plugins(tracing_plan, tmp_path: Path) 
     values_path.write_text("router: {}\n", encoding="utf-8")
 
     _patch_scheduler_values(
-        tracing_plan, values_path, recipe_layout=True, router_chart=True
+        tracing_plan, values_path
     )
 
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
@@ -229,7 +229,7 @@ def test_router_rejects_non_boolean_experimental_plugins_option(
 
     with pytest.raises(CommandError, match="must be a boolean"):
         _patch_scheduler_values(
-            tracing_plan, values_path, recipe_layout=True, router_chart=True
+            tracing_plan, values_path
         )
 
 

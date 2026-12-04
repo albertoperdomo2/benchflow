@@ -7,11 +7,11 @@ import subprocess
 import time
 from copy import deepcopy
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
 
+from benchflow import captures
 from benchflow.cluster import CommandError
 from benchflow.deploy.llmd import _patch_recipe_gateway, _patch_scheduler_values
 from benchflow.loaders import ProfileCatalog, load_experiment, load_run_plan_data
@@ -30,9 +30,9 @@ NODE = "diadochos-hqxzk-gpu-h100-gjfjh"
 def plans():
     return resolve_experiment_matrix(
         load_experiment(
-            ROOT / "experiments/llm-d/epp-tracing/epp-tracing-v1-remaining.yaml"
+            ROOT / "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-remaining.yaml"
         ),
-        ProfileCatalog.load(ROOT / "profiles"),
+        ProfileCatalog.load(ROOT / "studies/profiles"),
     )
 
 
@@ -63,7 +63,7 @@ def test_five_run_cohort_roundtrip_and_pinned_router_values(plans, tmp_path):
         )
         path = tmp_path / f"router-{index}.yaml"
         path.write_text("router: {}\n")
-        _patch_scheduler_values(plan, path, recipe_layout=True, router_chart=True)
+        _patch_scheduler_values(plan, path)
         values = yaml.safe_load(path.read_text())["router"]
         expressions = values["epp"]["affinity"]["nodeAffinity"][
             "requiredDuringSchedulingIgnoredDuringExecution"
@@ -80,9 +80,9 @@ def test_five_run_cohort_roundtrip_and_pinned_router_values(plans, tmp_path):
 def test_final_three_preserves_clean_reference_runs_and_serving_configuration(plans):
     final = resolve_experiment_matrix(
         load_experiment(
-            ROOT / "experiments/llm-d/epp-tracing/epp-tracing-v1-final-three.yaml"
+            ROOT / "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-final-three.yaml"
         ),
-        ProfileCatalog.load(ROOT / "profiles"),
+        ProfileCatalog.load(ROOT / "studies/profiles"),
     )
     assert [p.profiles.metrics for p in final] == [
         "epp-tracing-ten-percent",
@@ -328,34 +328,8 @@ def test_missing_gateway_configuration_stops_before_load(
     assert (session.output_dir / "status.json").exists()
 
 
-def test_cleanup_removes_only_release_filter_even_without_helm_release(
-    plans, monkeypatch
-):
-    from benchflow.cleanup import llmd
-
-    commands = []
-    monkeypatch.setattr(llmd, "require_command", lambda *_: None)
-    monkeypatch.setattr(llmd, "require_any_command", lambda *_: "oc")
-    monkeypatch.setattr(llmd, "run_json_command", lambda *_: [])
-    monkeypatch.setattr(llmd, "_stale_helm_release_names", lambda *_: set())
-    monkeypatch.setattr(llmd, "_delete_storage_offloading_pvc", lambda *_, **__: False)
-    monkeypatch.setattr(llmd, "_delete_runtime_pvcs", lambda *_, **__: None)
-    monkeypatch.setattr(
-        llmd,
-        "run_command",
-        lambda cmd, **_: (
-            commands.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr="")
-        ),
-    )
-    llmd.cleanup_llmd(plans[0])
-    expected = gateway_access_log_manifest(plans[0])["metadata"]["name"]
-    filters = [c for c in commands if "envoyfilter" in c]
-    assert len(filters) == 1
-    assert expected in filters[0]
-
-
 def test_diagnostics_upload_keeps_event_streams_and_metadata_together():
-    from benchflow.mlflow_upload import _benchmark_workspace_artifact_root
+    from benchflow.mlflow.artifacts import _benchmark_workspace_artifact_root
 
     for path in [
         "diagnostics/serving/status.json",
@@ -374,6 +348,7 @@ def test_toolbox_starts_and_stops_both_capture_sessions(
     from benchflow.toolbox import benchmark
     from benchflow.benchmark.common import BenchmarkRunFailed
 
+    monkeypatch.setenv("BENCHFLOW_TARGET_JOB", "1")
     events = []
 
     class Diagnostics:
@@ -402,23 +377,22 @@ def test_toolbox_starts_and_stops_both_capture_sessions(
         kwargs["on_load_generator_launch"]()
         if outcome == "benchmark-failure":
             raise BenchmarkRunFailed(
-                "original benchmark error", run_id="run-id", end_time="end"
+                "original benchmark error", end_time="end"
             )
         if outcome == "interrupted":
             raise KeyboardInterrupt()
         return "run-id", "start", "end"
 
-    monkeypatch.setattr(benchmark, "ServingDiagnosticsSession", Diagnostics)
-    monkeypatch.setattr(benchmark, "EppPprofSession", Pprof)
+    monkeypatch.setattr(captures, "ServingDiagnosticsSession", Diagnostics)
+    monkeypatch.setattr(captures, "EppPprofSession", Pprof)
     monkeypatch.setattr(benchmark, "run_benchmark", run)
     kwargs = dict(
         plan=plans[-1],
         target_url="http://localhost:8000",
-        output_dir=tmp_path,
-        enable_mlflow=False,
+        bundle=tmp_path,
     )
     if outcome == "success":
-        assert benchmark.run_plan_benchmark(**kwargs).run_id == "run-id"
+        assert benchmark.run_plan_benchmark(**kwargs).end_time
     elif outcome == "interrupted":
         with pytest.raises(KeyboardInterrupt):
             benchmark.run_plan_benchmark(**kwargs)
@@ -430,7 +404,7 @@ def test_toolbox_starts_and_stops_both_capture_sessions(
             else "capture requirement failed",
         ) as failure:
             benchmark.run_plan_benchmark(**kwargs)
-        assert failure.value.run_id == "run-id"
+        assert failure.value.start_time and failure.value.end_time
     assert events == [
         "diagnostics-start",
         "pprof-start",

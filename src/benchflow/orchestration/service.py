@@ -3,13 +3,12 @@ from __future__ import annotations
 import copy
 import json
 import secrets
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 from ..cluster import CommandError, create_manifest, is_transient_kubernetes_error
-from ..contracts import ExecutionContext, ResolvedRunPlan, ValidationError
+from ..contracts import ResolvedRunPlan, ValidationError
 from ..kueue import (
     create_reservation_workload,
     delete_reservation_workload,
@@ -17,29 +16,26 @@ from ..kueue import (
     delete_submission_configmap,
     list_reservation_workloads,
     reservation_workload_by_execution_name,
+    request_reservation_cancellation,
     queue_name_from_labels,
     priority_from_labels,
     requested_gpus_from_labels,
     reservation_required_for_labels,
-    submission_configmap_name_from_labels,
     summarize_reservation_workload,
 )
 from ..loaders import load_run_plan_data, load_run_plan_file
-from ..models import sanitize_name
-from ..node_exclusive import NODE_EXCLUSIVE_RELEASE_LABEL
+from ..contracts.models import sanitize_name
+from ..node_exclusive import NODE_EXCLUSIVE_RELEASE_LABEL, lease_owner
 from ..plans import scope_execution_release, scope_matrix_child_release
 from ..platform_state import setup_key_for_plan
-from ..tracing import tracing_enabled
 from .matrix_payloads import (
     adopt_matrix_run_plans_configmap,
     create_matrix_results_configmap,
     delete_matrix_run_plans_configmap,
     MATRIX_RESULTS_CONFIGMAP_PARAM,
     materialize_matrix_run_plans_configmap,
-    matrix_run_plans_configmap_name_from_labels,
 )
 from .matrix_results import print_matrix_results_summary
-from ..toolbox import setup_platform
 from ..ui import detail, step, success, warning
 from .tekton import TektonOrchestrator
 
@@ -99,7 +95,8 @@ def _scope_manifest_run_plan(manifest: dict[str, Any], execution_name: str) -> N
         ] = setup_key_for_plan(scoped_plan)
         if scoped_plan.deployment.runtime.placement.mode == "node-exclusive":
             labels = manifest.setdefault("metadata", {}).setdefault("labels", {})
-            labels[NODE_EXCLUSIVE_RELEASE_LABEL] = scoped_plan.deployment.release_name
+            labels[NODE_EXCLUSIVE_RELEASE_LABEL] = lease_owner(scoped_plan)
+            labels["benchflow.io/coordination-namespace"] = scoped_plan.target_cluster.coordination_namespace
         return
 
 
@@ -137,16 +134,12 @@ def render_execution_manifest(
     plan: ResolvedRunPlan,
     *,
     execution_name: str = DEFAULT_EXECUTION_NAME,
-    setup_mode: str = "auto",
-    teardown: bool = False,
     skip_kueue_reservation: bool = False,
     benchflow_image: str | None = None,
 ) -> dict[str, Any]:
     return _TEKTON.render_run(
         plan,
         execution_name=execution_name,
-        setup_mode=setup_mode,
-        teardown=teardown,
         skip_kueue_reservation=skip_kueue_reservation,
         benchflow_image=benchflow_image,
     )
@@ -237,28 +230,38 @@ def summarize_execution(namespace: str, name: str) -> dict[str, Any]:
 def cancel_execution(namespace: str, name: str) -> None:
     payload = _TEKTON.get(namespace, name)
     if payload is not None:
-        _TEKTON.cancel(namespace, name)
+        if not _TEKTON.summarize(payload).finished and not payload.get("spec", {}).get("status"):
+            _TEKTON.cancel(namespace, name)
         return
     workload = reservation_workload_by_execution_name(namespace, name)
     if workload is None:
         raise CommandError(
             f"no BenchFlow execution named {name!r} found in {namespace}"
         )
-    delete_submission_configmap(
-        namespace,
-        submission_configmap_name_from_labels(
-            (workload.get("metadata", {}) or {}).get("labels", {}) or {}
-        ),
-    )
-    delete_matrix_run_plans_configmap(
-        namespace,
-        matrix_run_plans_configmap_name_from_labels(
-            (workload.get("metadata", {}) or {}).get("labels", {}) or {}
-        ),
-    )
-    delete_reservation_workload(
-        namespace, str((workload.get("metadata", {}) or {}).get("name") or "")
-    )
+    request_reservation_cancellation(namespace, workload)
+
+
+def cancel_matrix_children(namespace: str, parent: str) -> None:
+    """Run after the supervisor has stopped submitting children."""
+    selector = f"{MATRIX_PARENT_EXECUTION_LABEL}={parent}"
+    runs = {
+        summary.name: summary.finished
+        for item in _TEKTON.list(namespace, label_selector=selector)
+        if (summary := _TEKTON.summarize(item)).parent_execution == parent
+    }
+    for workload in list_reservation_workloads(namespace):
+        queued = summarize_reservation_workload(workload)
+        if queued.parent_execution == parent:
+            runs.setdefault(queued.name, queued.finished)
+    failures = []
+    for name, finished in runs.items():
+        if not finished:
+            try:
+                cancel_execution(namespace, name)
+            except CommandError as exc:
+                failures.append(f"{name}: {exc}")
+    if failures:
+        raise CommandError("Could not cancel all matrix children: " + "; ".join(failures))
 
 
 def follow_execution(
@@ -360,9 +363,6 @@ def submit_execution_manifest(manifest: dict[str, Any], namespace: str) -> str:
     cluster_name = queue_name_from_labels(labels)
     requested_gpus = requested_gpus_from_labels(labels)
     priority = priority_from_labels(labels)
-    execution_timeout = str(
-        (manifest.get("spec", {}) or {}).get("timeouts", {}).get("pipeline") or "3h"
-    )
     configmap_name = ""
     reservation_name = ""
     try:
@@ -395,7 +395,6 @@ def submit_execution_manifest(manifest: dict[str, Any], namespace: str) -> str:
             submission_configmap_name=configmap_name,
             requested_gpu_count=requested_gpus,
             priority=priority,
-            execution_timeout=execution_timeout,
             execution_labels=materialized_labels,
             execution_annotations=materialized_annotations,
         )
@@ -491,7 +490,7 @@ def run_matrix_supervisor(
         f"{parent_execution_name or 'this local matrix execution'}"
     )
 
-    namespaces = {plan.deployment.namespace for plan in plans}
+    namespaces = {plan.execution.namespace for plan in plans}
     if len(namespaces) != 1:
         raise ValidationError(
             "matrix execution requires all child RunPlans to target the same namespace"
@@ -503,9 +502,6 @@ def run_matrix_supervisor(
     )
     failures: list[str] = []
     total = len(plans)
-    setup_hoisted = False
-    setup_state_dir: tempfile.TemporaryDirectory[str] | None = None
-    setup_state_path: Path | None = None
     submitted: dict[str, str] = {}
     submit_children_in_parallel = False
     results_configmap_name = ""
@@ -515,23 +511,6 @@ def run_matrix_supervisor(
         if len({plan.deployment.platform for plan in plans}) == 1
         else ""
     )
-    matrix_setup_keys = {setup_key_for_plan(plan) for plan in plans}
-    if (
-        matrix_platform in {"llm-d", "rhoai"}
-        and len(matrix_setup_keys) == 1
-        and not any("lmcache" in plan.deployment.options for plan in plans)
-        and all(plan.stages.deploy for plan in plans)
-        and all(plan.stages.cleanup for plan in plans)
-    ):
-        step(f"Setting up {matrix_platform} platform once for the whole matrix")
-        setup_state_dir = tempfile.TemporaryDirectory(prefix="benchflow-matrix-setup-")
-        setup_state_path = Path(setup_state_dir.name) / "setup-state.json"
-        setup_hoisted = True
-        setup_plan = next((plan for plan in plans if tracing_enabled(plan)), plans[0])
-        setup_platform(
-            setup_plan,
-            context=ExecutionContext(state_path=setup_state_path),
-        )
     sequential_execution = any(plan.execution.mode == "sequential" for plan in plans)
     submit_children_in_parallel = _submit_matrix_children_in_parallel(
         plans, matrix_platform
@@ -542,83 +521,77 @@ def run_matrix_supervisor(
         )
     if parent_execution_name:
         parent_payload = _TEKTON.get(
-            plans[0].deployment.namespace,
+            plans[0].execution.namespace,
             parent_execution_name,
         )
         results_configmap_name = create_matrix_results_configmap(
-            namespace=plans[0].deployment.namespace,
+            namespace=plans[0].execution.namespace,
             execution_name=parent_execution_name,
             owner_payload=parent_payload,
         )
         detail(f"Matrix results ConfigMap: {results_configmap_name}")
 
-    try:
-        for index, plan in enumerate(plans, start=1):
-            descriptor = (
-                f"deployment={plan.profiles.deployment}, "
-                f"benchmark={plan.profiles.benchmark}, "
-                f"metrics={plan.profiles.metrics}"
+    for index, plan in enumerate(plans, start=1):
+        descriptor = (
+            f"deployment={plan.profiles.deployment}, "
+            f"benchmark={plan.profiles.benchmark}, "
+            f"metrics={plan.profiles.metrics}"
+        )
+        if plan.benchmark.tool in {"aiperf", "agentx"}:
+            concurrency = getattr(plan.benchmark, plan.benchmark.tool).args.get(
+                "concurrency"
             )
-            if plan.benchmark.tool in {"aiperf", "agentx"}:
-                concurrency = getattr(plan.benchmark, plan.benchmark.tool).args.get(
-                    "concurrency"
-                )
-                if concurrency is not None:
-                    descriptor += f", concurrency={concurrency}"
-            step(f"[{index}/{total}] Submitting child execution")
-            detail(descriptor)
-            manifest = render_execution_manifest(
-                plan,
-                execution_name=child_execution_name,
-                setup_mode="skip" if setup_hoisted else "auto",
-                teardown=False,
-                skip_kueue_reservation=False,
-                benchflow_image=benchflow_image,
+            if concurrency is not None:
+                descriptor += f", concurrency={concurrency}"
+        step(f"[{index}/{total}] Submitting child execution")
+        detail(descriptor)
+        manifest = render_execution_manifest(
+            plan,
+            execution_name=child_execution_name,
+            skip_kueue_reservation=False,
+            benchflow_image=benchflow_image,
+        )
+        if parent_execution_name:
+            metadata = manifest.setdefault("metadata", {})
+            labels = metadata.setdefault("labels", {})
+            labels[MATRIX_PARENT_EXECUTION_LABEL] = parent_execution_name
+            labels[MATRIX_CHILD_INDEX_LABEL] = str(index)
+            labels[MATRIX_SIZE_LABEL] = str(total)
+        if results_configmap_name:
+            spec = manifest.setdefault("spec", {})
+            params = list(spec.get("params", []) or [])
+            params.append(
+                {
+                    "name": MATRIX_RESULTS_CONFIGMAP_PARAM,
+                    "value": results_configmap_name,
+                }
             )
-            if parent_execution_name:
-                metadata = manifest.setdefault("metadata", {})
-                labels = metadata.setdefault("labels", {})
-                labels[MATRIX_PARENT_EXECUTION_LABEL] = parent_execution_name
-                labels[MATRIX_CHILD_INDEX_LABEL] = str(index)
-                labels[MATRIX_SIZE_LABEL] = str(total)
-            if results_configmap_name:
-                spec = manifest.setdefault("spec", {})
-                params = list(spec.get("params", []) or [])
-                params.append(
-                    {
-                        "name": MATRIX_RESULTS_CONFIGMAP_PARAM,
-                        "value": results_configmap_name,
-                    }
-                )
-                spec["params"] = params
-            try:
-                name = submit_execution_manifest(manifest, plan.deployment.namespace)
-            except Exception as exc:  # noqa: BLE001 - one failed child must not abort a matrix.
-                failure = f"[{index}/{total}] {descriptor}: submission failed ({exc})"
-                failures.append(failure)
-                warning(failure)
-                continue
-            submitted[name] = descriptor
-            detail(f"Queued execution {name} in namespace {plan.deployment.namespace}")
-            if not submit_children_in_parallel:
-                _wait_for_matrix_children(
-                    [name],
-                    namespace=plan.deployment.namespace,
-                    failures=failures,
-                )
-
-        if submit_children_in_parallel:
+            spec["params"] = params
+        try:
+            name = submit_execution_manifest(manifest, plan.execution.namespace)
+        except Exception as exc:  # noqa: BLE001 - one failed child must not abort a matrix.
+            failure = f"[{index}/{total}] {descriptor}: submission failed ({exc})"
+            failures.append(failure)
+            warning(failure)
+            continue
+        submitted[name] = descriptor
+        detail(f"Queued execution {name} in namespace {plan.execution.namespace}")
+        if not submit_children_in_parallel:
             _wait_for_matrix_children(
-                list(submitted),
-                namespace=plans[0].deployment.namespace,
+                [name],
+                namespace=plan.execution.namespace,
                 failures=failures,
             )
-    finally:
-        if setup_state_dir is not None:
-            setup_state_dir.cleanup()
+
+    if submit_children_in_parallel:
+        _wait_for_matrix_children(
+            list(submitted),
+            namespace=plans[0].execution.namespace,
+            failures=failures,
+        )
     if results_configmap_name:
         print_matrix_results_summary(
-            namespace=plans[0].deployment.namespace,
+            namespace=plans[0].execution.namespace,
             configmap_name=results_configmap_name,
             child_names=list(submitted),
         )

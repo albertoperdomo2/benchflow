@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from ..accelerator import discover_plan_accelerator
 from ..cluster import CommandError, require_any_command
-from ..models import ResolvedRunPlan
+from ..contracts.models import ResolvedRunPlan
 from ..platform_state import load_cluster_platform_state
 from ..setup.rhoai import (
     discover_rhoai_mlflow_version,
@@ -16,12 +16,10 @@ class BenchmarkRunFailed(CommandError):
         self,
         message: str,
         *,
-        run_id: str = "",
         start_time: str = "",
         end_time: str = "",
     ) -> None:
         super().__init__(message)
-        self.run_id = run_id
         self.start_time = start_time
         self.end_time = end_time
 

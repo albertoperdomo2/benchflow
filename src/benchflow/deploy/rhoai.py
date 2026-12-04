@@ -1,29 +1,11 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
 
 import yaml
 
 from ..cluster import CommandError, require_any_command, run_command, run_json_command
-from ..models import ResolvedRunPlan
-from ..renderers.deployment import (
-    render_runtime_pvc_manifests,
-    render_rhoai_manifest,
-    render_rhoai_profiler_configmap,
-)
-from ..rhoai_mooncake import (
-    mooncake_master_name,
-    render_rhoai_mooncake_manifests,
-    rhoai_mooncake_spec,
-)
-from ..rhoai_gateway import (
-    load_rhoai_gateway_configuration,
-    render_rhoai_release_gateway,
-    rhoai_release_gateway_name,
-    rhoai_release_gateway_reference,
-    wait_for_rhoai_gateway_ready,
-)
+from ..contracts.models import ResolvedRunPlan
 from ..ui import detail, step, success
 
 _PUBLIC_ROUTE_AUTH_TIMEOUT_SECONDS = 900
@@ -37,12 +19,6 @@ def _deployment_kind(plan: ResolvedRunPlan) -> str:
 
 def _deployment_resource(plan: ResolvedRunPlan) -> str:
     return _deployment_kind(plan).lower()
-
-
-def _deployment_manifest_filename(plan: ResolvedRunPlan) -> str:
-    if _deployment_kind(plan) == "InferenceService":
-        return "inferenceservice.yaml"
-    return "llminferenceservice.yaml"
 
 
 def _require_rhoai_inference_pool_api(kubectl_cmd: str) -> None:
@@ -90,121 +66,10 @@ def _require_rhoai_inference_pool_api(kubectl_cmd: str) -> None:
         )
 
 
-def _deployment_exists(
-    namespace: str, release_name: str, kubectl_cmd: str, resource: str
-) -> bool:
-    result = run_command(
-        [
-            kubectl_cmd,
-            "get",
-            resource,
-            release_name,
-            "-n",
-            namespace,
-            "-o",
-            "name",
-        ],
-        capture_output=True,
-        check=False,
-    )
-    return result.returncode == 0
-
-
-def _existing_llmisvc_uses_release_gateway(
-    plan: ResolvedRunPlan, kubectl_cmd: str
-) -> bool:
-    payload = run_json_command(
-        [
-            kubectl_cmd,
-            "get",
-            "llminferenceservice",
-            plan.deployment.release_name,
-            "-n",
-            plan.deployment.namespace,
-            "-o",
-            "json",
-        ]
-    )
-    gateway = ((payload.get("spec") or {}).get("router") or {}).get("gateway") or {}
-    refs = gateway.get("refs") or []
-    return rhoai_release_gateway_reference(plan) in refs
-
-
-def _ensure_release_gateway(
-    plan: ResolvedRunPlan,
-    *,
-    kubectl_cmd: str,
-    timeout_seconds: int,
-) -> dict[str, object]:
-    config = load_rhoai_gateway_configuration(kubectl_cmd)
-    manifest = render_rhoai_release_gateway(plan, config)
-    gateway_name = rhoai_release_gateway_name(plan)
-    step(
-        f"Applying isolated RHOAI Gateway {gateway_name} in {config.namespace} "
-        f"for release {plan.deployment.release_name}"
-    )
-    run_command(
-        [kubectl_cmd, "apply", "-f", "-"],
-        input_text=yaml.safe_dump(manifest, sort_keys=False),
-    )
-    wait_for_rhoai_gateway_ready(
-        kubectl_cmd,
-        namespace=config.namespace,
-        name=gateway_name,
-        timeout_seconds=min(timeout_seconds, 900),
-    )
-    success(f"RHOAI Gateway {gateway_name} is ready")
-    return manifest
-
-
 def _profiling_enabled(plan: ResolvedRunPlan) -> bool:
     return (
         plan.execution.profiling.enabled and plan.execution.profiling.backend == "torch"
     )
-
-
-def _apply_runtime_pvc_manifests(plan: ResolvedRunPlan, kubectl_cmd: str) -> None:
-    for manifest in render_runtime_pvc_manifests(plan):
-        name = str(manifest.get("metadata", {}).get("name") or "").strip()
-        step(f"Ensuring runtime PVC {name} in namespace {plan.deployment.namespace}")
-        run_command(
-            [kubectl_cmd, "apply", "-f", "-"],
-            input_text=yaml.safe_dump(manifest, sort_keys=False),
-        )
-
-
-def _apply_mooncake_manifests(
-    plan: ResolvedRunPlan, *, kubectl_cmd: str, timeout_seconds: int
-) -> None:
-    manifests = render_rhoai_mooncake_manifests(plan)
-    if not manifests:
-        return
-    for manifest in manifests:
-        kind = str(manifest.get("kind") or "resource")
-        metadata = manifest.get("metadata") or {}
-        name = str(metadata.get("name") or "")
-        step(
-            f"Applying Mooncake {kind} {name} in namespace {plan.deployment.namespace}"
-        )
-        run_command(
-            [kubectl_cmd, "apply", "-f", "-"],
-            input_text=yaml.safe_dump(manifest, sort_keys=False),
-        )
-
-    master_name = mooncake_master_name(plan)
-    step(f"Waiting for Mooncake master Deployment {master_name} to become ready")
-    run_command(
-        [
-            kubectl_cmd,
-            "rollout",
-            "status",
-            f"deployment/{master_name}",
-            "-n",
-            plan.deployment.namespace,
-            f"--timeout={min(timeout_seconds, 900)}s",
-        ]
-    )
-    success(f"Mooncake master {master_name} is ready")
 
 
 def _status_snapshot(payload: dict[str, object]) -> tuple[bool, str, str]:
@@ -415,130 +280,3 @@ def _verify_deployment(plan: ResolvedRunPlan, timeout_seconds: int) -> None:
     raise CommandError(
         f"timed out waiting for {resource_kind} deployment {release_name} to become ready"
     )
-
-
-def deploy_rhoai(
-    plan: ResolvedRunPlan,
-    *,
-    manifests_dir: Path | None = None,
-    skip_if_exists: bool = True,
-    verify: bool = True,
-    verify_timeout_seconds: int = 1800,
-) -> Path:
-    kubectl_cmd = require_any_command("oc", "kubectl")
-    namespace = plan.deployment.namespace
-    release_name = plan.deployment.release_name
-    resource = _deployment_resource(plan)
-    resource_kind = _deployment_kind(plan)
-
-    if skip_if_exists and _deployment_exists(
-        namespace, release_name, kubectl_cmd, resource
-    ):
-        if (
-            resource_kind == "LLMInferenceService"
-            and not _existing_llmisvc_uses_release_gateway(plan, kubectl_cmd)
-        ):
-            raise CommandError(
-                f"existing LLMInferenceService {release_name} does not use its "
-                "BenchFlow release-scoped Gateway. Clean up and redeploy it rather "
-                "than silently bypassing EndpointPicker routing."
-            )
-        success(f"Skipping deploy; {resource_kind} {release_name} already exists")
-        return manifests_dir.resolve() if manifests_dir else Path.cwd()
-
-    if resource_kind == "LLMInferenceService":
-        _require_rhoai_inference_pool_api(kubectl_cmd)
-
-    profiler_configmap = (
-        render_rhoai_profiler_configmap(plan) if _profiling_enabled(plan) else None
-    )
-    mooncake_manifests = render_rhoai_mooncake_manifests(plan)
-    release_gateway = (
-        _ensure_release_gateway(
-            plan,
-            kubectl_cmd=kubectl_cmd,
-            timeout_seconds=verify_timeout_seconds,
-        )
-        if resource_kind == "LLMInferenceService"
-        else None
-    )
-    manifests = [render_rhoai_manifest(plan)]
-    if manifests_dir is not None:
-        manifests_dir.mkdir(parents=True, exist_ok=True)
-        for pvc_manifest in render_runtime_pvc_manifests(plan):
-            pvc_name = str(pvc_manifest.get("metadata", {}).get("name") or "runtime")
-            pvc_target = manifests_dir / f"pvc-{pvc_name}.yaml"
-            pvc_target.write_text(
-                yaml.safe_dump(pvc_manifest, sort_keys=False), encoding="utf-8"
-            )
-            detail(f"Rendered runtime PVC manifest written to {pvc_target}")
-        if mooncake_manifests:
-            for manifest, filename in zip(
-                mooncake_manifests,
-                (
-                    "mooncake-configmap.yaml",
-                    "mooncake-master-service.yaml",
-                    "mooncake-master-deployment.yaml",
-                    "mooncake-master-podmonitor.yaml",
-                ),
-                strict=True,
-            ):
-                mooncake_target = manifests_dir / filename
-                mooncake_target.write_text(
-                    yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8"
-                )
-                detail(f"Rendered Mooncake manifest written to {mooncake_target}")
-        if profiler_configmap is not None:
-            profiler_target = manifests_dir / "vllm-profiler-configmap.yaml"
-            profiler_target.write_text(
-                yaml.safe_dump(profiler_configmap, sort_keys=False), encoding="utf-8"
-            )
-            detail(f"Rendered profiler ConfigMap written to {profiler_target}")
-        if release_gateway is not None:
-            gateway_target = manifests_dir / "rhoai-release-gateway.yaml"
-            gateway_target.write_text(
-                yaml.safe_dump(release_gateway, sort_keys=False), encoding="utf-8"
-            )
-            detail(f"Rendered RHOAI Gateway manifest written to {gateway_target}")
-        names = [_deployment_manifest_filename(plan)]
-        for manifest, name in zip(manifests, names, strict=True):
-            target = manifests_dir / name
-            target.write_text(
-                yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8"
-            )
-            detail(f"Rendered RHOAI manifest written to {target}")
-
-    if profiler_configmap is not None:
-        configmap_name = str(
-            profiler_configmap.get("metadata", {}).get("name") or "vllm-profiler"
-        )
-        step(f"Applying profiler ConfigMap {configmap_name} in namespace {namespace}")
-        run_command(
-            [kubectl_cmd, "apply", "-f", "-"],
-            input_text=yaml.safe_dump(profiler_configmap, sort_keys=False),
-        )
-        success(f"Applied profiler ConfigMap {configmap_name} in namespace {namespace}")
-
-    _apply_runtime_pvc_manifests(plan, kubectl_cmd)
-    if rhoai_mooncake_spec(plan) is not None:
-        _apply_mooncake_manifests(
-            plan,
-            kubectl_cmd=kubectl_cmd,
-            timeout_seconds=verify_timeout_seconds,
-        )
-
-    step(
-        f"Applying RHOAI {plan.deployment.mode} deployment {release_name} "
-        f"in namespace {namespace}"
-    )
-    for manifest in manifests:
-        run_command(
-            [kubectl_cmd, "apply", "-f", "-"],
-            input_text=yaml.safe_dump(manifest, sort_keys=False),
-        )
-    success(f"Applied {resource_kind} {release_name} in namespace {namespace}")
-
-    if verify:
-        _verify_deployment(plan, verify_timeout_seconds)
-
-    return manifests_dir.resolve() if manifests_dir else Path.cwd()

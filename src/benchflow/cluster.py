@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from collections.abc import Callable
 from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
@@ -83,33 +84,6 @@ def retry_transient_kubernetes_operation(
             time.sleep(delay)
 
 
-def discover_repo_root(start: Path | None = None) -> Path:
-    candidates: list[Path] = []
-
-    if start is not None:
-        start = start.resolve()
-        candidates.extend([start, *start.parents])
-
-    package_path = Path(__file__).resolve()
-    candidates.extend([package_path.parent, *package_path.parents])
-
-    seen: set[Path] = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        if (
-            (candidate / "pyproject.toml").exists()
-            and (candidate / "profiles").exists()
-            and (candidate / "tekton").exists()
-        ):
-            return candidate
-
-    raise CommandError(
-        "could not discover repository root; pass --profiles-dir explicitly"
-    )
-
-
 def require_command(name: str) -> None:
     if shutil.which(name) is None:
         raise CommandError(f"required command not found: {name}")
@@ -124,25 +98,26 @@ def require_any_command(*names: str) -> str:
     raise CommandError(f"none of the required commands are available: {joined}")
 
 
+_selected_kubeconfig: ContextVar[str | None] = ContextVar("benchflow_kubeconfig", default=None)
+
+
 @contextmanager
-def use_kubeconfig(kubeconfig: str | Path | None):
-    if not kubeconfig:
+def use_kubeconfig(kubeconfig: str | Path | None, *, inherit: bool = True):
+    """Select Kubernetes credentials for child processes in this call context."""
+    if not kubeconfig and inherit:
         yield
         return
-
-    kubeconfig_path = Path(kubeconfig).expanduser()
-    if not kubeconfig_path.exists():
-        raise CommandError(f"target kubeconfig not found: {kubeconfig_path}")
-    kubeconfig_path = kubeconfig_path.resolve()
-    previous = os.environ.get("KUBECONFIG")
-    os.environ["KUBECONFIG"] = str(kubeconfig_path)
+    selected = None
+    if kubeconfig:
+        path = Path(kubeconfig).expanduser().resolve()
+        if not path.is_file():
+            raise CommandError(f"target kubeconfig not found: {path}")
+        selected = str(path)
+    state = _selected_kubeconfig.set(selected)
     try:
         yield
     finally:
-        if previous is None:
-            os.environ.pop("KUBECONFIG", None)
-        else:
-            os.environ["KUBECONFIG"] = previous
+        _selected_kubeconfig.reset(state)
 
 
 def run_command(
@@ -154,6 +129,9 @@ def run_command(
     capture_output: bool = False,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
+    kubeconfig = _selected_kubeconfig.get()
+    if kubeconfig is not None:
+        env = {**(os.environ if env is None else env), "KUBECONFIG": kubeconfig}
     try:
         return subprocess.run(
             argv,
@@ -405,44 +383,7 @@ def create_manifest(manifest_yaml: str, namespace: str) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
-def load_target_kubeconfig_host_aliases(
-    namespace: str, secret_name: str
-) -> dict[str, str]:
-    kubectl_cmd = require_any_command("oc", "kubectl")
-    result = run_command(
-        [kubectl_cmd, "get", "secret", secret_name, "-n", namespace, "-o", "json"],
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        return {}
-    payload = json.loads(result.stdout or "{}")
-    raw = str(
-        payload.get("metadata", {})
-        .get("annotations", {})
-        .get(TARGET_KUBECONFIG_HOST_ALIASES_ANNOTATION, "")
-        or ""
-    ).strip()
-    if not raw:
-        return {}
-    try:
-        aliases = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise CommandError(
-            f"target kubeconfig Secret {secret_name} in namespace {namespace} has invalid host alias metadata"
-        ) from exc
-    if not isinstance(aliases, dict):
-        raise CommandError(
-            f"target kubeconfig Secret {secret_name} in namespace {namespace} has invalid host alias metadata"
-        )
-    return {
-        str(hostname).strip(): str(ip_address).strip()
-        for hostname, ip_address in aliases.items()
-        if str(hostname).strip() and str(ip_address).strip()
-    }
-
-
 def get_current_namespace() -> str:
-    require_command("oc")
-    result = run_command(["oc", "project", "-q"], capture_output=True)
-    return result.stdout.strip()
+    from .kube.namespaces import current_namespace
+
+    return current_namespace()

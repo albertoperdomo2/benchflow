@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-import json
+import fcntl
 import os
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from tempfile import NamedTemporaryFile
 
-from ..benchmarks.readers import AIPERF_READER, GUIDELLM_READER
+from ..benchmarks.readers import AIPERF_READER, GUIDELLM_READER, INFERENCE_PERF_READER
 from ..contracts import BundleManifest, ValidationError
-from ..json_io import read_object
+from ..json_io import read_object, write_object
 
 
 EVIDENCE_ROOTS = frozenset(
@@ -94,7 +94,7 @@ def _manifest(root: Path, data: dict) -> BundleManifest:
         **{k: _positive_int(data.get(k), k) for k in ("gpu_count", "replicas", "tp")},
         **{
             k: _strings(data, k)
-            for k in ("measurement_window", "grafana", "params", "tags")
+            for k in ("measurement_window", "grafana", "params", "tags", "steps")
         },
     )
 
@@ -144,8 +144,11 @@ def inspect_bundle(
             continue
         aiperf = AIPERF_READER.files(location)
         guide = GUIDELLM_READER.files(location)
-        if aiperf or guide:
-            tool = tool or ("aiperf" if aiperf else "guidellm")
+        inference = INFERENCE_PERF_READER.files(location)
+        if aiperf or guide or inference:
+            tool = tool or (
+                "aiperf" if aiperf else "guidellm" if guide else "inference-perf"
+            )
             if location == root and len(guide) > 1:
                 raise ValidationError(
                     "Import split GuideLLM files with bflow bundle init"
@@ -153,7 +156,7 @@ def inspect_bundle(
             evidence["benchmark"] = (
                 location.name
                 if location != root
-                else (aiperf or guide)[0].name
+                else (aiperf or guide or inference)[0].relative_to(root).as_posix()
             )
             break
     if tool is None:
@@ -239,26 +242,22 @@ def load_bundle(root: Path) -> BundleManifest:
     )
 
 
+@contextmanager
+def locked_bundle(root: Path):
+    """Serialize bundle updates across tasks, retries and publication."""
+    descriptor = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def write_manifest(root: Path, manifest: BundleManifest) -> None:
     root = root.resolve()
     data = manifest.to_dict()
     _manifest(root, data)
-    with NamedTemporaryFile(
-        dir=root, mode="w", encoding="utf-8", delete=False
-    ) as output:
-        tmp = Path(output.name)
-        try:
-            json.dump(data, output, indent=2, allow_nan=False)
-            output.write("\n")
-            output.flush()
-            os.fsync(output.fileno())
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-    try:
-        tmp.replace(root / "bundle.json")
-    finally:
-        tmp.unlink(missing_ok=True)
+    write_object(root / "bundle.json", data)
 
 
 def record_report(root: Path, output: Path) -> Path:
@@ -267,10 +266,13 @@ def record_report(root: Path, output: Path) -> Path:
     if (root / "bundle.json").is_file() and output.resolve().is_relative_to(
         root / "reports"
     ):
-        manifest = load_bundle(root)
-        if "reports" not in manifest.evidence:
-            write_manifest(
-                root,
-                replace(manifest, evidence={**manifest.evidence, "reports": "reports"}),
-            )
+        with locked_bundle(root):
+            manifest = load_bundle(root)
+            if "reports" not in manifest.evidence:
+                write_manifest(
+                    root,
+                    replace(
+                        manifest, evidence={**manifest.evidence, "reports": "reports"}
+                    ),
+                )
     return output

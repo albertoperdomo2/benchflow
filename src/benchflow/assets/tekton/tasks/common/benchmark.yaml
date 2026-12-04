@@ -1,0 +1,47 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: benchmark
+  labels:
+    app.kubernetes.io/name: benchflow
+spec:
+  description: Run the selected load generator and record its outcome.
+  params:
+  - name: IMAGE
+    type: string
+    default: ghcr.io/albertoperdomo2/benchflow:latest
+  - name: RUN_PLAN
+    type: string
+  - name: PIPELINE_RUN_NAME
+    type: string
+  - name: HF_SECRET
+    type: string
+    default: huggingface-token
+  workspaces:
+  - name: bundle
+  - name: target-kubeconfig
+    optional: true
+  steps:
+  - name: benchmark
+    image: $(params.IMAGE)
+    imagePullPolicy: Always
+    command:
+    - bflow
+    args:
+    - benchmark
+    - run
+    - --run-plan-json
+    - $(params.RUN_PLAN)
+    - --bundle
+    - $(workspaces.bundle.path)
+    - --execution-name
+    - $(params.PIPELINE_RUN_NAME)
+    env:
+    - name: BENCHFLOW_REMOTE_IMAGE
+      value: $(params.IMAGE)
+    - name: HF_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: $(params.HF_SECRET)
+          key: HF_TOKEN
+          optional: true

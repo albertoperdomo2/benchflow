@@ -82,10 +82,10 @@ Use the record's `image` digest as `--runtime-image` or in a deployment profile:
 
 ```bash
 bflow experiment run experiments/rhoai/offloading/mooncake-offloading.yaml \
-  --runtime-image quay.io/your-org/vllm-mooncake@sha256:<published-digest>
+  --set overrides.images.runtime=quay.io/your-org/vllm-mooncake@sha256:<published-digest>
 ```
 
-For a remote target managed by another cluster, also pass `--cluster-name`.
+For a remote target managed by another cluster, also pass `--cluster`.
 The existing experiment uses Gemma 4 31B, TP2, detailed metrics, and the
 `mooncake-embedded-cpu` deployment profile; it is not a minimal smoke test.
 Review its node affinity and the profile's RHOAI version, host-memory sizing,
@@ -98,7 +98,7 @@ the release resources, including the master's metrics PodMonitor. The master
 inherits model node selectors/affinity/tolerations. RHOAI discovers the installed package and CUDA library
 paths at runtime instead of assuming a Python version. Prepared NVMe mounts and
 working RDMA remain infrastructure prerequisites for the corresponding profiles.
-There is no managed Mooncake deployment path for `rhaiis` or llm-d yet.
+There is no managed Mooncake deployment path for `vllm` or llm-d yet.
 
 CPU-only image checks do not prove GPU transfers, RDMA connectivity, cache reuse,
 or disk offloading. Those require a successful cluster run and readback evidence.

@@ -16,7 +16,7 @@ from ..cluster import (
     run_json_command,
     use_kubeconfig,
 )
-from ..models import ResolvedRunPlan
+from ..contracts.models import ResolvedRunPlan
 from ..ui import detail, step, success
 
 RHOAI_OPERATOR_NAMESPACE = "redhat-ods-operator"

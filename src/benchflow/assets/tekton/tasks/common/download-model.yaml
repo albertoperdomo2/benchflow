@@ -1,0 +1,63 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: download-model
+  labels:
+    app.kubernetes.io/version: '0.2'
+  annotations:
+    tekton.dev/displayName: Download Model from HuggingFace
+spec:
+  description: Download a model from HuggingFace Hub to a PVC. This task is idempotent - it will skip downloading if the model
+    directory already exists on the PVC.
+  params:
+  - name: IMAGE
+    type: string
+    default: ghcr.io/albertoperdomo2/benchflow:latest
+  - name: RUN_PLAN
+    type: string
+  - name: HF_SECRET
+    type: string
+    default: huggingface-token
+  workspaces:
+  - name: bundle
+  - name: models-storage
+    description: Shared model cache for same-cluster execution.
+  - name: target-kubeconfig
+    description: Optional kubeconfig for remote target-cluster operations
+    optional: true
+  steps:
+  - name: download-model
+    image: $(params.IMAGE)
+    imagePullPolicy: Always
+    env:
+    - name: HF_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: $(params.HF_SECRET)
+          key: HF_TOKEN
+          optional: true
+    - name: HOME
+      value: /tmp/benchflow-home
+    - name: HF_HOME
+      value: /tmp/benchflow-hf/huggingface
+    - name: XDG_CACHE_HOME
+      value: /tmp/benchflow-hf/xdg-cache
+    - name: HF_HUB_CACHE
+      value: /tmp/benchflow-hf/huggingface/hub
+    - name: HF_XET_CACHE
+      value: /tmp/benchflow-hf/huggingface/xet
+    - name: TRANSFORMERS_CACHE
+      value: /tmp/benchflow-hf/huggingface/transformers
+    - name: BENCHFLOW_REMOTE_IMAGE
+      value: $(params.IMAGE)
+    command:
+    - bflow
+    args:
+    - model
+    - download
+    - --run-plan-json
+    - $(params.RUN_PLAN)
+    - --models-storage-path
+    - $(workspaces.models-storage.path)
+    - --bundle
+    - $(workspaces.bundle.path)

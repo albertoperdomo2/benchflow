@@ -10,9 +10,9 @@ from .benchmark import runtime as runtime_module
 from .benchmark import benchmark_version_from_plan
 from .benchmark.common import resolved_accelerator
 from .cluster import CommandError, require_any_command, run_command, run_json_command
-from .llmd_epp import resolve_llmd_epp_identity
+from .platforms import platform_for
 from .lmcache import LABELS as LMCACHE_LABELS, lmcache_spec
-from .models import ResolvedRunPlan, RuntimeArtifactDirectorySpec
+from .contracts.models import ResolvedRunPlan, RuntimeArtifactDirectorySpec
 from .storage_offloading import storage_offloading_config
 from .tracing import collect_traces
 from .ui import detail, step, success
@@ -436,6 +436,7 @@ def _collect_platform_state(
     release_name: str,
     artifacts_dir: Path,
     release_aliases: tuple[str, ...] = (),
+    snapshot_resources: tuple[str, ...] = (),
 ) -> int:
     state_dir = artifacts_dir / "platform-state"
     snapshot_count = 0
@@ -452,16 +453,7 @@ def _collect_platform_state(
                 "wide",
             ],
         ),
-        ("httproutes", ["get", "httproutes", "-n", namespace, "-o", "wide"]),
-        ("gateways", ["get", "gateways", "-n", namespace, "-o", "wide"]),
-        (
-            "inferenceservices",
-            ["get", "inferenceservices", "-n", namespace, "-o", "wide"],
-        ),
-        (
-            "llminferenceservices",
-            ["get", "llminferenceservices", "-n", namespace, "-o", "wide"],
-        ),
+        *((kind, ["get", kind, "-n", namespace, "-o", "wide"]) for kind in snapshot_resources),
         (
             "events",
             [
@@ -856,7 +848,7 @@ def collect_execution_logs(
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     _ensure_artifact_layout(artifacts_dir)
 
-    namespace = plan.deployment.namespace
+    namespace = plan.execution.namespace
     detail("Collecting execution pod logs")
     seen_execution_pods: set[str] = set()
     payload = run_json_command(
@@ -918,53 +910,22 @@ def collect_artifacts(
         )
 
     release_name = plan.deployment.release_name
-    release_aliases: tuple[str, ...] = ()
-    if str(plan.deployment.platform or "").strip().lower() == "llm-d":
-        release_aliases = resolve_llmd_epp_identity(
-            namespace,
-            release_name,
-            str(plan.deployment.gateway or "").strip(),
-            kubectl_cmd,
-        ).release_aliases
+    adapter = platform_for(plan)
+    release_aliases = adapter.release_aliases(plan, kubectl_cmd)
     platform_state_count = _collect_platform_state(
         kubectl_cmd,
         namespace,
         release_name,
         artifacts_dir,
         release_aliases,
+        adapter.snapshot_resources,
     )
     detail(f"Collected {platform_state_count} platform state snapshot(s)")
 
-    execution_pod_count = 0
-    execution_pods: list[str] = []
-    if include_execution_logs and execution_name:
-        detail("Collecting execution pod logs")
-        seen_execution_pods: set[str] = set()
-        payload = run_json_command(
-            [
-                kubectl_cmd,
-                "get",
-                "pods",
-                "-n",
-                namespace,
-                "-l",
-                f"tekton.dev/pipelineRun={execution_name}",
-                "-o",
-                "json",
-            ]
-        )
-        for item in payload.get("items", []):
-            pod_name = item.get("metadata", {}).get("name", "")
-            if pod_name:
-                seen_execution_pods.add(pod_name)
-        execution_pods = sorted(seen_execution_pods)
-        for pod_name in execution_pods:
-            if _collect_pod_logs(
-                kubectl_cmd, namespace, pod_name, artifacts_dir / "logs" / "pipeline"
-            ):
-                execution_pod_count += 1
-        detail(f"Collected logs from {execution_pod_count} execution pod(s)")
-
+    execution_pod_count = (
+        collect_execution_logs(plan, artifacts_dir=artifacts_dir, execution_name=execution_name)
+        if include_execution_logs and execution_name else 0
+    )
     model_count = 0
     gaie_count = 0
     infra_count = 0
@@ -975,10 +936,16 @@ def collect_artifacts(
     cephfs_diagnostics: dict[str, object] = {"enabled": False}
     storage_offloading = storage_offloading_config(plan)
     if include_workload:
-        payload = run_json_command(
+        items = [(namespace, item) for item in run_json_command(
             [kubectl_cmd, "get", "pods", "-n", namespace, "-o", "json"]
-        )
-        for item in payload.get("items", []):
+        ).get("items", [])]
+        coordination = plan.target_cluster.coordination_namespace
+        if coordination != namespace and lmcache_spec(plan.deployment) is not None:
+            selector = ",".join(f"{key}={value}" for key,value in LMCACHE_LABELS.items())
+            items.extend((coordination, item) for item in run_json_command(
+                [kubectl_cmd, "get", "pods", "-n", coordination, "-l", selector, "-o", "json"]
+            ).get("items", []))
+        for pod_namespace, item in items:
             metadata = item.get("metadata", {})
             if not isinstance(metadata, dict) or not (
                 _matches_release(metadata, release_name, release_aliases)
@@ -986,7 +953,7 @@ def collect_artifacts(
             ):
                 continue
             pod_name = metadata.get("name", "")
-            if not pod_name or pod_name.endswith("-pod") or pod_name in execution_pods:
+            if not pod_name or pod_name.endswith("-pod") or metadata.get("labels", {}).get("tekton.dev/pipelineRun"):
                 continue
             pod_type = _pod_type(pod_name)
             if pod_type == "model":
@@ -1000,7 +967,7 @@ def collect_artifacts(
                     if node_name:
                         model_pod_nodes.add(node_name)
             if _collect_pod_logs(
-                kubectl_cmd, namespace, pod_name, artifacts_dir / "logs" / pod_type
+                kubectl_cmd, pod_namespace, pod_name, artifacts_dir / "logs" / pod_type
             ):
                 if pod_type == "model":
                     model_count += 1
@@ -1014,7 +981,7 @@ def collect_artifacts(
                         kubectl_cmd,
                         "exec",
                         "-n",
-                        namespace,
+                        pod_namespace,
                         pod_name,
                         "-c",
                         "lmcache-server",
@@ -1037,7 +1004,7 @@ def collect_artifacts(
                 and storage_offloading
                 and _collect_storage_offloading_dir_size(
                     kubectl_cmd,
-                    namespace,
+                    pod_namespace,
                     pod_name,
                     artifacts_dir,
                     str(storage_offloading["directory_path"]),
@@ -1062,96 +1029,33 @@ def collect_artifacts(
             workload_nodes=model_pod_nodes,
         )
 
-    profiling_pods: list[str] = []
-    profiling_file_count = 0
-    if (
-        include_workload
-        and plan.deployment.platform == "rhoai"
-        and plan.execution.profiling.enabled
-        and plan.execution.profiling.backend == "torch"
-        and model_pod_names
-    ):
-        for pod_name in sorted(model_pod_names):
-            collected = _collect_profiling_artifacts(
-                kubectl_cmd,
-                namespace,
-                pod_name,
-                artifacts_dir,
-            )
-            if collected <= 0:
-                continue
-            profiling_pods.append(pod_name)
-            profiling_file_count += collected
-        detail(
-            f"Collected {profiling_file_count} profiling artifact file(s) "
-            f"from {len(profiling_pods)} pod(s)"
-        )
-
-    runtime_artifacts: list[dict[str, object]] = []
-    if (
-        include_workload
-        and model_pod_names
-        and plan.deployment.runtime.artifact_directories
-    ):
-        for source in plan.deployment.runtime.artifact_directories:
-            source_pods: list[str] = []
-            source_file_count = 0
-            for pod_name in sorted(model_pod_names):
-                container_name = model_pod_containers.get(pod_name, "")
-                if not container_name:
-                    detail(
-                        f"Could not identify the model runtime container in pod "
-                        f"{pod_name}; skipping runtime artifact directory "
-                        f"{source.name!r}"
-                    )
-                    continue
-                collected = _collect_runtime_artifact_directory(
-                    kubectl_cmd,
-                    namespace,
-                    pod_name,
-                    container_name,
-                    artifacts_dir,
-                    source,
-                )
-                if collected <= 0:
-                    continue
-                source_pods.append(pod_name)
-                source_file_count += collected
-            runtime_artifacts.append(
-                {
-                    "name": source.name,
-                    "path": source.path,
-                    "pods": source_pods,
-                    "files": source_file_count,
-                }
-            )
-            detail(
-                f"Collected {source_file_count} runtime artifact file(s) "
-                f"for {source.name!r} from {len(source_pods)} pod(s)"
-            )
+    platform_evidence = adapter.collect(plan, kubectl_cmd, artifacts_dir, {
+        pod: model_pod_containers.get(pod, "") for pod in model_pod_names
+    } if include_workload else {})
 
     manifest_root = artifacts_dir / "manifests"
     manifest_count = 0
     if include_manifests:
         detail("Collecting Kubernetes manifests for deployed resources")
-        for resource_type in (
+        kinds = (
             "deployments",
             "daemonsets",
             "networkpolicies",
             "pods",
             "services",
             "configmaps",
-            "servingruntimes",
-            "inferenceservices",
-            "gateways",
-            "inferencepool",
-            "llminferenceservices",
-            "httproutes",
+            *adapter.manifest_resources,
             "podmonitors",
             "servicemonitors",
-        ):
+        )
+        scopes = [(namespace, kind) for kind in kinds]
+        coordination = plan.target_cluster.coordination_namespace
+        if coordination != namespace and lmcache_spec(plan.deployment) is not None:
+            scopes.extend((coordination, kind) for kind in ("daemonsets","networkpolicies","pods","services","servicemonitors"))
+        scopes.extend(adapter.extra_manifest_scopes(plan))
+        for resource_namespace, resource_type in dict.fromkeys(scopes):
             get_result = run_command(
-                [kubectl_cmd, "get", resource_type, "-n", namespace, "-o", "json"],
+                [kubectl_cmd, "get", resource_type, "-n", resource_namespace, "-o", "json"],
                 capture_output=True,
                 check=False,
             )
@@ -1180,7 +1084,7 @@ def collect_artifacts(
                         resource_type,
                         name,
                         "-n",
-                        namespace,
+                        resource_namespace,
                         "-o",
                         "yaml",
                     ],
@@ -1247,9 +1151,7 @@ def collect_artifacts(
         "model_pods": model_count,
         "gaie_pods": gaie_count,
         "infra_pods": infra_count,
-        "profiling_pods": profiling_pods,
-        "profiling_files": profiling_file_count,
-        "runtime_artifacts": runtime_artifacts,
+        **platform_evidence,
         "storage_offloading_logs": storage_offloading_log_count,
         "cephfs_diagnostics": cephfs_diagnostics,
         "manifest_files": manifest_count,

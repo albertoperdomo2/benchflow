@@ -9,3 +9,7 @@ generated/
 config/images/*.image.json
 *.html
 *.experimental.yaml
+
+# Local MLflow file artifacts created by the CLI and integration tests.
+/mlruns/
+/mlflow.db

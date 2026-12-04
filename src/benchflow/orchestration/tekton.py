@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import math
+from decimal import Decimal
 import re
 import shutil
 import subprocess
@@ -11,6 +11,7 @@ from typing import Any
 
 from ..cluster import (
     CommandError,
+    require_any_command,
     require_command,
     retry_transient_kubernetes_operation,
     run_command,
@@ -29,7 +30,7 @@ _ANSI_GREEN = "\033[32m"
 _ANSI_RED = "\033[31m"
 _ANSI_CYAN = "\033[36m"
 _TARGET_KUBECONFIG_PATH = "/workspace/target-kubeconfig/kubeconfig"
-_DURATION_PART_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|h|m|s)")
+_DURATION_PART_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|us|µs|ns|h|m|s)")
 
 
 def _common_labels(plan: ResolvedRunPlan, *, backend: str) -> dict[str, str]:
@@ -71,29 +72,13 @@ def _pod_host_aliases(host_aliases: dict[str, str]) -> list[dict[str, Any]]:
     ]
 
 
-def _parse_duration_seconds(value: str) -> int:
+def _duration_ns(value: str) -> int:
     cleaned = str(value).strip().lower()
-    if not cleaned:
-        raise ValidationError("execution timeout must not be empty")
-    position = 0
-    total_seconds = 0.0
-    for match in _DURATION_PART_RE.finditer(cleaned):
-        if match.start() != position:
-            raise ValidationError(f"invalid duration: {value!r}")
-        magnitude = float(match.group("value"))
-        unit = match.group("unit")
-        if unit == "h":
-            total_seconds += magnitude * 3600.0
-        elif unit == "m":
-            total_seconds += magnitude * 60.0
-        elif unit == "s":
-            total_seconds += magnitude
-        elif unit == "ms":
-            total_seconds += magnitude / 1000.0
-        position = match.end()
-    if position != len(cleaned):
-        raise ValidationError(f"invalid duration: {value!r}")
-    return max(1, math.ceil(total_seconds))
+    parts = list(_DURATION_PART_RE.finditer(cleaned))
+    if not parts or "".join(part.group() for part in parts) != cleaned:
+        raise ValidationError(f"Invalid execution timeout: {value!r}")
+    scales = {"h": 3_600_000_000_000, "m":60_000_000_000, "s":1_000_000_000, "ms":1_000_000, "us":1000, "µs":1000, "ns":1}
+    return int(sum(Decimal(part["value"]) * scales[part["unit"]] for part in parts))
 
 
 def _format_duration(seconds: int) -> str:
@@ -110,11 +95,28 @@ def _format_duration(seconds: int) -> str:
     return "".join(parts)
 
 
+def _execution_timeouts(duration: str) -> dict[str, str]:
+    total = _duration_ns(duration)
+    if total == 0:
+        return {"pipeline": duration, "tasks": "0s", "finally": "0s"}
+    if total < 2:
+        raise ValidationError("Execution timeout must reserve time for tasks and finalization")
+    # Leave up to 30 minutes for collection, cleanup/handoff and publication.
+    final = min(1_800_000_000_000, max(1, total // 4))
+
+    def render(ns):
+        seconds, fraction = divmod(ns, 1_000_000_000)
+        return f"{ns}ns" if fraction else _format_duration(seconds)
+
+    return {"pipeline": duration, "tasks": render(total - final), "finally": render(final)}
+
+
 def _matrix_timeout(plans: list[ResolvedRunPlan]) -> str:
-    total_seconds = sum(
-        _parse_duration_seconds(plan.execution.timeout) for plan in plans
-    )
-    # Leave room for the supervisor task plus any hoisted setup/teardown work.
+    budgets = [_duration_ns(plan.execution.timeout) for plan in plans]
+    if 0 in budgets:
+        return "0s"
+    total_seconds = (sum(budgets) + 999_999_999) // 1_000_000_000
+    # Leave time for supervisor reconciliation and publishing matrix results.
     total_seconds += 3600
     return _format_duration(total_seconds)
 
@@ -123,33 +125,31 @@ def render_pipelinerun(
     plan: ResolvedRunPlan,
     *,
     pipeline_name: str,
-    setup_mode: str,
-    teardown: bool = False,
     skip_kueue_reservation: bool = False,
     benchflow_image: str | None = None,
 ) -> dict[str, Any]:
     if plan.target_cluster.kubeconfig and not plan.target_cluster.kubeconfig_secret:
         raise ValidationError(
-            "Tekton execution requires target_cluster.kubeconfig_secret for remote target clusters; "
-            "--target-kubeconfig only works with direct local BenchFlow commands"
+            "Tekton execution requires a registered target_cluster.kubeconfig_secret. "
+            "Register the target with bflow cluster register and onboard its execution namespace."
         )
     run_plan_json = _serialized_run_plan(plan)
+    models_remote = plan.target_cluster.enabled() or plan.execution.namespace != plan.deployment.namespace
     workspaces: list[dict[str, Any]] = [
         {
             "name": "results",
-            "persistentVolumeClaim": {"claimName": "benchmark-results"},
+            "persistentVolumeClaim": {"claimName": plan.resources.results_pvc},
         },
         {
             "name": "models-storage",
             (
-                "emptyDir" if plan.target_cluster.enabled() else "persistentVolumeClaim"
+                "emptyDir" if models_remote else "persistentVolumeClaim"
             ): (
                 {}
-                if plan.target_cluster.enabled()
+                if models_remote
                 else {"claimName": plan.deployment.model_storage.pvc_name}
             ),
         },
-        {"name": "source", "emptyDir": {}},
         {"name": "target-kubeconfig", "emptyDir": {}},
     ]
     if plan.target_cluster.kubeconfig_secret:
@@ -165,6 +165,7 @@ def render_pipelinerun(
         "apiVersion": "tekton.dev/v1",
         "kind": "PipelineRun",
         "metadata": {
+            "namespace": plan.execution.namespace,
             "generateName": f"{plan.metadata.name}-",
             "labels": {
                 **_common_labels(plan, backend="tekton"),
@@ -178,7 +179,7 @@ def render_pipelinerun(
             "pipelineRef": {"name": pipeline_name},
             "taskRunTemplate": task_run_template,
             "ttlSecondsAfterFinished": plan.ttl_seconds_after_finished,
-            "timeouts": {"pipeline": plan.execution.timeout},
+            "timeouts": _execution_timeouts(plan.execution.timeout),
             "params": [
                 {"name": "RUN_PLAN", "value": run_plan_json},
                 *(
@@ -186,8 +187,9 @@ def render_pipelinerun(
                     if benchflow_image
                     else []
                 ),
-                {"name": "SETUP_MODE", "value": setup_mode},
-                {"name": "TEARDOWN", "value": str(teardown).lower()},
+                {"name": "HF_SECRET", "value": plan.resources.hf_secret},
+                {"name": "MLFLOW_SECRET", "value": plan.resources.mlflow_secret},
+                {"name": "MLFLOW_S3_SECRET", "value": plan.resources.mlflow_s3_secret},
             ],
             "workspaces": workspaces,
         },
@@ -204,7 +206,7 @@ def render_matrix_pipelinerun(
     if not plans:
         raise ValidationError("matrix submission requires at least one RunPlan")
 
-    namespaces = {plan.deployment.namespace for plan in plans}
+    namespaces = {plan.execution.namespace for plan in plans}
     service_accounts = {plan.service_account for plan in plans}
     ttl_values = {plan.ttl_seconds_after_finished for plan in plans}
     kubeconfig_secrets = {plan.target_cluster.kubeconfig_secret for plan in plans}
@@ -227,8 +229,8 @@ def render_matrix_pipelinerun(
         )
     if inline_kubeconfigs - {""}:
         raise ValidationError(
-            "Tekton matrix submission requires target_cluster.kubeconfig_secret for remote target clusters; "
-            "--target-kubeconfig only works with direct local BenchFlow commands"
+            "Tekton matrix submission requires a registered target_cluster.kubeconfig_secret. "
+            "Register the target with bflow cluster register and onboard its execution namespace."
         )
 
     first_plan = plans[0]
@@ -255,6 +257,7 @@ def render_matrix_pipelinerun(
         "apiVersion": "tekton.dev/v1",
         "kind": "PipelineRun",
         "metadata": {
+            "namespace": first_plan.execution.namespace,
             "generateName": f"{first_plan.metadata.name}-matrix-",
             "annotations": {RUN_PLANS_ANNOTATION: run_plans_json},
             "labels": {
@@ -271,7 +274,7 @@ def render_matrix_pipelinerun(
             "pipelineRef": {"name": pipeline_name},
             "taskRunTemplate": task_run_template,
             "ttlSecondsAfterFinished": next(iter(ttl_values)),
-            "timeouts": {"pipeline": _matrix_timeout(plans)},
+            "timeouts": _execution_timeouts(_matrix_timeout(plans)),
             "params": [
                 {"name": RUN_PLANS_CONFIGMAP_PARAM, "value": ""},
                 *(
@@ -604,16 +607,12 @@ class TektonOrchestrator:
         plan: ResolvedRunPlan,
         *,
         execution_name: str,
-        setup_mode: str,
-        teardown: bool,
-        skip_kueue_reservation: bool = False,
+            skip_kueue_reservation: bool = False,
         benchflow_image: str | None = None,
     ) -> dict[str, Any]:
         return render_pipelinerun(
             plan,
             pipeline_name=execution_name,
-            setup_mode=setup_mode,
-            teardown=teardown,
             skip_kueue_reservation=skip_kueue_reservation,
             benchflow_image=benchflow_image,
         )
@@ -665,23 +664,10 @@ class TektonOrchestrator:
         )
 
     def cancel(self, namespace: str, name: str) -> None:
-        require_command("oc")
-        if shutil.which("tkn") is not None:
-            result = subprocess.run(
-                ["tkn", "pipelinerun", "cancel", "-n", namespace, name],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if result.returncode == 0:
-                return
-            warning(
-                "tkn pipelinerun cancel failed; falling back to oc patch: "
-                + (result.stderr.strip() or result.stdout.strip() or "unknown error")
-            )
+        client = require_any_command("oc", "kubectl")
         run_command(
             [
-                "oc",
+                client,
                 "patch",
                 "pipelinerun",
                 name,
@@ -690,7 +676,7 @@ class TektonOrchestrator:
                 "--type",
                 "merge",
                 "-p",
-                '{"spec":{"status":"Cancelled"}}',
+                '{"spec":{"status":"CancelledRunFinally"}}',
             ]
         )
 

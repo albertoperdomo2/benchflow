@@ -1,0 +1,34 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: collect-metrics
+  labels:
+    app.kubernetes.io/name: benchflow
+spec:
+  description: Query telemetry for the recorded measurement window.
+  params:
+  - name: IMAGE
+    type: string
+    default: ghcr.io/albertoperdomo2/benchflow:latest
+  - name: RUN_PLAN
+    type: string
+  workspaces:
+  - name: bundle
+  - name: target-kubeconfig
+    optional: true
+  steps:
+  - name: collect-metrics
+    image: $(params.IMAGE)
+    imagePullPolicy: Always
+    command:
+    - bflow
+    args:
+    - collect
+    - metrics
+    - --run-plan-json
+    - $(params.RUN_PLAN)
+    - --bundle
+    - $(workspaces.bundle.path)
+    env:
+    - name: BENCHFLOW_REMOTE_IMAGE
+      value: $(params.IMAGE)

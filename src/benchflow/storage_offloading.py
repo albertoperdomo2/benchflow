@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from .cluster import CommandError
-from .models import ResolvedRunPlan
+from .contracts.models import ResolvedRunPlan
 
 STORAGE_OFFLOADING_TYPE_PVC = "pvc"
 STORAGE_OFFLOADING_TYPE_HOST_PATH = "hostPath"
@@ -40,10 +40,10 @@ def storage_offloading_config(plan: ResolvedRunPlan) -> dict[str, Any] | None:
             "deployment profile options.storage_offloading.storage_events_port "
             "must be an integer"
         ) from exc
-    if storage_events_port <= 0:
+    if not 1 <= storage_events_port <= 65535:
         raise CommandError(
             "deployment profile options.storage_offloading.storage_events_port "
-            "must be greater than 0"
+            "must be between 1 and 65535"
         )
 
     storage_type = _normalize_storage_type(raw_config.get("type"))

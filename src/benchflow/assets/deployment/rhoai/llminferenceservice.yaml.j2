@@ -276,26 +276,8 @@ spec:
             value: "1"
 {% endif %}
 {% endif %}
-{% if runtime_shared_memory_size or runtime_host_path_mounts or runtime_pvc_mounts or profiling_enabled or mooncake_model_volume_mount %}
+{% if profiling_enabled or mooncake_model_volume_mount %}
         volumeMounts:
-{% if runtime_shared_memory_size %}
-          - mountPath: /dev/shm
-            name: dshm
-{% endif %}
-{% for mount in runtime_host_path_mounts %}
-          - mountPath: {{ mount.mountPath | tojson }}
-            name: {{ mount.name | tojson }}
-{% if mount.readOnly %}
-            readOnly: true
-{% endif %}
-{% endfor %}
-{% for mount in runtime_pvc_mounts %}
-          - mountPath: {{ mount.mountPath | tojson }}
-            name: {{ mount.name | tojson }}
-{% if mount.readOnly %}
-            readOnly: true
-{% endif %}
-{% endfor %}
 {% if profiling_enabled %}
           - mountPath: {{ profiler_mount_path | tojson }}
             name: vllm-profiler
@@ -318,27 +300,8 @@ spec:
         lifecycle: {{ mooncake_store_sidecar.lifecycle | tojson }}
         resources: {{ mooncake_store_sidecar.resources | tojson }}
 {% endif %}
-{% if runtime_shared_memory_size or runtime_host_path_volumes or runtime_pvc_volumes or profiling_enabled or mooncake_model_volume %}
+{% if profiling_enabled or mooncake_model_volume %}
     volumes:
-{% if runtime_shared_memory_size %}
-      - name: dshm
-        emptyDir:
-          medium: Memory
-          sizeLimit: {{ runtime_shared_memory_size | tojson }}
-{% endif %}
-{% for volume in runtime_host_path_volumes %}
-      - name: {{ volume.name | tojson }}
-        hostPath:
-          path: {{ volume.hostPath.path | tojson }}
-{% if volume.hostPath.type %}
-          type: {{ volume.hostPath.type | tojson }}
-{% endif %}
-{% endfor %}
-{% for volume in runtime_pvc_volumes %}
-      - name: {{ volume.name | tojson }}
-        persistentVolumeClaim:
-          claimName: {{ volume.persistentVolumeClaim.claimName | tojson }}
-{% endfor %}
 {% if profiling_enabled %}
       - name: vllm-profiler
         configMap:

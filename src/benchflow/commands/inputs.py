@@ -1,0 +1,42 @@
+"""Shared Click options for commands accepting an Experiment or a RunPlan."""
+
+from collections.abc import Callable
+from pathlib import Path
+
+import click
+
+from ..config.inputs import resolve_inputs
+from ..contracts import ResolvedRunPlan, ValidationError
+
+
+def profile_option(func):
+    return click.option("--profiles-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), help="Additional named profiles to use with the built-in catalog.")(func)
+
+
+def plan_source_options(func):
+    func = profile_option(func)
+    func = click.option("--run-plan-json", hidden=True)(func)
+    return click.argument("source", required=False, type=click.Path(exists=True, dir_okay=False, path_type=Path))(func)
+
+
+def _axis(ctx, param, values):
+    if not values:
+        return None
+    return values[0] if len(values) == 1 else list(values)
+
+
+def experiment_options(func):
+    for flag in ("model", "deployment-profile", "benchmark-profile", "metrics-profile"):
+        func = click.option(f"--{flag}", multiple=True, callback=_axis, help="Repeat to create a matrix axis.")(func)
+    for flag in ("name", "namespace", "cluster", "timeout"):
+        func = click.option(f"--{flag}")(func)
+    func = click.option("--priority", type=click.IntRange(min=0))(func)
+    func = click.option("--set", "changes", multiple=True, metavar="FIELD=VALUE", help="Set a documented experiment field to a YAML value. Repeat for multiple fields.")(func)
+    return plan_source_options(func)
+
+
+def single_plan(source: Path | None = None, *, run_plan_json: str | None = None, profiles_dir: Path | None = None, configure: bool | Callable[[ResolvedRunPlan], bool] = False) -> ResolvedRunPlan:
+    plans = resolve_inputs(source, run_plan_json=run_plan_json, profiles_dir=profiles_dir, configure=configure)
+    if len(plans) != 1:
+        raise ValidationError("This operation needs one RunPlan. Choose one member of the matrix.")
+    return plans[0]

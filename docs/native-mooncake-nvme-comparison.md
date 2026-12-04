@@ -91,7 +91,7 @@ for experiment in \
   experiments/rhoai/offloading/nemotron253-native-mooncake-nvme.yaml
 do
   bflow experiment run "$experiment" \
-    --cluster-name psap-h100-diadochos \
+    --cluster psap-h100-diadochos \
     --benchflow-image "$BFLOW_CONTROL_IMAGE" \
     --follow || break
 done

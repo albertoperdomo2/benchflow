@@ -901,7 +901,7 @@ def write_dashboard_page(
     return output_path
 
 
-def report_metrics(bundles: tuple[Path, ...], output: Path) -> Path:
+def report_metrics(bundles: tuple[Path, ...], output: Path, *, profile: dict | None = None) -> Path:
     """Render collected Prometheus archives directly from their bundle directories."""
     check_html_output(output)
     if not bundles:
@@ -934,4 +934,21 @@ def report_metrics(bundles: tuple[Path, ...], output: Path) -> Path:
                 measurement_window=manifest.measurement_window,
             )
         )
-    return write_dashboard_page(run_data=runs, output_file=output)
+    if profile is None:
+        return write_dashboard_page(run_data=runs, output_file=output)
+
+    from .html import render_metric_panel, render_report_html
+    from .metric_profiles import build_metric_panel, parse_report_metrics_spec
+
+    spec = parse_report_metrics_spec(profile)
+    archives = [(run.label, run.metrics_dir) for run in _ensure_unique_labels(runs)]
+    panels = [build_metric_panel(spec=metric, archives=archives) for metric in spec.metrics]
+    if not any(panel.traces for panel in panels):
+        raise ValidationError("The selected report profile has no matching series in the collected metrics")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    render_report_html(
+        title=spec.title, subtitle_lines=[spec.description] if spec.description else [], figures=[],
+        raw_sections=[render_metric_panel(panel, index) for index, panel in enumerate(panels) if panel.traces],
+        output_path=output,
+    )
+    return output

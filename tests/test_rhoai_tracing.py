@@ -195,18 +195,17 @@ def test_rhoai_platform_reset_removes_shared_tracing_plane(
     resets: list[str] = []
     removals: list[tuple[str, str]] = []
     cache_removals: list[tuple[str, str]] = []
-    monkeypatch.setattr(platform, "release_lmcache_gpu_access", lambda *_: None)
+    monkeypatch.setattr("benchflow.lmcache_gpu.release_lmcache_gpu_access", lambda *_: None)
     monkeypatch.setattr(
-        platform, "remove_lmcache", lambda cmd, ns: cache_removals.append((cmd, ns))
+        "benchflow.lmcache.remove_lmcache", lambda cmd, ns: cache_removals.append((cmd, ns))
     )
 
     monkeypatch.setattr(
-        platform, "reset_rhoai_platform", lambda: resets.append("rhoai")
+        "benchflow.setup.reset_rhoai_platform", lambda: resets.append("rhoai")
     )
     monkeypatch.setattr(platform, "require_any_command", lambda *_commands: "oc")
     monkeypatch.setattr(
-        platform,
-        "remove_tracing_plane",
+        "benchflow.tracing.remove_tracing_plane",
         lambda command, namespace: removals.append((command, namespace)),
     )
 

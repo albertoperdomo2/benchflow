@@ -22,30 +22,18 @@ from .cluster import (
     run_json_command,
     use_kubeconfig,
 )
-from .models import ResolvedRunPlan, sanitize_name
+from .contracts.models import ResolvedRunPlan, sanitize_name
 from .ui import detail
 
 DEFAULT_REMOTE_IMAGE = "ghcr.io/albertoperdomo2/benchflow:latest"
-REMOTE_RESULTS_PVC = "benchmark-results"
 REMOTE_RESULTS_MOUNT = "/benchmark-results"
 REMOTE_RESULTS_ROOT = f"{REMOTE_RESULTS_MOUNT}/remote-jobs"
 REMOTE_API_RETRY_TIMEOUT_SECONDS = 600
 
 _PASSTHROUGH_ENV = (
-    "HF_TOKEN",
     "HF_HUB_DOWNLOAD_TIMEOUT",
     "HF_HUB_ETAG_TIMEOUT",
     "HF_HUB_ENABLE_HF_TRANSFER",
-    "MLFLOW_WORKSPACE",
-    "MLFLOW_WORKSPACE_STORE_URI",
-    "MLFLOW_TRACKING_URI",
-    "MLFLOW_TRACKING_USERNAME",
-    "MLFLOW_TRACKING_PASSWORD",
-    "MLFLOW_TRACKING_INSECURE_TLS",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_DEFAULT_REGION",
-    "MLFLOW_S3_BUCKET_NAME",
 )
 
 
@@ -122,18 +110,33 @@ def _remote_image() -> str:
     )
 
 
-def _remote_run_plan_json(plan: ResolvedRunPlan) -> str:
+def remote_run_plan_json(plan: ResolvedRunPlan) -> str:
     payload = plan.to_dict()
-    payload["target_cluster"] = {"kubeconfig": "", "kubeconfig_secret": ""}
+    payload["target_cluster"] = {
+        **payload["target_cluster"],
+        "kubeconfig": "",
+        "kubeconfig_secret": "",
+    }
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
-def remote_run_plan_json(plan: ResolvedRunPlan) -> str:
-    return _remote_run_plan_json(plan)
-
-
-def _remote_env(extra_env: dict[str, str] | None = None) -> list[dict[str, str]]:
+def _remote_env(
+    plan: ResolvedRunPlan, extra_env: dict[str, str] | None = None
+) -> list[dict[str, str]]:
     env: list[dict[str, str]] = []
+    env.append({"name": "BENCHFLOW_TARGET_JOB", "value": "1"})
+    env.append(
+        {
+            "name": "HF_TOKEN",
+            "valueFrom": {
+                "secretKeyRef": {
+                    "name": plan.resources.hf_secret,
+                    "key": "HF_TOKEN",
+                    "optional": True,
+                }
+            },
+        }
+    )
     for name in _PASSTHROUGH_ENV:
         value = os.environ.get(name)
         if value:
@@ -157,7 +160,7 @@ def _create_remote_job(
     safe_kind = sanitize_name(job_kind, max_length=20)
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
-        "serviceAccountName": plan.service_account,
+        "serviceAccountName": plan.resources.target_service_account,
         "containers": [
             {
                 "name": "main",
@@ -165,7 +168,7 @@ def _create_remote_job(
                 "imagePullPolicy": "Always",
                 "command": ["bflow"],
                 "args": args,
-                "env": _remote_env(env),
+                "env": _remote_env(plan, env),
                 "volumeMounts": volume_mounts or [],
             }
         ],
@@ -208,27 +211,19 @@ def _create_remote_job(
     detail(f"Created remote {job_kind} job {job_name}")
 
 
-def _generate_remote_job_name(plan: ResolvedRunPlan, job_kind: str) -> str:
+def remote_job_prefix(plan: ResolvedRunPlan, job_kind: str) -> str:
     safe_kind = sanitize_name(job_kind, max_length=20)
-    safe_name = sanitize_name(plan.metadata.name, max_length=20)
-    suffix = secrets.token_hex(2)
-    return f"benchflow-{safe_kind}-{safe_name}-{suffix}"
+    # Leave twelve hex digits for identity and keep the Job-name label <= 63.
+    safe_name = sanitize_name(plan.metadata.name, max_length=min(20, 39 - len(safe_kind)))
+    return f"benchflow-{safe_kind}-{safe_name}-"
 
 
 def generate_remote_job_name(plan: ResolvedRunPlan, job_kind: str) -> str:
-    return _generate_remote_job_name(plan, job_kind)
+    return remote_job_prefix(plan, job_kind) + secrets.token_hex(6)
 
 
 def remote_job_results_dir(job_name: str) -> str:
     return f"{REMOTE_RESULTS_ROOT}/{job_name}"
-
-
-def remote_job_benchmark_dir(job_name: str) -> str:
-    return f"{remote_job_results_dir(job_name)}/benchmark"
-
-
-def remote_job_artifacts_dir(job_name: str) -> str:
-    return f"{remote_job_results_dir(job_name)}/artifacts"
 
 
 def _merge_volume_mounts(
@@ -259,11 +254,11 @@ def _results_volume_mounts() -> list[dict[str, Any]]:
     return [{"name": "benchmark-results", "mountPath": REMOTE_RESULTS_MOUNT}]
 
 
-def _results_volumes() -> list[dict[str, Any]]:
+def _results_volumes(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
     return [
         {
             "name": "benchmark-results",
-            "persistentVolumeClaim": {"claimName": REMOTE_RESULTS_PVC},
+            "persistentVolumeClaim": {"claimName": plan.resources.target_results_pvc},
         }
     ]
 
@@ -300,6 +295,50 @@ def _remote_job_logs(namespace: str, pod_name: str, kubeconfig: str) -> str:
             check=False,
         )
     return (result.stdout or result.stderr or "").strip()
+
+
+def stop_target_job(
+    plan: ResolvedRunPlan, *, job_name: str, job_kind: str, cancel_running: bool = True
+) -> None:
+    """Stop only a matching active Job before reading its final PVC contents."""
+    binary = require_any_command("oc", "kubectl")
+    namespace = plan.deployment.namespace
+    with use_kubeconfig(plan.target_cluster.kubeconfig):
+        job = _resource_payload_or_none(namespace=namespace, kind="job", name=job_name)
+        if not job:
+            return  # The Job may have expired; evidence on the PVC survives its TTL.
+        labels = job.get("metadata", {}).get("labels", {})
+        if labels.get("benchflow.io/experiment") != plan.metadata.name or labels.get(
+            "benchflow.io/remote-job-kind"
+        ) != sanitize_name(job_kind, max_length=20):
+            raise CommandError(
+                f"Job {namespace}/{job_name} does not belong to this operation"
+            )
+        status = job.get("status", {})
+        if not status.get("active") and (
+            status.get("succeeded") or status.get("failed")
+        ):
+            return
+        if cancel_running:
+            run_command(
+                [
+                    binary,
+                    "delete",
+                    "job",
+                    job_name,
+                    "-n",
+                    namespace,
+                    "--ignore-not-found",
+                    "--cascade=foreground",
+                    "--wait=true",
+                    "--timeout=120s",
+                ]
+            )
+        else:
+            try:
+                wait_for_remote_job(plan, job_name=job_name, timeout_seconds=None)
+            except RemoteJobFailed:
+                pass  # The failed Job may still have usable evidence.
 
 
 def wait_for_remote_job(
@@ -385,7 +424,7 @@ def _create_reader_pod(plan: ResolvedRunPlan, *, pod_name: str) -> None:
         },
         "spec": {
             "restartPolicy": "Never",
-            "serviceAccountName": plan.service_account,
+            "serviceAccountName": plan.resources.target_service_account,
             "containers": [
                 {
                     "name": "main",
@@ -394,7 +433,7 @@ def _create_reader_pod(plan: ResolvedRunPlan, *, pod_name: str) -> None:
                     "volumeMounts": _results_volume_mounts(),
                 }
             ],
-            "volumes": _results_volumes(),
+            "volumes": _results_volumes(plan),
         },
     }
     with use_kubeconfig(plan.target_cluster.kubeconfig):
@@ -523,7 +562,12 @@ def _copy_remote_results_directory_with_oc_cp(
 def _validated_remote_results_path(remote_path: str) -> str:
     target = PurePosixPath(str(remote_path).strip())
     root = PurePosixPath(REMOTE_RESULTS_ROOT)
-    if not target.is_absolute() or target == root or root not in target.parents:
+    if (
+        not target.is_absolute()
+        or ".." in target.parts
+        or target == root
+        or root not in target.parents
+    ):
         raise CommandError(
             f"refusing to delete path outside a remote job result directory: {remote_path}"
         )
@@ -576,13 +620,39 @@ def copy_remote_results_directory(
     remote_path: str,
     local_dir: Path,
     cleanup: bool = True,
+    before_cleanup: Callable[[], None] | None = None,
+    allow_missing: bool = False,
 ) -> None:
     kubectl_cmd = require_any_command("oc", "kubectl")
-    reader_pod = _generate_remote_job_name(plan, "reader")
+    reader_pod = generate_remote_job_name(plan, "reader")
     local_dir.mkdir(parents=True, exist_ok=True)
     _create_reader_pod(plan, pod_name=reader_pod)
     try:
         _wait_for_reader_pod(plan, pod_name=reader_pod)
+        if allow_missing:
+            with use_kubeconfig(plan.target_cluster.kubeconfig):
+                check = run_command(
+                    [
+                        kubectl_cmd,
+                        "exec",
+                        reader_pod,
+                        "-n",
+                        plan.deployment.namespace,
+                        "-c",
+                        "main",
+                        "--",
+                        "sh",
+                        "-c",
+                        'if [ -d "$1" ]; then echo present; else echo missing; fi',
+                        "benchflow-evidence",
+                        remote_path,
+                    ],
+                    capture_output=True,
+                )
+            if check.stdout.strip() == "missing":
+                if before_cleanup:
+                    before_cleanup()
+                return
         used_rsync = False
         attempted_rsync = False
         rsync_available = shutil.which("rsync") is not None
@@ -629,6 +699,8 @@ def copy_remote_results_directory(
                 ),
                 description=f"copying remote results from {reader_pod} with oc cp",
             )
+        if before_cleanup:
+            before_cleanup()
         kubectl_cmd = require_any_command("oc", "kubectl")
         with use_kubeconfig(plan.target_cluster.kubeconfig):
             if cleanup:
@@ -638,38 +710,6 @@ def copy_remote_results_directory(
                     remote_path=remote_path,
                 )
     finally:
-        with use_kubeconfig(plan.target_cluster.kubeconfig):
-            run_command(
-                [
-                    kubectl_cmd,
-                    "delete",
-                    "pod",
-                    reader_pod,
-                    "-n",
-                    plan.deployment.namespace,
-                    "--ignore-not-found",
-                    "--wait=false",
-                ],
-                check=False,
-            )
-
-
-def delete_remote_results_directory(
-    plan: ResolvedRunPlan,
-    *,
-    remote_path: str,
-) -> None:
-    reader_pod = _generate_remote_job_name(plan, "reader")
-    _create_reader_pod(plan, pod_name=reader_pod)
-    try:
-        _wait_for_reader_pod(plan, pod_name=reader_pod)
-        _delete_remote_path_from_reader(
-            plan,
-            reader_pod=reader_pod,
-            remote_path=remote_path,
-        )
-    finally:
-        kubectl_cmd = require_any_command("oc", "kubectl")
         with use_kubeconfig(plan.target_cluster.kubeconfig):
             run_command(
                 [
@@ -703,7 +743,7 @@ def run_remote_job(
         raise CommandError(
             "provide exactly one of args or args_builder for remote jobs"
         )
-    job_name = str(job_name or _generate_remote_job_name(plan, job_kind)).strip()
+    job_name = str(job_name or generate_remote_job_name(plan, job_kind)).strip()
     if not job_name:
         raise CommandError("remote job name must not be empty")
     resolved_args = list(
@@ -715,7 +755,7 @@ def run_remote_job(
         resolved_volume_mounts = _merge_volume_mounts(
             resolved_volume_mounts, _results_volume_mounts()
         )
-        resolved_volumes = _merge_volumes(resolved_volumes, _results_volumes())
+        resolved_volumes = _merge_volumes(resolved_volumes, _results_volumes(plan))
     _create_remote_job(
         plan,
         job_name=job_name,

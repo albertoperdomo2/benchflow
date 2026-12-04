@@ -47,12 +47,6 @@ def test_package_import_boundaries():
             if parts[0] == "benchflow" and len(parts) > 1:
                 dependency = parts[1]
                 if owner == "contracts" and dependency != "contracts":
-                    # The existing RunPlan contract is a re-export of data in models.py.
-                    if (
-                        relative.parts == ("contracts", "run_plan")
-                        and dependency == "models"
-                    ):
-                        continue
                     violations.append(f"{relative}:{line} imports {imported}")
                 elif dependency in forbidden:
                     violations.append(f"{relative}:{line} imports {imported}")

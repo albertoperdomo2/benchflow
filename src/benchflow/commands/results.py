@@ -9,6 +9,7 @@ from pathlib import Path
 
 import click
 
+from .inputs import profile_option
 from ..bundle import import_results, load_bundle
 
 
@@ -25,7 +26,7 @@ def bundle_group() -> None:
 @bundle_group.command("init")
 @click.argument("raw_output", type=click.Path(exists=True, path_type=Path))
 @click.option(
-    "--tool", type=click.Choice(["guidellm", "aiperf", "agentx"]), required=True
+    "--tool", type=click.Choice(["guidellm", "aiperf", "agentx", "inference-perf", "forge"]), required=True
 )
 @click.option(
     "-o",
@@ -54,6 +55,30 @@ def bundle_validate(bundle: Path) -> None:
     click.echo(json.dumps(load_bundle(bundle).to_dict(), indent=2))
 
 
+@bundle_group.command(
+    "compare-replays",
+    help="Validate matching frozen traces and physical GPUs across same-seed replay arms.",
+)
+@click.argument(
+    "directories",
+    nargs=-1,
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+)
+def bundle_compare_replays_command(directories: tuple[Path, ...]) -> None:
+    from ..benchmark.replay import compare_replays
+
+    try:
+        result = compare_replays(list(directories))
+    except (OSError, ValueError, KeyError) as exc:
+        raise click.ClickException(
+            f"Replay evidence is missing or malformed: {exc}"
+        ) from exc
+    click.echo(json.dumps(result, indent=2))
+    if not result["valid"]:
+        raise click.ClickException("Replay arms are not a valid controlled comparison")
+
+
 @click.group("report")
 def report_group() -> None:
     """Generate HTML reports from local results."""
@@ -70,11 +95,15 @@ def report_group() -> None:
 @click.option("--title", help="Title for the report.")
 def report_run_command(bundle: Path, output: Path | None, title: str | None) -> None:
     """Plot one benchmark and its available diagnostics."""
-    from ..reporting import report_run
+    from ..reporting.post_run import generate_post_run_reports
 
-    click.echo(
-        report_run(bundle, output or bundle / "reports" / "run.html", title=title)
-    )
+    reports = generate_post_run_reports(artifacts_dir=bundle, output=output, title=title)
+    for result in (reports.benchmark, reports.tracing):
+        if result is not None:
+            click.echo(result)
+    if reports.errors:
+        raise click.ClickException("\n".join(reports.errors))
+
 
 
 @report_group.command("compare")
@@ -97,11 +126,16 @@ def report_compare_command(
 @click.option(
     "-o", "--output", type=_FILE_OUTPUT, required=True, help="Output HTML file."
 )
-def report_metrics_command(bundles: tuple[Path, ...], output: Path) -> None:
+@click.option("--profile", help="Named report-metrics profile. The default renders the full dashboard.")
+@profile_option
+def report_metrics_command(bundles: tuple[Path, ...], output: Path, profile: str | None, profiles_dir: Path | None) -> None:
     """Plot collected Prometheus metrics from one or more local bundles."""
     from ..reporting.metrics import report_metrics
 
-    click.echo(report_metrics(bundles, output))
+    from ..config.profiles import named_document
+
+    selection = named_document(profile, "report-metrics", profiles_dir).data["spec"] if profile else None
+    click.echo(report_metrics(bundles, output, profile=selection))
 
 
 def _tracking_option(command):
@@ -114,7 +148,12 @@ def _tracking_option(command):
     )(command)
 
 
-@click.command("publish")
+@click.group("mlflow")
+def mlflow_group():
+    """Publish and recover run bundles using a tracking store."""
+
+
+@mlflow_group.command("publish")
 @click.argument("bundle", type=_DIRECTORY)
 @_tracking_option
 @click.option(
@@ -140,7 +179,7 @@ def mlflow_publish(bundle: Path, tracking_uri: str, experiment: str) -> None:
     click.echo(run_id)
 
 
-@click.command("download")
+@mlflow_group.command("download")
 @click.argument("run_id")
 @click.option(
     "-o",

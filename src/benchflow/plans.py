@@ -8,9 +8,9 @@ import re
 from .loaders import ProfileCatalog
 from .llmd_layout import (
     recipe_gateway_name as _llmd_recipe_gateway_name,
-    uses_recipe_layout as _llmd_uses_recipe_layout,
+    validate_repo_ref,
 )
-from .models import (
+from .contracts.models import (
     Experiment,
     MlflowSpec,
     OverrideBenchmarkSpec,
@@ -165,11 +165,11 @@ def _image_tag(image: str) -> str:
     return without_digest[last_colon + 1 :].strip()
 
 
-def _rhaiis_platform_version(image: str) -> str:
+def _vllm_platform_version(image: str) -> str:
     tag = _image_tag(image)
     if not tag:
         return ""
-    return f"RHAIIS-{tag}"
+    return f"vLLM-{tag}"
 
 
 def _validate_profiling_support(
@@ -177,7 +177,7 @@ def _validate_profiling_support(
 ) -> None:
     if not profiling_enabled:
         return
-    if backend == "nsys" and platform in {"rhaiis", "llm-d", "rhoai"}:
+    if backend == "nsys" and platform in {"vllm", "llm-d", "rhoai"}:
         return
     if platform != "rhoai":
         raise ValidationError(
@@ -445,6 +445,8 @@ def scope_execution_release(
     if not scope_source:
         raise ValidationError("execution name is required to scope its release")
 
+    if plan.execution.namespace != plan.deployment.namespace:
+        scope_source = f"{plan.execution.namespace}/{scope_source}"
     scope = hashlib.sha1(scope_source.encode("utf-8")).hexdigest()[:10]
     labels = dict(plan.metadata.labels)
     existing_scope = str(labels.get(_EXECUTION_RELEASE_SCOPE_LABEL) or "").strip()
@@ -472,26 +474,27 @@ def scope_execution_release(
     labels[_EXECUTION_RELEASE_BASE_LABEL] = base_release
     labels[_EXECUTION_RELEASE_SCOPE_LABEL] = scope
     previous_scope_suffix = f"-{existing_scope}" if existing_scope else ""
+    def scoped_claim_name(name):
+        base = name.removesuffix(previous_scope_suffix) if previous_scope_suffix else name
+        prefix = base[: _PVC_CLAIM_MAX_LENGTH - len(suffix)].rstrip("-.")
+        if not prefix:
+            raise ValidationError("created PVC claim name must not be empty")
+        return f"{prefix}{suffix}"
+
+    options = dict(plan.deployment.options)
+    offload = options.get("storage_offloading")
+    if isinstance(offload, dict) and offload.get("enabled", True):
+        from .storage_offloading import storage_offloading_config
+        config = storage_offloading_config(plan)
+        if config and config["type"] == "pvc":
+            options["storage_offloading"] = {**offload, "pvc_name":scoped_claim_name(config["pvc_name"])}
+
     scoped_pvc_mounts = []
     for pvc_mount in plan.deployment.runtime.pvc_mounts:
         if not pvc_mount.create:
             scoped_pvc_mounts.append(pvc_mount)
             continue
-        base_claim_name = pvc_mount.claim_name
-        if previous_scope_suffix and base_claim_name.endswith(previous_scope_suffix):
-            base_claim_name = base_claim_name[: -len(previous_scope_suffix)]
-        claim_suffix = f"-{scope}"
-        claim_prefix = base_claim_name[
-            : _PVC_CLAIM_MAX_LENGTH - len(claim_suffix)
-        ].rstrip("-.")
-        if not claim_prefix:
-            raise ValidationError("created runtime PVC claim name must not be empty")
-        scoped_pvc_mounts.append(
-            replace(
-                pvc_mount,
-                claim_name=f"{claim_prefix}{claim_suffix}",
-            )
-        )
+        scoped_pvc_mounts.append(replace(pvc_mount, claim_name=scoped_claim_name(pvc_mount.claim_name)))
     scoped_runtime = replace(
         plan.deployment.runtime,
         pvc_mounts=scoped_pvc_mounts,
@@ -502,6 +505,7 @@ def scope_execution_release(
         deployment=replace(
             plan.deployment,
             release_name=release_name,
+            options=options,
             runtime=scoped_runtime,
             target=scoped_target,
         ),
@@ -520,14 +524,7 @@ def _target_for(
 ) -> TargetSpec:
     if platform == "llm-d":
         if gateway == "standalone":
-            if _llmd_uses_recipe_layout(repo_ref):
-                base_url = (
-                    f"http://gaie-{release_name}-epp.{namespace}.svc.cluster.local:80"
-                )
-            else:
-                base_url = (
-                    f"http://ms-{release_name}.{namespace}.svc.cluster.local:8000"
-                )
+            base_url = f"http://gaie-{release_name}-epp.{namespace}.svc.cluster.local:80"
         else:
             gateway_name = _llmd_recipe_gateway_name(release_name)
             return TargetSpec(
@@ -561,7 +558,7 @@ def _target_for(
             endpoint_scope=endpoint_scope,
         )
 
-    if platform == "rhaiis" and mode == "raw-vllm":
+    if platform == "vllm" and mode == "raw-vllm":
         return TargetSpec(
             discovery="static",
             base_url=f"http://{release_name}.{namespace}.svc.cluster.local:8000",
@@ -982,27 +979,27 @@ def resolve_run_plan(
             "deployments"
         )
     if runtime.placement.mode == "topology-spread" and (
-        deployment_profile.spec.platform not in {"llm-d", "rhoai", "rhaiis"}
+        deployment_profile.spec.platform not in {"llm-d", "rhoai", "vllm"}
     ):
         raise ValidationError(
             "runtime.placement.mode 'topology-spread' is supported only for "
-            "llm-d, rhoai, and rhaiis deployments"
+            "llm-d, rhoai, and vllm deployments"
         )
     if runtime.pipeline_parallelism > 1 and not (
-        deployment_profile.spec.platform == "rhaiis"
+        deployment_profile.spec.platform == "vllm"
         and deployment_profile.spec.mode == "raw-vllm"
     ):
         raise ValidationError(
             "runtime.pipeline_parallelism is currently supported only for "
-            "rhaiis raw-vllm deployments"
+            "vllm deployments"
         )
     if runtime.host_paths and deployment_profile.spec.platform not in {
         "llm-d",
         "rhoai",
-        "rhaiis",
+        "vllm",
     }:
         raise ValidationError(
-            "runtime.host_paths is currently supported only for llm-d, rhoai, and rhaiis deployments"
+            "runtime.host_paths is currently supported only for llm-d, rhoai, and vllm deployments"
         )
     if deployment_profile.spec.platform == "llm-d" and runtime.host_paths:
         if (
@@ -1026,10 +1023,10 @@ def resolve_run_plan(
     if runtime.pvc_mounts and deployment_profile.spec.platform not in {
         "llm-d",
         "rhoai",
-        "rhaiis",
+        "vllm",
     }:
         raise ValidationError(
-            "runtime.pvc_mounts is currently supported only for llm-d, rhoai, and rhaiis deployments"
+            "runtime.pvc_mounts is currently supported only for llm-d, rhoai, and vllm deployments"
         )
     _validate_runtime_volume_mounts(runtime)
     _validate_profiling_support(
@@ -1046,19 +1043,11 @@ def resolve_run_plan(
         )
         if repo_ref_override:
             repo_ref = str(repo_ref_override)
+        validate_repo_ref(repo_ref)
         if not platform_version:
             platform_version = repo_ref
-        tracing_version = re.fullmatch(
-            r"v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", str(repo_ref).strip()
-        )
-        if (
-            metrics_profile.spec.tracing.enabled()
-            and tracing_version is not None
-            and tuple(int(part) for part in tracing_version.groups()) < (0, 9, 0)
-        ):
-            raise ValidationError("llm-d tracing requires repo_ref v0.9.0 or newer")
-    elif deployment_profile.spec.platform == "rhaiis" and not platform_version:
-        platform_version = _rhaiis_platform_version(runtime.image)
+    elif deployment_profile.spec.platform == "vllm" and not platform_version:
+        platform_version = _vllm_platform_version(runtime.image)
 
     scheduler_image = str(
         scheduler_image_override or deployment_profile.spec.scheduler_image
@@ -1192,6 +1181,7 @@ def resolve_run_plan(
     )
 
     deployment = ResolvedDeployment(
+        _namespace_explicit=experiment.spec._namespace_explicit or bool(deployment_profile.spec.namespace),
         platform=deployment_profile.spec.platform,
         mode=deployment_profile.spec.mode,
         namespace=namespace,
@@ -1211,7 +1201,7 @@ def resolve_run_plan(
 
     from .lmcache import configure_lmcache
 
-    deployment = configure_lmcache(deployment, model_name=model_name)
+    deployment = configure_lmcache(deployment, model_name=model_name, namespace=experiment.spec.target_cluster.coordination_namespace)
     tags = dict(experiment.spec.mlflow.tags)
     tags.setdefault("deployment_type", f"{deployment.platform}-{deployment.mode}")
     tags.setdefault("deployment_profile", deployment_profile.metadata.name)
@@ -1270,4 +1260,5 @@ def resolve_run_plan(
     from .profiling.nsys import validate as validate_nsys
 
     validate_nsys(plan)
-    return plan
+    from .platforms.options import validate_features
+    return validate_features(plan)

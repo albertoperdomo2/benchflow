@@ -4,14 +4,12 @@ import json
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import yaml
 from click.testing import CliRunner
 
 from benchflow.cli import cli
-from benchflow.cleanup.rhoai import _delete_mooncake_resources
 from benchflow.loaders import ProfileCatalog, load_experiment
 from benchflow.models import ValidationError
 from benchflow.matrix import resolve_experiment_matrix
@@ -218,18 +216,16 @@ def test_cli_can_launch_only_the_missing_hbm_arm(slug):
         cli,
         [
             "experiment",
-            "render-pipelinerun",
+            "render",
             str(ROOT / f"experiments/rhoai/offloading/{slug}-native-mooncake-cpu.yaml"),
-            "--repo-root",
-            str(ROOT),
             "--deployment-profile",
             f"rhoai-hbm-{slug}-comparison",
             "--name",
             f"{slug}-hbm-baseline",
-            "--mlflow-tag",
-            "comparison_arm=hbm-only",
-            "--mlflow-tag",
-            "cpu_kv_gib=0",
+            "--set",
+            "mlflow.tags.comparison_arm=hbm-only",
+            "--set",
+            "mlflow.tags.cpu_kv_gib=0",
             "--benchflow-image",
             "ghcr.io/albertoperdomo2/benchflow:main-c3ee318",
         ],
@@ -248,7 +244,7 @@ def test_cli_can_launch_only_the_missing_hbm_arm(slug):
     )
 
 
-def test_master_placement_and_metrics_are_scoped_and_cleanup_removes_them(
+def test_master_placement_and_metrics_are_in_the_release_manifests(
     cohort, tmp_path
 ):
     plans, tp, _ = cohort
@@ -299,10 +295,4 @@ def test_master_placement_and_metrics_are_scoped_and_cleanup_removes_them(
         doc.get("kind") == "PodMonitor"
         and doc["metadata"]["name"] == master["metadata"]["name"]
         for doc in rendered
-    )
-    with patch("benchflow.cleanup.rhoai.run_command") as command:
-        _delete_mooncake_resources(mooncake, kubectl_cmd="oc", namespace="benchflow")
-    assert any(
-        call.args[0][2:4] == ["podmonitor", master["metadata"]["name"]]
-        for call in command.call_args_list
     )

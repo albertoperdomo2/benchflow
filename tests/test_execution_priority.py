@@ -85,7 +85,6 @@ class ExecutionPriorityTest(unittest.TestCase):
         manifest = render_pipelinerun(
             plan,
             pipeline_name="benchflow-e2e",
-            setup_mode="auto",
         )
         labels = manifest["metadata"]["labels"]
         self.assertEqual(labels[PRIORITY_LABEL], "500")
@@ -100,7 +99,6 @@ class ExecutionPriorityTest(unittest.TestCase):
             submission_configmap_name="priority-smoke-a1b2c3-submission",
             requested_gpu_count=2,
             priority=priority_from_labels(labels),
-            max_execution_seconds=3600,
         )
         self.assertEqual(workload["spec"]["priority"], 500)
 

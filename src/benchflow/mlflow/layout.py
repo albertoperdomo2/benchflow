@@ -85,6 +85,21 @@ def publish_files(
         if destination != name:
             mapped[destination] = name
 
+    # Pipeline runs historically published the two pre-warmup files both
+    # under warmup/ and alongside the other JSON results and console logs.
+    if manifest.tool == "guidellm":
+        for filename in ("pre_warmup_output.json", "pre_warmup_output_console.log"):
+            source = f"benchmark/{filename}"
+            alias = f"warmup/{filename}"
+            if (
+                source in local
+                and alias not in occupied
+                and alias not in directories
+                and "warmup" not in occupied
+            ):
+                remote[alias] = local[source]
+                mapped[alias] = source
+
     index = scratch / "bundle-artifacts.json"
     json_file(
         index,

@@ -10,7 +10,7 @@ from typing import Any
 
 from ..cluster import CommandError, require_any_command, run_json_command
 from ..gpu_resources import NVIDIA_GPU_RESOURCE, gpu_count_per_replica
-from ..models import ResolvedRunPlan
+from ..contracts.models import ResolvedRunPlan
 
 
 _DEVICE_PROBE = """

@@ -114,8 +114,8 @@ for experiment in \
   experiments/rhoai/offloading/nemotron253-native-mooncake-cpu.yaml
 do
   bflow experiment run "$experiment" \
-    --cluster-name psap-h100-diadochos \
-    --runtime-image "$VLLM_MOONCAKE_IMAGE" \
+    --cluster psap-h100-diadochos \
+    --set overrides.images.runtime="$VLLM_MOONCAKE_IMAGE" \
     --benchflow-image "$BFLOW_CONTROL_IMAGE" \
     --follow || break
 done
@@ -139,11 +139,11 @@ do
     "experiments/rhoai/offloading/${model_case}-native-mooncake-cpu.yaml" \
     --deployment-profile "rhoai-hbm-${model_case}-comparison" \
     --name "${model_case}-hbm-baseline" \
-    --cluster-name psap-h100-diadochos \
-    --runtime-image "${VLLM_MOONCAKE_IMAGE:?Set the same serving-image digest used for the CPU runs}" \
+    --cluster psap-h100-diadochos \
+    --set overrides.images.runtime="${VLLM_MOONCAKE_IMAGE:?Set the same serving-image digest used for the CPU runs}" \
     --benchflow-image ghcr.io/albertoperdomo2/benchflow:main-c3ee318 \
-    --mlflow-tag comparison_arm=hbm-only \
-    --mlflow-tag cpu_kv_gib=0 \
+    --set mlflow.tags.comparison_arm=hbm-only \
+    --set mlflow.tags.cpu_kv_gib=0 \
     --follow || break
 done
 ```

@@ -1,0 +1,47 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: run-experiment-matrix
+spec:
+  description: >-
+    Run a pre-resolved cartesian product of BenchFlow RunPlans by creating child
+    PipelineRuns and waiting for them to finish.
+  params:
+    - name: IMAGE
+      type: string
+      default: ghcr.io/albertoperdomo2/benchflow:latest
+    - name: RUN_PLANS_CONFIGMAP
+      type: string
+    - name: CHILD_PIPELINE_NAME
+      type: string
+      default: benchflow-e2e
+    - name: PARENT_EXECUTION_NAME
+      type: string
+      default: ""
+  workspaces:
+    - name: target-kubeconfig
+      description: Compatibility binding for remote matrix PipelineRuns
+      optional: true
+  steps:
+    - name: run
+      image: $(params.IMAGE)
+      imagePullPolicy: Always
+      env:
+        - name: BENCHFLOW_IMAGE
+          value: $(params.IMAGE)
+        - name: BENCHFLOW_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+      command: [bflow]
+      args:
+        - internal
+        - matrix-supervisor
+        - --configmap-name
+        - $(params.RUN_PLANS_CONFIGMAP)
+        - --namespace
+        - $(BENCHFLOW_NAMESPACE)
+        - --child-pipeline-name
+        - $(params.CHILD_PIPELINE_NAME)
+        - --parent-execution-name
+        - $(params.PARENT_EXECUTION_NAME)

@@ -50,7 +50,7 @@ def import_results(
         if source.is_dir():
             shutil.copytree(source, benchmark)
             if canonical != paths[0].name:
-                (benchmark / paths[0].name).rename(benchmark / canonical)
+                (benchmark / paths[0].relative_to(source)).rename(benchmark / canonical)
         else:
             benchmark.mkdir(parents=True)
             shutil.copy2(source, benchmark / canonical)

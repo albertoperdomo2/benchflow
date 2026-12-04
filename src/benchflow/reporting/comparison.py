@@ -8,12 +8,11 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-import plotly.graph_objects as go
+from .measurements import metric_figure
 
 from ..benchmarks.comparability import validate_runs_compatibility
 from ..benchmarks.metrics import (
     METRIC_HISTORY_PATH,
-    MetricSample,
     read_metric_history,
 )
 from ..bundle import BundleManifest, load_bundle
@@ -25,42 +24,7 @@ from ..plotting import REPORT_COLOR_PALETTE
 from .output import check_html_output
 
 
-_TOOLS = {"guidellm": "GuideLLM", "aiperf": "AIPerf", "agentx": "AgentX"}
-_UNITS = {
-    "concurrency": "Requests",
-    "max_concurrency": "Requests",
-    "requests/request_concurrency_mean": "Requests",
-    "request_rate": "Requests/s",
-    "throughput/throughput_requests_per_sec": "Requests/s",
-    "throughput/request_throughput": "Requests/s",
-    "throughput/throughput_output_tokens_per_sec": "Tokens/s",
-    "throughput/total_tokens_per_second": "Tokens/s",
-    "tokens/output_token_throughput": "Tokens/s",
-    "tokens/total_token_throughput": "Tokens/s",
-    "total_token_throughput": "Tokens/s",
-    "requests/error_rate": "Fraction of requests",
-    "requests/total_requests": "Requests",
-    "requests/successful_requests": "Requests",
-    "requests/failed_requests": "Requests",
-    "request_count": "Requests",
-    "error_request_count": "Requests",
-    "throughput/total_input_tokens": "Tokens",
-    "throughput/total_output_tokens": "Tokens",
-    "throughput/total_tokens": "Tokens",
-    "total_output_tokens": "Tokens",
-}
-
-
-def _unit(key: str) -> str:
-    if key.startswith(
-        ("ttft/", "tpot/", "itl/", "latency/", "e2e_latency/")
-    ) and key.endswith("_ms"):
-        return "Milliseconds"
-    if key.startswith("e2e_latency/latency_") and key.endswith("_sec"):
-        return "Seconds"
-    return _UNITS.get(key, "Recorded value")
-
-
+_TOOLS = {"guidellm": "GuideLLM", "aiperf": "AIPerf", "agentx": "AgentX", "inference-perf": "Inference Perf"}
 def _read_profile_evidence(path: Path, manifest: BundleManifest) -> dict:
     try:
         return read_object(path)
@@ -73,11 +37,11 @@ def _read_profile_evidence(path: Path, manifest: BundleManifest) -> dict:
 def _guide_profile(data: Any) -> dict:
     if not data:
         return {}
-    from ..benchmark.processor.processor import _parse_request_profile
+    from ..benchmarks.readers.guidellm import parse_request_profile
 
     sources = data if isinstance(data, list) else [data]
     profiles = [
-        _parse_request_profile(source) or {"dataset": source} for source in sources
+        parse_request_profile(source) or {"dataset": source} for source in sources
     ]
     if len(profiles) == 1:
         return profiles[0]
@@ -103,8 +67,13 @@ def _workload_params(root: Path, manifest: BundleManifest) -> list[dict[str, Any
     if manifest.model:
         params["model"] = manifest.model
     location = root / manifest.evidence.get("benchmark", "benchmark")
+    if manifest.tool == "inference-perf":
+        workload = _get_nested(plan, "benchmark", "inference_perf") or {}
+        if workload:
+            params["workload_sources"] = json.dumps({k: workload[k] for k in ("data", "load", "data_config", "config") if k in workload}, sort_keys=True)
+        return [params]
     if manifest.tool != "guidellm":
-        from ..benchmark.aiperf import _comparison_dataset_label, _comparison_model_name
+        from .aiperf import _comparison_dataset_label, _comparison_model_name
 
         summaries = AIPERF_READER.files(location)
         summary = _read_profile_evidence(summaries[0], manifest) if summaries else {}
@@ -144,34 +113,6 @@ def _workload_params(root: Path, manifest: BundleManifest) -> list[dict[str, Any
     return profiles or [params]
 
 
-def _metric_figure(
-    key: str, series: list[tuple[str, str, bool, list[MetricSample]]]
-) -> go.Figure:
-    figure = go.Figure()
-    for label, color, archived, samples in series:
-        samples.sort(key=lambda point: (point.step, point.timestamp))
-        figure.add_scatter(
-            name=escape(label),
-            mode="markers",
-            marker={"color": color, "size": 9},
-            x=[point.step for point in samples],
-            y=[point.value for point in samples],
-            customdata=[point.timestamp for point in samples] if archived else None,
-            hovertemplate="Step %{x}<br>Value %{y}"
-            + ("<br>Timestamp %{customdata} ms" if archived else "")
-            + "<extra>%{fullData.name}</extra>",
-        )
-    figure.update_layout(
-        title=escape(key),
-        template="plotly_white",
-        height=370,
-        xaxis_title="Recorded metric step",
-        yaxis_title=_unit(key),
-        showlegend=True,
-    )
-    return figure
-
-
 def report_compare(
     bundles: tuple[Path, ...], output: Path, *, forge_workload: str | None = None
 ) -> Path:
@@ -194,7 +135,7 @@ def report_compare(
         )
     tool = tools.pop()
     if tool == "forge":
-        from ..benchmark import forge
+        from . import forge
 
         if len({root.name for root in roots}) != len(roots):
             raise ValidationError(
@@ -205,7 +146,6 @@ def report_compare(
             local_runs_dirs=roots,
             forge_workload=forge_workload,
             output_file=output,
-            include_historical_csv=False,
         )
     if tool not in _TOOLS:
         raise ValidationError(f"Local comparison reports do not support {tool!r}")
@@ -269,7 +209,7 @@ def report_compare(
                 f"Data profile mismatch for {key}: {', '.join(sorted(values))}"
             )
 
-    from ..benchmark.aiperf import _render_report_html
+    from .html import render_report_html
 
     check_html_output(output)
     subtitle = ["Each point is a recorded measurement at its original metric step."]
@@ -279,10 +219,10 @@ def report_compare(
         subtitle.append(f"Dataset {escape(datasets[0])}")
     if profile:
         subtitle.append(f"Data profile {escape(profile)}")
-    _render_report_html(
+    render_report_html(
         title=f"{_TOOLS[tool]} metric comparison",
         subtitle_lines=subtitle,
-        figures=[_metric_figure(key, series[key]) for key in sorted(series)],
+        figures=[metric_figure(key, series[key]) for key in sorted(series)],
         output_path=output,
     )
     return output

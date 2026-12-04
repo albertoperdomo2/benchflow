@@ -3,20 +3,20 @@ from __future__ import annotations
 import re
 
 
-def uses_recipe_layout(repo_ref: str) -> bool:
-    normalized = str(repo_ref or "").strip().lower()
-    if not normalized:
-        return True
-    if normalized == "main":
-        return True
+from .contracts.models import ValidationError
 
-    match = re.search(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][a-z0-9_.-]+)?", normalized)
-    if match is None:
-        # Named branches are assumed to track the current upstream layout.
-        return True
 
-    version = tuple(int(part) for part in match.groups())
-    return version >= (0, 6, 0)
+def validate_repo_ref(repo_ref: str) -> None:
+    version = re.fullmatch(
+        r"(?:refs/tags/)?v?(\d+)\.(\d+)\.(\d+)(?P<extra>[-+].*)?", repo_ref.strip()
+    )
+    if not version:
+        return  # Named refs and commits are checked against the actual guide layout.
+    parts = tuple(map(int, version.groups()[:3]))
+    if parts < (0, 9, 0) or (
+        parts == (0, 9, 0) and (version["extra"] or "").startswith("-")
+    ):
+        raise ValidationError(f"llm-d requires v0.9.0 or newer; received {repo_ref!r}")
 
 
 def recipe_gateway_name(release_name: str) -> str:

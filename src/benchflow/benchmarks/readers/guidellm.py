@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import ast
+import json
+
 import logging
 import math
 from collections.abc import Iterator
@@ -322,3 +325,97 @@ class GuideLLMReader(ResultReader):
             metrics[label] = value
             for key, value in _metrics_for_mlflow(metrics).items():
                 yield MetricSample(key, float(value), step, timestamp)
+
+
+def _coerce_data_profile_value(raw: Any) -> Any:
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return cleaned
+        try:
+            return int(cleaned)
+        except ValueError:
+            try:
+                return float(cleaned)
+            except ValueError:
+                return cleaned
+    return raw
+
+
+def parse_request_profile(requests_data: Any) -> dict[str, Any]:
+    """Parse request data into a generic data-profile dictionary."""
+    data_str = ""
+    parsed_dict: dict[str, Any] = {}
+
+    if isinstance(requests_data, str):
+        # Try to evaluate as a Python literal first (handles "['...']" format)
+        try:
+            evaluated_data = ast.literal_eval(requests_data)
+            if isinstance(evaluated_data, list) and evaluated_data:
+                data_str = evaluated_data[0]
+            elif isinstance(evaluated_data, str):
+                data_str = evaluated_data
+            elif isinstance(evaluated_data, dict):
+                parsed_dict = {
+                    str(key).strip(): _coerce_data_profile_value(value)
+                    for key, value in evaluated_data.items()
+                    if str(key).strip()
+                }
+        except (ValueError, SyntaxError):
+            try:
+                decoded_json = json.loads(requests_data)
+            except json.JSONDecodeError:
+                data_str = requests_data
+            else:
+                if isinstance(decoded_json, dict):
+                    parsed_dict = {
+                        str(key).strip(): _coerce_data_profile_value(value)
+                        for key, value in decoded_json.items()
+                        if str(key).strip()
+                    }
+                elif isinstance(decoded_json, list) and decoded_json:
+                    data_str = str(decoded_json[0])
+                elif isinstance(decoded_json, str):
+                    data_str = decoded_json
+    elif isinstance(requests_data, list) and requests_data:
+        data_str = requests_data[0]
+    elif isinstance(requests_data, dict):
+        parsed_dict = {
+            str(key).strip(): _coerce_data_profile_value(value)
+            for key, value in requests_data.items()
+            if str(key).strip()
+        }
+
+    if parsed_dict:
+        return parsed_dict
+
+    parsed: dict[str, Any] = {}
+    if not data_str:
+        return parsed
+
+    for part in data_str.split(","):
+        if "=" not in part:
+            continue
+        key, value = part.strip().split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        parsed[key] = _coerce_data_profile_value(value)
+
+    return parsed
+
+
+def _parse_request_data(requests_data: Any) -> dict[str, int]:
+    """Parse request data to extract prompt and output tokens."""
+    profile = parse_request_profile(requests_data)
+    prompt_tokens = profile.get("prompt_tokens", 0)
+    output_tokens = profile.get("output_tokens", 0)
+    try:
+        prompt_tokens = int(prompt_tokens)
+    except (TypeError, ValueError):
+        prompt_tokens = 0
+    try:
+        output_tokens = int(output_tokens)
+    except (TypeError, ValueError):
+        output_tokens = 0
+    return {"prompt_tokens": prompt_tokens, "output_tokens": output_tokens}

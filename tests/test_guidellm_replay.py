@@ -318,7 +318,7 @@ def test_comparison_rejects_audit_from_another_frozen_manifest(tmp_path):
 def test_compare_replays_cli_returns_failure_for_invalid_or_missing_evidence(tmp_path):
     first = _comparison_directory(tmp_path / "off")
     second = _comparison_directory(tmp_path / "on")
-    args = ["benchmark", "compare-replays", str(first), str(second)]
+    args = ["bundle", "compare-replays", str(first), str(second)]
     runner = CliRunner()
     accepted = runner.invoke(cli, args)
     assert accepted.exit_code == 0, accepted.output

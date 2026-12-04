@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .cluster import CommandError
-from .models import ResolvedRunPlan, model_storage_relative_path
+from .contracts.models import ResolvedRunPlan, model_storage_relative_path
 from .ui import detail, step, success, warning
 
 

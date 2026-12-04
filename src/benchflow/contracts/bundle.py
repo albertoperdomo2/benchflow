@@ -18,6 +18,7 @@ class BundleManifest:
     replicas: int | None = None
     tp: int | None = None
     outcome: str | None = None
+    steps: dict[str, str] = field(default_factory=dict)
     error_summary: str | None = None
     measurement_window: dict[str, str] = field(default_factory=dict)
     grafana: dict[str, str] = field(default_factory=dict)

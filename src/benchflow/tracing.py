@@ -14,7 +14,7 @@ import yaml
 
 from .assets import render_yaml_documents
 from .cluster import run_command
-from .models import ResolvedRunPlan, TracingSpec
+from .contracts.models import ResolvedRunPlan, TracingSpec
 from .ui import detail, step, warning
 
 _COLLECTOR_SERVICE = "benchflow-otel-collector"
@@ -72,7 +72,7 @@ def routing_proxy_tracing_args(args: list[str]) -> list[str]:
 
 
 def otlp_endpoint(plan: ResolvedRunPlan) -> str:
-    namespace = plan.deployment.namespace
+    namespace = plan.target_cluster.coordination_namespace
     return f"http://{_COLLECTOR_SERVICE}.{namespace}.svc.cluster.local:4317"
 
 
@@ -104,11 +104,11 @@ def ensure_tracing_plane(plan: ResolvedRunPlan, kubectl_cmd: str) -> None:
         return
     step(
         "Ensuring shared OpenTelemetry Collector and Jaeger tracing plane in "
-        f"namespace {plan.deployment.namespace}"
+        f"namespace {plan.target_cluster.coordination_namespace}"
     )
     documents = render_yaml_documents("setup/llmd/tracing.yaml", {})
     run_command(
-        [kubectl_cmd, "apply", "-n", plan.deployment.namespace, "-f", "-"],
+        [kubectl_cmd, "apply", "-n", plan.target_cluster.coordination_namespace, "-f", "-"],
         input_text=yaml.safe_dump_all(documents, sort_keys=False),
     )
     for deployment in ("benchflow-otel-collector", "benchflow-jaeger"):
@@ -119,7 +119,7 @@ def ensure_tracing_plane(plan: ResolvedRunPlan, kubectl_cmd: str) -> None:
                 "status",
                 f"deployment/{deployment}",
                 "-n",
-                plan.deployment.namespace,
+                plan.target_cluster.coordination_namespace,
                 "--timeout=300s",
             ]
         )
@@ -137,7 +137,6 @@ def remove_tracing_plane(kubectl_cmd: str, namespace: str) -> None:
             _TRACING_LABEL,
             "--ignore-not-found=true",
         ],
-        check=False,
     )
 
 
@@ -260,7 +259,7 @@ def collect_traces(
     try:
         if not benchmark_start_time or not benchmark_end_time:
             raise ValueError("benchmark start and end timestamps are required")
-        base_url = f"http://{_JAEGER_SERVICE}.{plan.deployment.namespace}.svc.cluster.local:16686"
+        base_url = f"http://{_JAEGER_SERVICE}.{plan.target_cluster.coordination_namespace}.svc.cluster.local:16686"
         # Components use batch span processors. Give their final benchmark
         # spans time to reach Jaeger before querying the completed window.
         time.sleep(_TRACE_FLUSH_DELAY_SECONDS)

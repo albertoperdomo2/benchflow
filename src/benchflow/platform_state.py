@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import socket
+from contextvars import copy_context
+from threading import Event, Thread
+from uuid import uuid4
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -39,21 +42,23 @@ def _parse_rfc3339(value: str) -> datetime | None:
 
 
 def base_setup_key_for_plan(plan: ResolvedRunPlan) -> str:
-    platform = str(plan.deployment.platform or "").strip()
-    if platform == "llm-d":
-        return f"llm-d:{plan.deployment.repo_ref}:{plan.deployment.gateway}"
-    if platform == "rhoai":
-        version = str(plan.deployment.platform_version or "").strip() or "unknown"
-        return f"rhoai:{version}"
-    return f"{platform}:{plan.deployment.mode}"
+    from .platforms import platform_for
+
+    return platform_for(plan).setup_key(plan)
 
 
 def setup_key_for_plan(plan: ResolvedRunPlan) -> str:
-    from .lmcache import lmcache_identity
+    from .features.services import active_services
 
-    base = base_setup_key_for_plan(plan)
-    cache = lmcache_identity(plan)
-    return f"{base}|lmcache:{cache}" if cache else base
+    return "|".join(
+        [
+            base_setup_key_for_plan(plan),
+            *(
+                f"{service.name}:{service.identity(plan)}"
+                for service in active_services(plan)
+            ),
+        ]
+    )
 
 
 def setup_key_from_annotations(annotations: dict[str, str] | None) -> str:
@@ -80,32 +85,25 @@ def load_cluster_platform_state(kubectl_cmd: str, namespace: str) -> dict[str, A
             PLATFORM_STATE_CONFIGMAP_NAME,
             "-n",
             namespace,
+            "--ignore-not-found",
             "-o",
             "json",
         ],
         capture_output=True,
-        check=False,
     )
-    if result.returncode != 0:
+    if not result.stdout.strip():
         return _empty_cluster_platform_state()
-
     try:
-        payload = json.loads(result.stdout or "{}")
-    except json.JSONDecodeError:
-        return _empty_cluster_platform_state()
-
-    raw_state = str(
-        (payload.get("data", {}) or {}).get(PLATFORM_STATE_DATA_KEY) or ""
-    ).strip()
-    if not raw_state:
-        return _empty_cluster_platform_state()
-
-    try:
-        state = json.loads(raw_state)
-    except json.JSONDecodeError:
-        return _empty_cluster_platform_state()
-    if not isinstance(state, dict):
-        return _empty_cluster_platform_state()
+        payload = json.loads(result.stdout)
+        state = json.loads(payload["data"][PLATFORM_STATE_DATA_KEY])
+        if not isinstance(state, dict) or not isinstance(
+            state.get("setup_state", {}), dict
+        ):
+            raise ValueError("expected a platform state mapping")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise CommandError(
+            f"Invalid platform state in {namespace}/{PLATFORM_STATE_CONFIGMAP_NAME}: {exc}"
+        ) from exc
     return {
         **_empty_cluster_platform_state(),
         **state,
@@ -158,7 +156,6 @@ def clear_cluster_platform_state(kubectl_cmd: str, namespace: str) -> None:
             namespace,
             "--ignore-not-found=true",
         ],
-        check=False,
     )
 
 
@@ -168,10 +165,11 @@ def _lease_document(
     holder_identity: str,
     lease_duration_seconds: int,
     resource_version: str = "",
+    lease_name: str = PLATFORM_PREPARE_LEASE_NAME,
 ) -> dict[str, Any]:
     now = _now_rfc3339()
     metadata: dict[str, Any] = {
-        "name": PLATFORM_PREPARE_LEASE_NAME,
+        "name": lease_name,
         "namespace": namespace,
         "labels": {
             "app.kubernetes.io/name": "benchflow",
@@ -224,132 +222,100 @@ def platform_prepare_lock(
     holder_identity: str = "",
     timeout_seconds: int = DEFAULT_LOCK_TIMEOUT_SECONDS,
     stale_seconds: int = DEFAULT_LOCK_STALE_SECONDS,
+    lease_name: str = PLATFORM_PREPARE_LEASE_NAME,
 ):
-    holder = holder_identity.strip() or (
-        f"{socket.gethostname()}-{int(time.time() * 1000)}"
-    )
-    deadline = time.time() + max(1, int(timeout_seconds))
+    # Even simultaneous retries of the same execution must take separate turns.
+    holder = f"{(holder_identity or socket.gethostname())[:100]}-{uuid4().hex[:12]}"
+    binary = kubectl_cmd
+    deadline = time.monotonic() + timeout_seconds
 
-    while True:
+    def current():
         result = run_command(
             [
-                kubectl_cmd,
+                binary,
                 "get",
                 "lease",
-                PLATFORM_PREPARE_LEASE_NAME,
+                lease_name,
                 "-n",
                 namespace,
+                "--ignore-not-found",
                 "-o",
                 "json",
             ],
             capture_output=True,
+        )
+        return json.loads(result.stdout) if result.stdout.strip() else None
+
+    def update(verb, holder_name, resource_version=""):
+        doc = _lease_document(
+            namespace=namespace,
+            holder_identity=holder_name,
+            lease_duration_seconds=stale_seconds,
+            resource_version=resource_version,
+            lease_name=lease_name,
+        )
+        return run_command(
+            [binary, verb, "-f", "-"],
+            input_text=json.dumps(doc),
+            capture_output=True,
             check=False,
         )
-        if result.returncode != 0:
-            created = run_command(
-                [kubectl_cmd, "create", "-f", "-"],
-                input_text=json.dumps(
-                    _lease_document(
-                        namespace=namespace,
-                        holder_identity=holder,
-                        lease_duration_seconds=stale_seconds,
-                    ),
-                    separators=(",", ":"),
-                    sort_keys=True,
-                ),
-                capture_output=True,
-                check=False,
-            )
-            if created.returncode == 0:
-                break
-            details = _command_failure_details(created)
-            if "AlreadyExists" not in details:
-                raise CommandError(
-                    "failed to create BenchFlow platform prepare lease "
-                    f"in namespace {namespace}: {details}"
-                )
-        else:
-            payload = json.loads(result.stdout or "{}")
-            spec = payload.get("spec", {}) or {}
-            current_holder = str(spec.get("holderIdentity") or "").strip()
-            if current_holder in {"", holder} or _lease_expired(payload, stale_seconds):
-                replaced = run_command(
-                    [kubectl_cmd, "replace", "-f", "-"],
-                    input_text=json.dumps(
-                        _lease_document(
-                            namespace=namespace,
-                            holder_identity=holder,
-                            lease_duration_seconds=stale_seconds,
-                            resource_version=str(
-                                (payload.get("metadata", {}) or {}).get(
-                                    "resourceVersion"
-                                )
-                                or ""
-                            ),
-                        ),
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                    capture_output=True,
-                    check=False,
-                )
-                if replaced.returncode == 0:
-                    break
-                details = _command_failure_details(replaced)
-                if not any(
-                    marker in details
-                    for marker in (
-                        "NotFound",
-                        "Conflict",
-                        "the object has been modified",
-                    )
-                ):
-                    raise CommandError(
-                        "failed to replace BenchFlow platform prepare lease "
-                        f"in namespace {namespace}: {details}"
-                    )
 
-        if time.time() >= deadline:
-            raise CommandError(
-                f"timed out waiting for BenchFlow platform prepare lock in namespace {namespace}"
+    while True:
+        lease = current()
+        if (
+            lease is None
+            or not lease["spec"].get("holderIdentity")
+            or _lease_expired(lease, stale_seconds)
+        ):
+            result = update(
+                "replace" if lease else "create",
+                holder,
+                lease["metadata"]["resourceVersion"] if lease else "",
             )
+            if result.returncode == 0:
+                break
+            details = _command_failure_details(result)
+            if not any(
+                marker in details
+                for marker in (
+                    "AlreadyExists",
+                    "Conflict",
+                    "NotFound",
+                    "the object has been modified",
+                )
+            ):
+                raise CommandError(
+                    f"Cannot acquire Lease {namespace}/{lease_name}: {details}"
+                )
+        if time.monotonic() >= deadline:
+            raise CommandError(f"Timed out waiting for Lease {namespace}/{lease_name}")
         time.sleep(2)
 
+    stopped = Event()
+
+    def renew():
+        while not stopped.wait(max(0.1, stale_seconds / 3)):
+            try:
+                lease = current()
+                if not lease or lease["spec"].get("holderIdentity") != holder:
+                    return
+                update("replace", holder, lease["metadata"]["resourceVersion"])
+            except CommandError:
+                # The next renewal retries transient API failures. Other holders
+                # only take over after the full lease duration has elapsed.
+                continue
+
+    context = copy_context()
+    thread = Thread(target=context.run, args=(renew,), daemon=True)
+    thread.start()
     try:
         yield
     finally:
-        current = run_command(
-            [
-                kubectl_cmd,
-                "get",
-                "lease",
-                PLATFORM_PREPARE_LEASE_NAME,
-                "-n",
-                namespace,
-                "-o",
-                "json",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        if current.returncode != 0:
-            return
-        payload = json.loads(current.stdout or "{}")
-        current_holder = str(
-            (payload.get("spec", {}) or {}).get("holderIdentity") or ""
-        ).strip()
-        if current_holder != holder:
-            return
-        run_command(
-            [
-                kubectl_cmd,
-                "delete",
-                "lease",
-                PLATFORM_PREPARE_LEASE_NAME,
-                "-n",
-                namespace,
-                "--ignore-not-found=true",
-                "--wait=false",
-            ],
-            check=False,
-        )
+        stopped.set()
+        thread.join()
+        # Clear by resource version. A restarting process must never clear a
+        # successor's lock or swallow the exception that interrupted the action.
+        lease = current()
+        if lease and lease["spec"].get("holderIdentity") == holder:
+            update("replace", "", lease["metadata"]["resourceVersion"])

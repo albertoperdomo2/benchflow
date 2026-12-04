@@ -154,7 +154,7 @@ from the local build's JSON record:
 
 ```bash
 bflow experiment run experiments/smoke/qwen3-06b-rhoai-lmcache-smoke.yaml \
-  --runtime-image "$VLLM_LMCACHE_IMAGE"
+  --set overrides.images.runtime="$VLLM_LMCACHE_IMAGE"
 ```
 
 This is the only LMCache smoke experiment. It uses three profiles:

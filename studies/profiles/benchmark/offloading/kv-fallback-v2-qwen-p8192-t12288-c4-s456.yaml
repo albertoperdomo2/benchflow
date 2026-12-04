@@ -1,0 +1,13 @@
+apiVersion: benchflow.io/v1alpha1
+kind: BenchmarkProfile
+metadata:
+  name: kv-fallback-v2-qwen-p8192-t12288-c4-s456
+extends: kv-fallback-v2-qwen-p8192-t12288-c4-s42
+spec:
+  guidellm:
+    backend:
+      extras:
+        body:
+          seed: 456
+    seed:
+      value: 456

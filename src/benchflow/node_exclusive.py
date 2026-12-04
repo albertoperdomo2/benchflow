@@ -15,7 +15,7 @@ from .cluster import (
     run_json_command,
     use_kubeconfig,
 )
-from .models import ResolvedRunPlan
+from .contracts.models import ResolvedRunPlan
 from .gpu_resources import gpu_count_per_pod
 from .ui import detail
 
@@ -144,12 +144,20 @@ def release_reservation(*, namespace: str, release: str, kubeconfig: str = "") -
         )
 
 
+def lease_owner(plan: ResolvedRunPlan) -> str:
+    release = plan.deployment.release_name
+    if plan.execution.namespace == plan.deployment.namespace == plan.target_cluster.coordination_namespace:
+        return release
+    identity = f"{plan.execution.namespace}/{plan.deployment.namespace}/{release}"
+    return f"{release[:48]}-{hashlib.sha256(identity.encode()).hexdigest()[:12]}"
+
+
 def release_nodes(plan: ResolvedRunPlan) -> None:
     if plan.deployment.runtime.placement.mode != "node-exclusive":
         return
     release_reservation(
-        namespace=plan.deployment.namespace,
-        release=plan.deployment.release_name,
+        namespace=plan.target_cluster.coordination_namespace,
+        release=lease_owner(plan),
         kubeconfig=plan.target_cluster.kubeconfig,
     )
 
@@ -165,8 +173,8 @@ def reserve_nodes(plan: ResolvedRunPlan) -> ResolvedRunPlan | None:
 def _reserve_nodes(plan: ResolvedRunPlan) -> ResolvedRunPlan | None:
     kubectl = require_any_command("oc", "kubectl")
     need = _needed(plan)
-    namespace = plan.deployment.namespace
-    release = plan.deployment.release_name
+    namespace = plan.target_cluster.coordination_namespace
+    release = lease_owner(plan)
     pool = plan.deployment.runtime.placement.spread_pool
 
     nodes_payload = run_json_command([kubectl, "get", "nodes", "-o", "json"])

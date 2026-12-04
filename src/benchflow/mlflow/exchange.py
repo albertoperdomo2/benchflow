@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import math
@@ -10,7 +9,6 @@ import os
 import tempfile
 import time
 from collections import defaultdict
-from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
 from itertools import batched
@@ -23,8 +21,8 @@ from mlflow.exceptions import MlflowException
 
 from ..benchmarks.metrics import METRIC_HISTORY_PATH, MetricSample, read_metric_history
 from ..bundle import inspect_bundle, load_bundle
-from ..bundle.manifest import write_manifest
-from ..json_io import read_object
+from ..bundle.manifest import locked_bundle, write_manifest
+from ..json_io import read_object, write_object
 from ..contracts import ValidationError
 from ..mlflow_compat import create_mlflow_client
 from .artifacts import (
@@ -60,40 +58,6 @@ def _milliseconds(value: str | None) -> int | None:
         ) from exc
 
 
-@contextmanager
-def _locked_bundle(root: Path):
-    # A directory lock survives atomic replacement of publish.json and is
-    # released by the OS even when the publishing process is killed.
-    fd = os.open(root, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
-
-
-def _save_receipt(path: Path, receipt: dict) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-        tmp = Path(handle.name)
-        try:
-            handle.write(json.dumps(receipt, sort_keys=True).encode() + b"\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-    try:
-        tmp.replace(path)
-        # Persist the renamed directory entry before issuing the next remote write.
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
 def _receipt(path: Path, uri: str, experiment: str, start: int | None) -> dict:
     # Remember which store owns the run without persisting credentials in a URI.
     target = hashlib.sha256(
@@ -124,7 +88,7 @@ def _receipt(path: Path, uri: str, experiment: str, start: int | None) -> dict:
         "start_time": start if start is not None else time.time_ns() // 1_000_000,
         "files": {},
     }
-    _save_receipt(path, state)
+    write_object(path, state)
     return state
 
 
@@ -292,7 +256,7 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
     run_id = run.info.run_id
     state["run_id"] = run_id
     state.pop("status", None)
-    _save_receipt(receipt_path, state)
+    write_object(receipt_path, state)
     sizes = _run_artifact_sizes(client, run_id)
     for name, file in files.items():
         if (
@@ -310,7 +274,7 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
             or sizes[name] != file.stat().st_size,
         )
         state["files"][name] = hashes[name]
-        _save_receipt(receipt_path, state)
+        write_object(receipt_path, state)
 
     grafana = manifest.grafana
     if (
@@ -336,12 +300,12 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
             client.set_tag(run_id, key, value)
     if samples:
         state["metrics_digest"] = history_digest
-        _save_receipt(receipt_path, state)
+        write_object(receipt_path, state)
         _publish_metrics(client, run, samples)
     if run.info.status != status or (end is not None and run.info.end_time != end):
         client.set_terminated(run_id, status=status, end_time=end)
     state.update(status=status, files=hashes)
-    _save_receipt(receipt_path, state)
+    write_object(receipt_path, state)
     return run_id
 
 
@@ -352,7 +316,7 @@ def publish_bundle(root: Path, *, tracking_uri: str, experiment: str) -> str:
     root = Path(root).resolve()
     if not root.is_dir():
         raise ValidationError(f"Bundle directory does not exist: {root}")
-    with _locked_bundle(root), tempfile.TemporaryDirectory() as scratch:
+    with locked_bundle(root), tempfile.TemporaryDirectory() as scratch:
         return _publish(
             root,
             tracking_uri=tracking_uri,

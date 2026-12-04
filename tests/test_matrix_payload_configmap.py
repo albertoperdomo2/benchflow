@@ -140,16 +140,13 @@ class MatrixPayloadConfigMapTest(unittest.TestCase):
     def test_matrix_task_uses_bflow_materializer(self) -> None:
         task_path = REPO_ROOT / "tekton/tasks/common/run-experiment-matrix.yaml"
         task = yaml.safe_load(task_path.read_text())
-        script = task["spec"]["steps"][0]["args"][1]
-        env = {entry["name"]: entry for entry in task["spec"]["steps"][0]["env"]}
-
-        self.assertIn("bflow task materialize-matrix-run-plans", script)
-        self.assertIn('--namespace "${BENCHFLOW_NAMESPACE}"', script)
-        self.assertNotIn("--target-kubeconfig", script)
-        self.assertNotIn("BENCHFLOW_TARGET_KUBECONFIG_WORKSPACE", script)
-        self.assertNotIn("export KUBECONFIG", script)
-        self.assertNotIn("context.pipelineRun.namespace", script)
-        self.assertNotIn("jsonpath='{.data.run-plans", script)
+        step = task["spec"]["steps"][0]
+        self.assertEqual(step["command"], ["bflow"])
+        args = step["args"]
+        self.assertEqual(args[:2], ["internal", "matrix-supervisor"])
+        self.assertEqual(args[args.index("--configmap-name") + 1], "$(params.RUN_PLANS_CONFIGMAP)")
+        self.assertEqual(args[args.index("--namespace") + 1], "$(BENCHFLOW_NAMESPACE)")
+        env = {entry["name"]: entry for entry in step["env"]}
         self.assertEqual(
             env["BENCHFLOW_NAMESPACE"]["valueFrom"]["fieldRef"]["fieldPath"],
             "metadata.namespace",

@@ -1,0 +1,19 @@
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhoai-cpu-kv-offload-256g
+extends: rhoai-cpu-kv-offload-32g
+spec:
+  platform_version: RHOAI-3.6.0-ea.1
+  platform_channel: beta
+  runtime:
+    shared_memory_size: 300Gi
+    vllm_args:
+    - --max-model-len=8192
+    - --kv-transfer-config={"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec","cpu_bytes_to_use":274877906944}}
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-prompt-tokens-details
+    - --kv-cache-metrics
+    - --kv-cache-metrics-sample=0.01
