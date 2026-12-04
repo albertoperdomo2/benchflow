@@ -63,8 +63,30 @@ TCP is used; there is no RDMA device or extra RDMA setup requirement.
 | Sidecar budget | Qwen | Nemotron |
 |---|---:|---:|
 | CPU request | 8 cores | 8 cores |
-| Memory request | 96 GiB | 288 GiB |
-| Memory limit | 128 GiB | 320 GiB |
+| Disk-restore staging | 16 GiB | 64 GiB |
+| Memory request | 96 GiB | 336 GiB |
+| Memory limit | 128 GiB | 368 GiB |
+
+The NVMe profiles explicitly set
+`options.mooncake_store.offload_local_buffer_size_bytes` to 17179869184 / 68719476736.
+BenchFlow passes this as `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` **only to the
+store sidecar**, where disk reads are staged. This replaces Mooncake 0.3.14's
+1.25 GiB default, which exhausted its allocator with `BUFFER_OVERFLOW` in Qwen
+run `qwen36-native-mooncake-nvme-4fd64d`. It is separate from
+`local_buffer_size: 4GB` (each vLLM rank's transfer buffer) and the usable CPU KV
+pool. The new staging capacities are twice the aggregate rank transfer buffers;
+this provides headroom for overlapping restores but is not a proven upper bound
+for all workloads. Sidecar requests cover the CPU KV pool, restore staging and
+16 GiB of overhead, with another 32 GiB allowed by the memory limit.
+
+Use a **new BenchFlow control image with restore-buffer support**; v0.11.6 ignores
+this option. The existing serving image already supports the environment variable
+and does not need rebuilding. After startup, verify that the store's
+`AlignedClientBufferAllocator: allocated ... bytes` log reports the configured
+size, then require successful disk readback and zero unexpected request errors
+before accepting the rerun. A complete benchmark rerun is still needed to
+validate this sizing. This change addresses buffer capacity; it does not fix the
+separate Kubernetes API monitoring/cleanup failure observed in that run.
 
 The model CPU requests remain 32 / 64 cores, without CPU quota limits. The
 sidecar has no CPU quota limit either. Its profile-owned resources are **extra**
@@ -90,13 +112,13 @@ cluster must provide this RuntimeClass and the control image must contain the
 
 ## Launch after publishing the control change
 
-Use a permanent released BenchFlow image containing the sidecar resource and KV
-lease override support, not an automatically pruned `main-*` image. The serving
+Use a permanent released BenchFlow image containing the sidecar resource, KV
+lease and restore-buffer support, not an automatically pruned `main-*` image. The serving
 digest is already pinned in each profile. Run after the Nemotron CPU retry has
 released the node:
 
 ```bash
-export BFLOW_CONTROL_IMAGE=ghcr.io/albertoperdomo2/benchflow:<release-with-nvme-and-lease-support>
+export BFLOW_CONTROL_IMAGE=ghcr.io/albertoperdomo2/benchflow:<release-with-nvme-restore-buffer-support>
 
 for experiment in \
   experiments/rhoai/offloading/qwen36-native-mooncake-nvme.yaml \
@@ -140,3 +162,5 @@ rather than changing one arm independently.
 
 Upstream configuration references: [vLLM 0.32 filesystem tier](https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/v1/kv_offload/tiering/fs/manager.py)
 and [Mooncake Store disk topology](https://github.com/vllm-project/vllm/blob/v0.32.0/docs/features/mooncake_store_connector_usage.md#disk-offloading).
+The restore-buffer environment variable is read by
+[Mooncake 0.3.14's FileStorage configuration](https://github.com/kvcache-ai/Mooncake/blob/e1ea5d31bb5e46ff2df9f90e7c2fbaf52fcdee8c/mooncake-store/src/config/file_storage_config.cpp).

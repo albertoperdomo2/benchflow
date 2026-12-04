@@ -28,6 +28,7 @@ class RhoaiMooncakeSpec:
     offload_size_limit_bytes: str = ""
     store_resources: dict[str, dict[str, str]] = field(default_factory=dict)
     kv_lease_ttl_ms: int | None = None
+    offload_local_buffer_size_bytes: int | None = None
 
     @property
     def is_nvme(self) -> bool:
@@ -100,6 +101,22 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
             "options.mooncake_store.kv_lease_ttl_ms must be a positive integer "
             "in the uint64 range (milliseconds)"
         )
+
+    offload_local_buffer_size_bytes = raw.get("offload_local_buffer_size_bytes")
+    if "offload_local_buffer_size_bytes" in raw:
+        if mode != "standalone-store":
+            raise ValidationError(
+                "options.mooncake_store.offload_local_buffer_size_bytes is supported "
+                "only for standalone-store mode"
+            )
+        if (
+            type(offload_local_buffer_size_bytes) is not int
+            or not 0 < offload_local_buffer_size_bytes < 2**63
+        ):
+            raise ValidationError(
+                "options.mooncake_store.offload_local_buffer_size_bytes must be a "
+                "positive integer in the int64 range (bytes)"
+            )
 
     if mode == "embedded":
         global_segment_size = str(raw.get("global_segment_size") or "").strip()
@@ -182,6 +199,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
         offload_size_limit_bytes=offload_size_limit_bytes,
         store_resources=deepcopy(resources),
         kv_lease_ttl_ms=kv_lease_ttl_ms,
+        offload_local_buffer_size_bytes=offload_local_buffer_size_bytes,
     )
 
 
@@ -442,7 +460,7 @@ def rhoai_mooncake_store_sidecar(plan: ResolvedRunPlan) -> dict[str, Any] | None
             "--local_buffer_size=0 --enable_offload=true",
         ]
     )
-    return {
+    sidecar = {
         "name": "mooncake-store",
         "image": plan.deployment.runtime.image,
         "command": ["/bin/sh", "-ec"],
@@ -499,3 +517,11 @@ def rhoai_mooncake_store_sidecar(plan: ResolvedRunPlan) -> dict[str, Any] | None
         },
         "resources": deepcopy(spec.store_resources),
     }
+    if spec.offload_local_buffer_size_bytes is not None:
+        sidecar["env"].append(
+            {
+                "name": "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                "value": str(spec.offload_local_buffer_size_bytes),
+            }
+        )
+    return sidecar

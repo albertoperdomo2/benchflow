@@ -83,9 +83,10 @@ def test_nvme_arms_match_controls_and_deploy_the_storage_path(nvme_cohort):
     pod = rendered["spec"]["template"]
     assert pod["runtimeClassName"] == "nvidia-legacy"
     store = next(c for c in pod["containers"] if c["name"] == "mooncake-store")
+    restore_gib = 2 * tp * 4  # Headroom over all ranks' 4 GiB transfer buffers.
     assert store["resources"] == {
-        "requests": {"cpu": "8", "memory": f"{gib + 32}Gi"},
-        "limits": {"memory": f"{gib + 64}Gi"},
+        "requests": {"cpu": "8", "memory": f"{gib + restore_gib + 16}Gi"},
+        "limits": {"memory": f"{gib + restore_gib + 48}Gi"},
     }
     env = {e["name"]: e.get("value") for e in store["env"]}
     assert env["NVIDIA_VISIBLE_DEVICES"] == "none"
@@ -94,11 +95,15 @@ def test_nvme_arms_match_controls_and_deploy_the_storage_path(nvme_cohort):
     assert "nvidia.com/gpu" not in store["resources"]["limits"]
     assert env["MOONCAKE_GLOBAL_SEGMENT_SIZE"] == f"{gib}GB"
     assert env["MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES"] == str(4 * 1024**4)
+    assert env["MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"] == str(restore_gib * 1024**3)
     assert "--device_names=" in store["args"][0]
     assert mooncake.deployment.release_name in store["args"][0]
     assert "runtimeClassName" not in render_rhoai_manifest(native)["spec"]["template"]
     model = next(c for c in pod["containers"] if c["name"] != "mooncake-store")
     assert any(e["name"] == "MOONCAKE_PREFERRED_SEGMENT" for e in model["env"])
+    assert not any(
+        e["name"] == "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES" for e in model["env"]
+    )
     support = render_rhoai_mooncake_manifests(mooncake)
     cfg = json.loads(support[0]["data"]["mooncake_config.json"])
     assert cfg["enable_offload"] and cfg["global_segment_size"] == "0"
@@ -110,6 +115,63 @@ def test_nvme_arms_match_controls_and_deploy_the_storage_path(nvme_cohort):
         assert metric in mooncake.metrics.queries
     assert "nvme7n1" in mooncake.metrics.queries["nvme_device_raw"]
     assert mooncake.metrics.query_step == "15s"
+
+
+def test_restore_buffer_override_survives_run_plan_and_changes_only_store(nvme_cohort):
+    (_, plan), _, _ = nvme_cohort
+    plan = deepcopy(plan)
+    value = plan.deployment.options["mooncake_store"].pop(
+        "offload_local_buffer_size_bytes"
+    )
+    original = render_rhoai_manifest(plan)
+    support = render_rhoai_mooncake_manifests(plan)
+    assert rhoai_mooncake_spec(plan).offload_local_buffer_size_bytes is None
+
+    plan.deployment.options["mooncake_store"]["offload_local_buffer_size_bytes"] = value
+    roundtrip = load_run_plan_data(asdict(plan))
+    assert rhoai_mooncake_spec(roundtrip).offload_local_buffer_size_bytes == value
+    rendered = render_rhoai_manifest(roundtrip)
+    store = next(
+        c
+        for c in rendered["spec"]["template"]["containers"]
+        if c["name"] == "mooncake-store"
+    )
+    env = {e["name"]: e.get("value") for e in store["env"]}
+    assert env["MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"] == str(value)
+    store["env"] = [
+        e
+        for e in store["env"]
+        if e["name"] != "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"
+    ]
+    assert rendered == original
+    assert render_rhoai_mooncake_manifests(roundtrip) == support
+
+
+@pytest.mark.parametrize(
+    "value", [None, 0, -1, True, 1.5, "16Gi", "17179869184", 2**63]
+)
+def test_restore_buffer_rejects_invalid_sizes(nvme_cohort, value):
+    (_, plan), _, _ = nvme_cohort
+    plan = deepcopy(plan)
+    plan.deployment.options["mooncake_store"]["offload_local_buffer_size_bytes"] = value
+    with pytest.raises(
+        ValidationError, match="offload_local_buffer_size_bytes must be"
+    ):
+        render_rhoai_manifest(plan)
+
+
+def test_restore_buffer_rejects_embedded_mode():
+    experiment = load_experiment(
+        ROOT / "experiments/rhoai/offloading/qwen36-native-mooncake-cpu.yaml"
+    )
+    plan = resolve_experiment_matrix(
+        experiment, ProfileCatalog.load(ROOT / "profiles")
+    )[-1]
+    plan.deployment.options["mooncake_store"]["offload_local_buffer_size_bytes"] = (
+        16 * 1024**3
+    )
+    with pytest.raises(ValidationError, match="only for standalone-store mode"):
+        render_rhoai_manifest(plan)
 
 
 @pytest.mark.parametrize("resources", [[], {"requests": []}, {"limits": {"memory": 3}}])
