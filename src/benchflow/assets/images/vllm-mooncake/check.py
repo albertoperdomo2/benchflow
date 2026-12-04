@@ -20,6 +20,7 @@ FLAGS = {
         "rpc_address",
         "rpc_port",
         "metrics_port",
+        "default_kv_lease_ttl",
         "enable_offload",
         "offload_on_evict",
         "enable_disk_eviction",

@@ -10,7 +10,7 @@ import yaml
 from click.testing import CliRunner
 
 from benchflow.cli import cli
-from benchflow.loaders import ProfileCatalog, load_experiment
+from benchflow.loaders import ProfileCatalog, load_experiment, load_run_plan_data
 from benchflow.models import ValidationError
 from benchflow.matrix import resolve_experiment_matrix
 from benchflow.renderers.deployment import (
@@ -97,6 +97,7 @@ def test_nvme_arms_match_controls_and_deploy_the_storage_path(nvme_cohort):
     assert cfg["mode"] == "standalone-store" and cfg["protocol"] == "tcp"
     script = support[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
     assert "--enable_offload" in script and "--offload_on_evict" in script
+    assert "--default_kv_lease_ttl=60000" in script
     for metric in ("nvme_device_raw", "nvme_filesystem_raw", "nvme_container_io_raw"):
         assert metric in mooncake.metrics.queries
     assert "nvme7n1" in mooncake.metrics.queries["nvme_device_raw"]
@@ -110,6 +111,53 @@ def test_nvme_store_rejects_malformed_resource_requirements(nvme_cohort, resourc
     plan.deployment.options["mooncake_store"]["resources"] = resources
     with pytest.raises(ValidationError, match="mooncake_store.resources"):
         rhoai_mooncake_spec(plan)
+
+
+@pytest.fixture(params=["cpu", "nvme"])
+def mooncake_lease_plan(request):
+    experiment = load_experiment(
+        ROOT
+        / f"experiments/rhoai/offloading/qwen36-native-mooncake-{request.param}.yaml"
+    )
+    plan = resolve_experiment_matrix(
+        experiment, ProfileCatalog.load(ROOT / "profiles")
+    )[-1]
+    # Exercise optional-field behavior independently of the comparison defaults.
+    plan.deployment.options["mooncake_store"].pop("kv_lease_ttl_ms", None)
+    return plan
+
+
+def test_kv_lease_override_changes_only_master_and_survives_run_plan(
+    mooncake_lease_plan,
+):
+    plan = mooncake_lease_plan
+    original = render_rhoai_mooncake_manifests(plan)
+    assert rhoai_mooncake_spec(plan).kv_lease_ttl_ms is None
+    script = original[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    assert "--default_kv_lease_ttl" not in script
+
+    plan.deployment.options["mooncake_store"]["kv_lease_ttl_ms"] = 60000
+    roundtrip = load_run_plan_data(asdict(plan))
+    assert rhoai_mooncake_spec(roundtrip).kv_lease_ttl_ms == 60000
+    rendered = render_rhoai_mooncake_manifests(roundtrip)
+    script = rendered[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    assert script.count("--default_kv_lease_ttl=60000") == 1
+    rendered[2]["spec"]["template"]["spec"]["containers"][0]["args"][0] = (
+        script.replace(" --default_kv_lease_ttl=60000", "")
+    )
+    assert rendered == original
+
+
+@pytest.mark.parametrize(
+    "value", [None, 0, -1, True, False, 1.5, "60000", {}, [], 2**64]
+)
+def test_kv_lease_rejects_invalid_values_before_rendering(mooncake_lease_plan, value):
+    plan = mooncake_lease_plan
+    plan.deployment.options["mooncake_store"]["kv_lease_ttl_ms"] = value
+    with pytest.raises(
+        ValidationError, match="kv_lease_ttl_ms must be a positive integer"
+    ):
+        render_rhoai_mooncake_manifests(plan)
 
 
 @pytest.fixture(params=[("qwen36", 2, 64), ("nemotron253", 8, 256)])
@@ -251,6 +299,7 @@ def test_master_placement_and_metrics_are_in_the_release_manifests(
     mooncake = plans[2]
     config, service, master, monitor = render_rhoai_mooncake_manifests(mooncake)
     pod = master["spec"]["template"]["spec"]
+    assert "--default_kv_lease_ttl=60000" in pod["containers"][0]["args"][0]
     assert pod["nodeSelector"] == mooncake.deployment.runtime.node_selector
     assert pod["containers"][0]["resources"]["requests"] == {
         "cpu": "1",

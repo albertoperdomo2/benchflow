@@ -75,16 +75,22 @@ equal model resource settings alone do not mean equal total reservations.
 The role resources are set by `options.mooncake_store.resources`. This requires
 **a BenchFlow control image containing this change**; v0.11.4 predates this field
 and must not be used to qualify the NVMe sidecar's configured memory budget.
-Embedded CPU-only Mooncake behavior is unchanged.
+The Qwen and Nemotron Mooncake NVMe profiles also explicitly set
+`options.mooncake_store.kv_lease_ttl_ms: 60000` (60 seconds). This is a diagnostic
+change following CPU-run lease expirations; its runtime effectiveness is not yet
+verified. Use a control image with both sidecar resource and
+[KV lease override support](mooncake.md#configure-the-kv-read-lease). Existing
+experiment snapshots retain their submitted settings.
 
 ## Launch after publishing the control change
 
-Use a permanent released BenchFlow image containing the sidecar resource support,
-not an automatically pruned `main-*` image. The serving digest is already pinned
-in each profile. Run after the Nemotron CPU retry has released the node:
+Use a permanent released BenchFlow image containing the sidecar resource and KV
+lease override support, not an automatically pruned `main-*` image. The serving
+digest is already pinned in each profile. Run after the Nemotron CPU retry has
+released the node:
 
 ```bash
-export BFLOW_CONTROL_IMAGE=ghcr.io/albertoperdomo2/benchflow:<release-with-nvme-store-resources>
+export BFLOW_CONTROL_IMAGE=ghcr.io/albertoperdomo2/benchflow:<release-with-nvme-and-lease-support>
 
 for experiment in \
   experiments/rhoai/offloading/qwen36-native-mooncake-nvme.yaml \

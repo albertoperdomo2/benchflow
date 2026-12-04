@@ -25,6 +25,7 @@ class OffloadOptions(TypedDict, total=False):
 
 class MooncakeOptions(TypedDict, total=False):
     mode: str
+    kv_lease_ttl_ms: int
     global_segment_size: str
     local_buffer_size: str
     protocol: str

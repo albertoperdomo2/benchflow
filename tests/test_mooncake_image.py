@@ -186,11 +186,14 @@ def test_image_check_and_nvme_launcher_match_published_client_flags(tmp_path):
     assert "device_name" in config  # vLLM's JSON configuration remains singular.
 
 
-def test_master_discovers_python_and_cuda_variant_paths(tmp_path):
+@pytest.mark.parametrize("lease_ttl_ms", [None, 60000])
+def test_master_discovers_python_and_cuda_variant_paths(tmp_path, lease_ttl_ms):
     plan = resolve_experiment_matrix(
         load_experiment(ROOT / "experiments/rhoai/offloading/mooncake-offloading.yaml"),
         ProfileCatalog.load(ROOT / "profiles"),
     )[0]
+    if lease_ttl_ms is not None:
+        plan.deployment.options["mooncake_store"]["kv_lease_ttl_ms"] = lease_ttl_ms
     master = render_rhoai_mooncake_manifests(plan)[2]
     script = master["spec"]["template"]["spec"]["containers"][0]["args"][0]
     # Execute the real rendered script against a fake package under an arbitrary
@@ -218,6 +221,14 @@ def test_master_discovers_python_and_cuda_variant_paths(tmp_path):
     )
     assert result.stdout.splitlines()[0] == f"{package}:{libraries}:/base/lib"
     assert "--rpc_port=50051" in result.stdout
+    lease_flags = [
+        arg
+        for arg in result.stdout.splitlines()
+        if arg.startswith("--default_kv_lease_ttl=")
+    ]
+    assert lease_flags == (
+        [] if lease_ttl_ms is None else [f"--default_kv_lease_ttl={lease_ttl_ms}"]
+    )
 
 
 def test_complete_cpu_check_exercises_native_copies_and_console_entrypoint(
