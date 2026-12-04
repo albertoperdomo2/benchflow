@@ -57,6 +57,7 @@ spec:
       failureThreshold: 180
     mooncake_store:
       mode: standalone-store
+      kv_lease_ttl_ms: 60000
       local_buffer_size: 4GB
       store_global_segment_size: 64GB
       protocol: tcp

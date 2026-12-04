@@ -27,6 +27,7 @@ class RhoaiMooncakeSpec:
     offload_path: str = ""
     offload_size_limit_bytes: str = ""
     store_resources: dict[str, dict[str, str]] = field(default_factory=dict)
+    kv_lease_ttl_ms: int | None = None
 
     @property
     def is_nvme(self) -> bool:
@@ -91,6 +92,14 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
     if not local_buffer_size:
         raise ValidationError("options.mooncake_store.local_buffer_size is required")
     device_name = str(raw.get("device_name") or "").strip()
+    kv_lease_ttl_ms = raw.get("kv_lease_ttl_ms")
+    if "kv_lease_ttl_ms" in raw and (
+        type(kv_lease_ttl_ms) is not int or not 0 < kv_lease_ttl_ms < 2**64
+    ):
+        raise ValidationError(
+            "options.mooncake_store.kv_lease_ttl_ms must be a positive integer "
+            "in the uint64 range (milliseconds)"
+        )
 
     if mode == "embedded":
         global_segment_size = str(raw.get("global_segment_size") or "").strip()
@@ -105,6 +114,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
             local_buffer_size=local_buffer_size,
             protocol=protocol,
             device_name=device_name,
+            kv_lease_ttl_ms=kv_lease_ttl_ms,
         )
 
     store_global_segment_size = str(raw.get("store_global_segment_size") or "").strip()
@@ -171,6 +181,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
         offload_path=offload_path,
         offload_size_limit_bytes=offload_size_limit_bytes,
         store_resources=deepcopy(resources),
+        kv_lease_ttl_ms=kv_lease_ttl_ms,
     )
 
 
@@ -242,6 +253,8 @@ def render_rhoai_mooncake_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any
         f"--rpc_port={MOONCAKE_MASTER_PORT}",
         f"--metrics_port={MOONCAKE_MASTER_METRICS_PORT}",
     ]
+    if spec.kv_lease_ttl_ms is not None:
+        master_flags.append(f"--default_kv_lease_ttl={spec.kv_lease_ttl_ms}")
     if spec.is_nvme:
         master_flags.extend(
             [

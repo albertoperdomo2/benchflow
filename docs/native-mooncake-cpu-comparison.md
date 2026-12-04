@@ -76,6 +76,11 @@ Include that coordinator in total host-cost comparisons.
   memory with disk offload disabled. Mooncake uses **TCP**, so no RDMA device
   allocation, host-device mount or extra RDMA setup is required. This measures
   the TCP store path, not RDMA performance.
+- Mooncake profiles explicitly set `options.mooncake_store.kv_lease_ttl_ms: 60000`
+  (60 seconds) after lease-expiry failures in the Nemotron CPU retry. This is a
+  diagnostic change, not a verified fix. Earlier runs omitted this field; retain
+  their submitted RunPlans when comparing cohorts. See the
+  [lease configuration](mooncake.md#configure-the-kv-read-lease).
 - Existing benchmark profile **`lmcache-agentx-060826`** is reused unchanged;
   its behavior is backend-independent despite its historical name. It runs
   AIPerf 0.12 AgentX MVP, WEKA `060826`, concurrency **32**, seed **42**,
@@ -97,8 +102,8 @@ The per-child execution timeout is four hours; it is not the profiling duration.
 
 Build/publish the [Mooncake serving image](mooncake.md) first. Use its image
 record's `image` digest, and a BenchFlow control image containing this matrix's
-Mooncake placement/PodMonitor changes. No controller update is required when
-the new control image is supplied on the command line.
+Mooncake placement/PodMonitor and KV lease override support. No controller update
+is required when the new control image is supplied on the command line.
 
 The checked-in serving tag is the destination from `config/images/mooncake-image.yaml`.
 An anonymous registry lookup returned 404 during preparation; publication or
