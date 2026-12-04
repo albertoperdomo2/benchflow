@@ -741,6 +741,7 @@ def generate_report(
     metrics_yaml_path: Path | None = None,
     output_dir: Path | None = None,
     output_file: Path | None = None,
+    include_historical_csv: bool = True,
 ) -> Path:
     """Generate the existing OpenShift AI comparison report from Forge results."""
     if not mlflow_run_ids and not local_runs_dirs:
@@ -797,6 +798,7 @@ def generate_report(
         baseline_version=baseline_version,
         metrics_yaml_path=str(metrics_yaml_path) if metrics_yaml_path else None,
         workload_data_profile=workload_data_profile,
+        include_historical_csv=include_historical_csv,
         # A Forge run deliberately contains a workload/deployment matrix.
         force=True,
     )

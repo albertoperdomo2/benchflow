@@ -4,18 +4,20 @@ import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
 from html import escape
 from pathlib import Path
 from textwrap import fill
+from typing import TYPE_CHECKING
 
 import numpy as np
 import plotly.graph_objects as go
 from plotly.offline import get_plotlyjs
 from plotly.subplots import make_subplots
 
-from ..models import ValidationError
+from ..benchmarks.readers import GUIDELLM_READER
+from ..contracts import ValidationError
 from ..plotting import REPORT_COLOR_PALETTE
+from ..reporting.guidellm import parse_thresholds, summarize_benchmarks
 from .load_axis import (
     BENCHMARK_INDEX_KEY,
     benchmark_axis_label,
@@ -23,13 +25,13 @@ from .load_axis import (
     extract_intended_load as _extract_intended_concurrency,
     format_load_value,
 )
-from .run_report_insights import (
-    parse_thresholds,
-    summarize_benchmarks,
-)
 from .run_report_insights_plotly import (
     build_figures as build_plotly_benchmark_figures,
 )
+
+if TYPE_CHECKING:
+    from ..contracts.bundle import BundleManifest
+
 
 COLORS = {
     "blue": "#356f9d",
@@ -66,7 +68,6 @@ class ArtifactPaths:
     benchmark_jsons: tuple[Path, ...]
     metrics_root: Path
     metadata_json: Path | None
-    manifest_roots: tuple[Path, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,72 +75,51 @@ class RunReportMetadata:
     model: str
     version: str
     accelerator: str
-    tp: int
-    replicas: int
+    tp: int | None
+    replicas: int | None
     runtime_args: str
-    execution_name: str
-    platform: str
-    mode: str
     data_spec: str
-    profile: str
-    backend: str
     load_axis: str
     load_points: str
-    duration: str
-    step: str
-    total_gpus: float
+    total_gpus: int | None
+    outcome: str | None
 
 
 def _load_json(path: Path) -> object:
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError(f"Invalid JSON in {path}: {exc}") from exc
 
 
-def _resolve_benchmark_jsons(root: Path) -> tuple[Path, ...]:
-    exact_candidates = (
-        root / "results" / "benchmark_output.json",
-        root / "benchmark" / "benchmark_output.json",
-    )
-    exact_match = next((path for path in exact_candidates if path.exists()), None)
-    if exact_match is not None:
-        return (exact_match,)
-
-    multiturn_candidate_groups = (
-        tuple(sorted((root / "results").glob("benchmark_output_rate_*.json"))),
-        tuple(sorted((root / "benchmark").glob("benchmark_output_rate_*.json"))),
-    )
-    multiturn_matches = next(
-        (group for group in multiturn_candidate_groups if group),
-        (),
-    )
-    if multiturn_matches:
-        return multiturn_matches
-
-    raise ValidationError(
-        f"could not find benchmark results under {root}; expected "
-        "results/benchmark_output.json, benchmark/benchmark_output.json, or "
-        "benchmark_output_rate_*.json in either directory"
-    )
+def _resolve_benchmark_jsons(locations: tuple[Path, ...]) -> tuple[Path, ...]:
+    for location in locations:
+        files = GUIDELLM_READER.files(location)
+        if files:
+            return files
+    return ()
 
 
-def _resolve_artifact_paths(artifacts_dir: Path) -> ArtifactPaths:
+def _resolve_artifact_paths(
+    artifacts_dir: Path, manifest: BundleManifest | None
+) -> ArtifactPaths:
     root = artifacts_dir.resolve()
-    metrics_root = root / "metrics"
-    if not metrics_root.exists():
-        raise ValidationError(f"metrics directory not found under {root}")
-
-    metadata_json = root / "metadata.json"
-    manifest_roots = tuple(
-        path
-        for path in (root / "rendered-manifests", root / "manifests")
-        if path.exists()
+    evidence = manifest.evidence if manifest is not None else {}
+    locations = (
+        (root / evidence["benchmark"],)
+        if "benchmark" in evidence
+        else (root / "results", root / "benchmark", root)
     )
-
+    metadata_json = root / "metadata.json"
     return ArtifactPaths(
         root=root,
-        benchmark_jsons=_resolve_benchmark_jsons(root),
-        metrics_root=metrics_root,
-        metadata_json=metadata_json if metadata_json.exists() else None,
-        manifest_roots=manifest_roots,
+        benchmark_jsons=(
+            _resolve_benchmark_jsons(locations)
+            if manifest is None or manifest.tool == "guidellm"
+            else ()
+        ),
+        metrics_root=root / evidence.get("metrics", "metrics"),
+        metadata_json=metadata_json if metadata_json.is_file() else None,
     )
 
 
@@ -172,16 +152,23 @@ def _benchmark_load_key(item: dict) -> tuple[int, float, str, int]:
     return benchmark_load_sort_key(item, fallback_index)
 
 
-def _load_benchmark_payload(paths: ArtifactPaths) -> dict:
+def _load_benchmark_payload(paths: ArtifactPaths, *, partial: bool) -> dict:
     merged_args: dict[str, object] = {}
+    scenario: dict = {}
     merged_benchmarks: list[dict] = []
     merged_rates: list[object] = []
+    errors: list[str] = []
 
     for benchmark_json in paths.benchmark_jsons:
-        payload = _load_json(benchmark_json)
-        if not isinstance(payload, dict):
-            raise ValidationError(f"{benchmark_json} must contain a JSON object")
-
+        try:
+            payload = GUIDELLM_READER.read(benchmark_json)
+        except ValidationError as exc:
+            if not partial:
+                raise
+            errors.append(str(exc))
+            continue
+        if not scenario:
+            scenario = (payload.get("config") or {}).get("spec") or {}
         args = payload.get("args")
         if isinstance(args, dict):
             if not merged_args:
@@ -192,10 +179,7 @@ def _load_benchmark_payload(paths: ArtifactPaths) -> dict:
             elif rate_values is not None:
                 merged_rates.append(rate_values)
 
-        benchmarks = payload.get("benchmarks", [])
-        if not isinstance(benchmarks, list):
-            raise ValidationError(f"{benchmark_json} must contain a 'benchmarks' list")
-        for item in benchmarks:
+        for item in payload["benchmarks"]:
             if not isinstance(item, dict):
                 continue
             item.setdefault(BENCHMARK_INDEX_KEY, len(merged_benchmarks))
@@ -204,18 +188,12 @@ def _load_benchmark_payload(paths: ArtifactPaths) -> dict:
     if merged_rates:
         merged_args["rate"] = _merge_rate_values(merged_rates)
     merged_benchmarks.sort(key=_benchmark_sort_key)
-    return {"args": merged_args, "benchmarks": merged_benchmarks}
-
-
-def _load_benchmark_entries(paths: ArtifactPaths) -> list[dict]:
-    payload = _load_benchmark_payload(paths)
-    benchmarks = payload.get("benchmarks", [])
-    if not isinstance(benchmarks, list):
-        raise ValidationError("benchmark results must contain a 'benchmarks' list")
-    return sorted(
-        (item for item in benchmarks if isinstance(item, dict)),
-        key=_benchmark_load_key,
-    )
+    return {
+        "args": merged_args,
+        "scenario": scenario,
+        "benchmarks": merged_benchmarks,
+        "errors": errors,
+    }
 
 
 def _metric_rows(paths: ArtifactPaths, metric_name: str) -> list[dict]:
@@ -542,36 +520,38 @@ def _apply_phase_bands(
         )
 
 
-def _required_int(metadata: dict[str, object], key: str) -> int:
+def _optional_positive_int(metadata: dict[str, object], key: str) -> int | None:
     value = metadata.get(key)
     if value in (None, "", "unknown"):
-        raise ValidationError(
-            f"metadata.json must contain integer {key!r} for post-run report generation"
-        )
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        raise ValidationError(
-            f"metadata.json field {key!r} must be an integer, got {value!r}"
-        ) from None
+        return None
+    if isinstance(value, bool) or not str(value).strip().isdigit() or int(value) < 1:
+        raise ValidationError(f"metadata.json field {key!r} must be a positive integer")
+    return int(value)
 
 
-def _load_report_metadata(paths: ArtifactPaths) -> RunReportMetadata:
+def _load_report_metadata(
+    paths: ArtifactPaths, benchmark: dict, manifest: BundleManifest | None
+) -> RunReportMetadata:
     metadata = {}
     if paths.metadata_json is not None:
         payload = _load_json(paths.metadata_json)
         if isinstance(payload, dict):
             metadata = payload
 
-    benchmark = _load_benchmark_payload(paths)
-
-    metrics_summary = _load_json(paths.metrics_root / "metrics_summary.json")
-    if not isinstance(metrics_summary, dict):
-        raise ValidationError("metrics_summary.json must contain a JSON object")
-
-    args = benchmark.get("args", {}) or {}
-    backend_kwargs = args.get("backend_kwargs", {}) or {}
-    benchmark_entries = benchmark.get("benchmarks", [])
+    args = benchmark["args"]
+    scenario = benchmark["scenario"]
+    benchmark_entries = benchmark["benchmarks"]
+    first_config = (
+        (benchmark_entries[0].get("config") or {}) if benchmark_entries else {}
+    )
+    backend_settings = (
+        args.get("backend_kwargs")
+        or scenario.get("backend")
+        or first_config.get("backend")
+    )
+    benchmark_model = (
+        backend_settings.get("model") if isinstance(backend_settings, dict) else None
+    )
     fallback_rates = [
         _extract_intended_concurrency(item, index)
         for index, item in enumerate(benchmark_entries)
@@ -583,26 +563,32 @@ def _load_report_metadata(paths: ArtifactPaths) -> RunReportMetadata:
         else "Concurrency"
     )
 
-    replicas = _required_int(metadata, "replicas")
-    tp = _required_int(metadata, "tp")
+    replicas = (manifest.replicas if manifest else None) or _optional_positive_int(
+        metadata, "replicas"
+    )
+    tp = (manifest.tp if manifest else None) or _optional_positive_int(metadata, "tp")
+    gpu_count = (manifest.gpu_count if manifest else None) or _optional_positive_int(
+        metadata, "gpu_count"
+    )
+    if gpu_count is None and tp is not None and replicas is not None:
+        gpu_count = tp * replicas
     model = (
-        str(metadata.get("model_name") or "").strip()
-        or str(backend_kwargs.get("model") or "").strip()
+        (manifest.model if manifest else None)
+        or str(metadata.get("model_name") or "").strip()
+        or str(benchmark_model or "").strip()
         or "unknown"
     )
-    data_spec = (
-        str(metadata.get("data_spec") or "").strip()
-        or ", ".join(str(item) for item in (args.get("data") or []))
-        or "unknown"
-    )
-    profile = str(metadata.get("profile") or args.get("profile") or "unknown")
-    backend = str(metadata.get("backend") or args.get("backend") or "unknown")
+    data_items = args.get("data") or []
+    if isinstance(data_items, list):
+        data_items = ", ".join(str(item) for item in data_items)
+    data_spec = str(metadata.get("data_spec") or data_items or "unknown")
     runtime_args = str(metadata.get("runtime_args") or "").strip()
-    execution_name = str(metadata.get("execution_name") or "unknown")
-    platform = str(metadata.get("platform") or "unknown")
-    mode = str(metadata.get("mode") or "unknown")
-    version = str(metadata.get("version") or "unknown")
-    accelerator = str(metadata.get("accelerator") or "unknown")
+    version = (manifest.version_label if manifest else None) or str(
+        metadata.get("version") or "unknown"
+    )
+    accelerator = (manifest.accelerator if manifest else None) or str(
+        metadata.get("accelerator") or "unknown"
+    )
 
     rates = args.get("rate") or fallback_rates
     try:
@@ -613,20 +599,6 @@ def _load_report_metadata(paths: ArtifactPaths) -> RunReportMetadata:
         load_points = ", ".join(str(v) for v in rates)
     load_points = load_points or "unknown"
 
-    start = metrics_summary.get("benchmark_start_time")
-    end = metrics_summary.get("benchmark_end_time")
-    duration_minutes = None
-    if start and end:
-        try:
-            start_dt = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
-            end_dt = datetime.fromisoformat(str(end).replace("Z", "+00:00"))
-            duration_minutes = (end_dt - start_dt).total_seconds() / 60.0
-        except ValueError:
-            duration_minutes = None
-    duration_text = (
-        f"{duration_minutes:.1f} min" if duration_minutes is not None else "unknown"
-    )
-
     return RunReportMetadata(
         model=model,
         version=version,
@@ -634,32 +606,24 @@ def _load_report_metadata(paths: ArtifactPaths) -> RunReportMetadata:
         tp=tp,
         replicas=replicas,
         runtime_args=runtime_args,
-        execution_name=execution_name,
-        platform=platform,
-        mode=mode,
         data_spec=data_spec,
-        profile=profile,
-        backend=backend,
         load_axis=load_axis,
         load_points=load_points,
-        duration=duration_text,
-        step=str(metrics_summary.get("query_step", "unknown")),
-        total_gpus=float(tp * replicas),
+        total_gpus=gpu_count,
+        outcome=manifest.outcome if manifest else None,
     )
 
 
 def _load_benchmark_phase_segments(
-    paths: ArtifactPaths,
+    benchmarks: list[dict],
 ) -> list[dict[str, float | int | str]]:
-    payload = _load_benchmark_payload(paths)
-    benchmarks = payload.get("benchmarks", [])
     if not isinstance(benchmarks, list) or not benchmarks:
         return []
 
     numeric_times = [
         float(item["start_time"])
         for item in benchmarks
-        if isinstance(item, dict) and "start_time" in item
+        if isinstance(item.get("start_time"), (int, float))
     ]
     if not numeric_times:
         return []
@@ -1657,7 +1621,19 @@ def _build_system_figures(
     frontier_timestamps = _common_timestamps(
         avg_gpu_util, total_output_tok_rate, ttft_p99, queue_p99
     )
-    if frontier_timestamps:
+    if (
+        metadata.total_gpus
+        and segments
+        and all(
+            (
+                avg_gpu_util,
+                total_output_tok_rate,
+                ttft_p99,
+                queue_p99,
+                frontier_timestamps,
+            )
+        )
+    ):
         figures.append(
             _build_gpu_frontier_figure(
                 frontier_timestamps,
@@ -1674,14 +1650,16 @@ def _build_system_figures(
 
 
 def _build_benchmark_figures(
-    paths: ArtifactPaths,
+    entries: list[dict],
     metadata: RunReportMetadata,
 ) -> list[go.Figure]:
+    if not entries:
+        return []
     benchmark_rows = summarize_benchmarks(
-        _load_benchmark_entries(paths),
+        sorted(entries, key=_benchmark_load_key),
         strict_slo=(200.0, 25.0),
         relaxed_slo=(500.0, 40.0),
-        gpu_count=float(metadata.total_gpus),
+        gpu_count=metadata.total_gpus,
     )
     ttft_thresholds = parse_thresholds("100,150,200,300,500,750,1000,2000,4000,8000")
     itl_thresholds = parse_thresholds("15,20,25,30,40,50,60,80,100")
@@ -1690,6 +1668,7 @@ def _build_benchmark_figures(
         ttft_thresholds,
         itl_thresholds,
         10,
+        include_per_gpu=metadata.total_gpus is not None,
     )
     return [
         figure for slug, figure in benchmark_figures if slug != "best_concurrency_sweep"
@@ -1709,16 +1688,31 @@ def _resolve_output_path(
     return (artifacts_dir / "reports" / "full_run_artifacts_report.html").resolve()
 
 
-def _build_header_figure(metadata: RunReportMetadata, columns: int) -> go.Figure:
+def _build_header_figure(
+    metadata: RunReportMetadata, columns: int, title: str
+) -> go.Figure:
     width = columns * FIGURE_WIDTH + max(columns - 1, 0) * 24
     load_axis_text = (
         "RPS levels" if metadata.load_axis == "RPS" else "concurrency levels"
     )
-    subtitle = (
-        f"{metadata.data_spec} | "
-        f"{load_axis_text} {metadata.load_points} | "
-        f"TP {metadata.tp} | replicas {metadata.replicas}"
-    )
+    details = []
+    if metadata.model != "unknown" and metadata.model != title:
+        details.append(metadata.model)
+    if metadata.version != "unknown":
+        details.append(metadata.version)
+    if metadata.accelerator != "unknown":
+        details.append(metadata.accelerator)
+    if metadata.data_spec != "unknown":
+        details.append(metadata.data_spec)
+    if metadata.load_points != "unknown":
+        details.append(f"{load_axis_text} {metadata.load_points}")
+    if metadata.tp is not None:
+        details.append(f"TP {metadata.tp}")
+    if metadata.replicas is not None:
+        details.append(f"replicas {metadata.replicas}")
+    if metadata.total_gpus is not None:
+        details.append(f"GPUs {metadata.total_gpus}")
+    subtitle = " | ".join(details)
 
     fig = go.Figure()
     fig.update_layout(
@@ -1740,7 +1734,7 @@ def _build_header_figure(metadata: RunReportMetadata, columns: int) -> go.Figure
                 "yanchor": "middle",
                 "showarrow": False,
                 "align": "left",
-                "text": metadata.model,
+                "text": escape(title),
                 "font": {
                     "family": "Times New Roman, Georgia, serif",
                     "size": 28,
@@ -1756,7 +1750,7 @@ def _build_header_figure(metadata: RunReportMetadata, columns: int) -> go.Figure
                 "yanchor": "middle",
                 "showarrow": False,
                 "align": "left",
-                "text": subtitle,
+                "text": escape(subtitle),
                 "font": {
                     "family": "Arial, Helvetica, sans-serif",
                     "size": 13,
@@ -1774,6 +1768,8 @@ def _render_run_report_html(
     metadata: RunReportMetadata,
     output_path: Path,
     columns: int,
+    title: str,
+    notes: list[str],
 ) -> None:
     plotly_js = get_plotlyjs()
     parts = [
@@ -1781,7 +1777,7 @@ def _render_run_report_html(
         "<html>",
         "<head>",
         "<meta charset='utf-8'>",
-        f"<title>{escape(metadata.model)}</title>",
+        f"<title>{escape(title)}</title>",
         f"<script type='text/javascript'>{plotly_js}</script>",
         "</head>",
         "<body style='background: white; margin: 12px;'>",
@@ -1789,7 +1785,7 @@ def _render_run_report_html(
         "<table cellspacing='12' cellpadding='0' style='border-collapse: separate;'>",
     ]
 
-    header_html = _build_header_figure(metadata, columns).to_html(
+    header_html = _build_header_figure(metadata, columns, title).to_html(
         include_plotlyjs=False,
         full_html=False,
         config=PLOTLY_CONFIG,
@@ -1797,6 +1793,17 @@ def _render_run_report_html(
     parts.append(
         f"<tr><td colspan='{columns}' style='vertical-align: top;'>{header_html}</td></tr>"
     )
+
+    if metadata.outcome:
+        status = f"Run outcome: {escape(metadata.outcome)}"
+        parts.append(f"<tr><td colspan='{columns}'>{status}</td></tr>")
+    for note in notes:
+        parts.append(f"<tr><td colspan='{columns}'>{escape(note)}</td></tr>")
+    if not figures:
+        parts.append(
+            f"<tr><td colspan='{columns}'>No benchmark or system measurements "
+            "were available to plot.</td></tr>"
+        )
 
     for index, figure in enumerate(figures):
         if index % columns == 0:
@@ -1829,12 +1836,26 @@ def generate_run_report(
     output_dir: Path | None = None,
     output_file: Path | None = None,
     columns: int = 3,
+    manifest: BundleManifest | None = None,
+    title: str | None = None,
 ) -> Path:
-    paths = _resolve_artifact_paths(artifacts_dir)
-    metadata = _load_report_metadata(paths)
-    segments = _load_benchmark_phase_segments(paths)
-    benchmark_figures = _build_benchmark_figures(paths, metadata)
-    system_figures = _build_system_figures(paths, metadata, segments)
+    paths = _resolve_artifact_paths(artifacts_dir, manifest)
+    if (
+        not paths.benchmark_jsons
+        and not paths.metrics_root.is_dir()
+        and manifest is None
+    ):
+        raise ValidationError(f"could not find benchmark results under {paths.root}")
+    partial = manifest is not None and manifest.outcome in {"failed", "cancelled"}
+    benchmark = _load_benchmark_payload(paths, partial=partial)
+    metadata = _load_report_metadata(paths, benchmark, manifest)
+    entries = benchmark["benchmarks"]
+    benchmark_figures = _build_benchmark_figures(entries, metadata)
+    system_figures = (
+        _build_system_figures(paths, metadata, _load_benchmark_phase_segments(entries))
+        if paths.metrics_root.is_dir()
+        else []
+    )
     output_path = _resolve_output_path(
         paths.root,
         output_dir=output_dir,
@@ -1845,6 +1866,12 @@ def generate_run_report(
         metadata=metadata,
         output_path=output_path,
         columns=max(columns, 1),
+        title=title
+        or (metadata.model if metadata.model != "unknown" else "BenchFlow run report"),
+        notes=[
+            *([manifest.error_summary] if manifest and manifest.error_summary else []),
+            *benchmark["errors"],
+        ],
     )
     return output_path
 

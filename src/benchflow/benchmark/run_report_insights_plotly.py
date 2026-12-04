@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from html import escape
 from pathlib import Path
 from textwrap import fill
@@ -27,13 +28,11 @@ import plotly.graph_objects as go
 from plotly.offline import get_plotlyjs
 from plotly.subplots import make_subplots
 
-from .run_report_insights import (
-    COLORS,
-    DEFAULT_GPU_COUNT,
+from ..plotting import REPORT_COLORS as COLORS
+from ..reporting.guidellm import (
     actual_concurrency_percentiles,
     ccdf,
     compute_slo_sweep,
-    format_load_value,
     load_benchmarks,
     pareto_frontier,
     parse_thresholds,
@@ -41,6 +40,7 @@ from .run_report_insights import (
     summarize_benchmarks,
     temporal_bins,
 )
+from .load_axis import format_load_value
 
 
 PLOTLY_CONFIG = {
@@ -115,7 +115,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--gpu-count",
         type=float,
-        default=DEFAULT_GPU_COUNT,
         help="Accelerator count used for per-GPU normalization.",
     )
     return parser.parse_args()
@@ -156,7 +155,7 @@ def load_hover_label(rows: list[dict]) -> str:
 
 
 def load_report_metadata(
-    input_path: Path, rows: list[dict], gpu_count: float
+    input_path: Path, rows: list[dict], gpu_count: float | None
 ) -> dict[str, str]:
     payload = json.loads(input_path.read_text())
     args = payload.get("args", {})
@@ -223,7 +222,7 @@ def load_report_metadata(
         (config_environment.get("attributes") or {}).get("num_replicas"),
     )
 
-    if tp_value is None and replica_value is None:
+    if tp_value is None and replica_value is None and gpu_count:
         tp_value = int(gpu_count) if float(gpu_count).is_integer() else gpu_count
         replica_value = 1
     elif tp_value is None and replica_value is not None and gpu_count:
@@ -514,7 +513,7 @@ def build_ttft_ccdf(rows: list[dict]) -> go.Figure:
     fig = go.Figure()
     for level, color, symbol in zip(levels, colors, symbols):
         ttft_values = [
-            request["time_to_first_token_ms"]
+            request.get("time_to_first_token_ms")
             for request in row_by_concurrency[level]["requests"]
         ]
         x_values, y_values = ccdf(ttft_values)
@@ -549,7 +548,7 @@ def build_ttft_box_distribution(rows: list[dict]) -> go.Figure:
     ttft_values = []
     for row in rows:
         label = row_load_label(row)
-        values = [request["time_to_first_token_ms"] for request in row["requests"]]
+        values = [request.get("time_to_first_token_ms") for request in row["requests"]]
         categories.extend([label] * len(values))
         ttft_values.extend(values)
     category_order = [row_load_label(row) for row in rows]
@@ -773,16 +772,18 @@ def build_scaling_efficiency(rows: list[dict]) -> go.Figure:
     baseline = min(rows, key=lambda row: row["concurrency"])
     hover_label = load_hover_label(rows)
     baseline_load = baseline["concurrency"] or 1.0
-    req_eff = [
-        row["raw_success_rps"]
-        / (baseline["raw_success_rps"] * (row["concurrency"] / baseline_load))
-        for row in rows
-    ]
-    tok_eff = [
-        row["successful_output_toksps"]
-        / (baseline["successful_output_toksps"] * (row["concurrency"] / baseline_load))
-        for row in rows
-    ]
+
+    def efficiency(metric: str) -> list[float]:
+        baseline_rate = baseline[metric]
+        return [
+            row[metric] * baseline_load / (baseline_rate * row["concurrency"])
+            if baseline_rate > 0 and row["concurrency"] > 0
+            else np.nan
+            for row in rows
+        ]
+
+    req_eff = efficiency("raw_success_rps")
+    tok_eff = efficiency("successful_output_toksps")
 
     fig = go.Figure()
     fig.add_scatter(
@@ -1289,36 +1290,167 @@ def build_figures(
     ttft_thresholds: list[float],
     itl_thresholds: list[float],
     bin_count: int,
+    *,
+    include_per_gpu: bool = True,
 ) -> list[tuple[str, go.Figure]]:
-    return [
-        ("completion_breakdown", build_completion_breakdown(rows)),
-        ("tail_amplification", build_tail_amplification(rows)),
-        ("ttft_tpot_coupling", build_ttft_tpot_coupling(rows)),
-        ("ttft_ccdf", build_ttft_ccdf(rows)),
-        ("ttft_boxplot", build_ttft_box_distribution(rows)),
-        ("throughput_latency_frontier", build_throughput_latency_frontier(rows)),
-        ("temporal_stability", build_temporal_stability(rows, bin_count)),
-        ("request_throughput", build_request_throughput(rows)),
-        ("delivered_token_throughput", build_delivered_token_throughput(rows)),
-        ("scaling_efficiency", build_scaling_efficiency(rows)),
-        ("per_request_decode_rate", build_per_request_decode_rate(rows)),
-        (
-            "max_goodput_sweep",
-            build_max_goodput_sweep(rows, ttft_thresholds, itl_thresholds),
-        ),
-        (
-            "best_concurrency_sweep",
-            build_best_concurrency_sweep(rows, ttft_thresholds, itl_thresholds),
-        ),
-        ("scheduler_queue_wait", build_scheduler_queue_wait(rows)),
-        ("effective_prefill_decode_rate", build_effective_prefill_decode_rate(rows)),
-        ("useful_vs_wasted_output", build_useful_vs_wasted_output(rows)),
-        ("cancelled_request_progress", build_cancelled_request_progress(rows)),
-        ("token_throughput_per_gpu", build_token_throughput_per_gpu(rows)),
-        ("throughput_efficiency_per_gpu", build_throughput_efficiency_per_gpu(rows)),
-        ("ttft_vs_actual_concurrency", build_ttft_vs_actual_concurrency(rows)),
-        ("delay_decomposition", build_delay_decomposition(rows)),
+    figures: list[tuple[str, go.Figure]] = []
+
+    def add(
+        name: str, build: Callable[..., go.Figure], observed: list[dict], *args
+    ) -> None:
+        if observed:
+            figures.append((name, build(observed, *args)))
+
+    def with_measurements(*keys: str) -> list[dict]:
+        return [row for row in rows if any(np.isfinite(row[key]) for key in keys)]
+
+    ttft_samples = [
+        row
+        for row in rows
+        if any(
+            (request.get("time_to_first_token_ms") or 0) > 0
+            for request in row["requests"]
+        )
     ]
+    timed_samples = [
+        row
+        for row in ttft_samples
+        if isinstance(row["benchmark"].get("start_time"), (int, float))
+        and isinstance(row["benchmark"].get("end_time"), (int, float))
+        and any(
+            request.get("request_end_time") is not None for request in row["requests"]
+        )
+    ]
+    # A sampled trace can describe latency distributions. Counts over the entire
+    # measurement window (goodput or observed concurrency) need every request.
+    complete_samples = [
+        row for row in ttft_samples if len(row["requests"]) == row["successful"]
+    ]
+    slo_samples = [
+        row
+        for row in complete_samples
+        if row["duration"] > 0
+        and all(
+            request.get("time_to_first_token_ms") is not None
+            and request.get("inter_token_latency_ms") is not None
+            for request in row["requests"]
+        )
+    ]
+    output_rates = with_measurements("successful_output_toksps")
+    token_rates = with_measurements(
+        "successful_output_toksps",
+        "successful_total_toksps",
+        "successful_prompt_toksps",
+    )
+    add("completion_breakdown", build_completion_breakdown, with_measurements("total"))
+    add(
+        "tail_amplification",
+        build_tail_amplification,
+        with_measurements("ttft_tail_p95_p50", "itl_tail_p95_p50"),
+    )
+    add(
+        "ttft_tpot_coupling",
+        build_ttft_tpot_coupling,
+        with_measurements("ttft_tpot_corr"),
+    )
+    add("ttft_ccdf", build_ttft_ccdf, ttft_samples)
+    add(
+        "ttft_boxplot",
+        build_ttft_box_distribution,
+        [row for row in rows if row["ttft_p50_ms"] > 0 or row["ttft_p95_ms"] > 0],
+    )
+    add(
+        "throughput_latency_frontier",
+        build_throughput_latency_frontier,
+        [
+            row
+            for row in rows
+            if row["ttft_p95_ms"] > 0 and np.isfinite(row["raw_success_rps"])
+        ],
+    )
+    add("temporal_stability", build_temporal_stability, timed_samples, bin_count)
+    add(
+        "request_throughput",
+        build_request_throughput,
+        with_measurements("raw_success_rps"),
+    )
+    add("delivered_token_throughput", build_delivered_token_throughput, token_rates)
+    sweep = with_measurements("raw_success_rps", "successful_output_toksps")
+    if len({row["concurrency"] for row in sweep}) > 1:
+        add("scaling_efficiency", build_scaling_efficiency, sweep)
+    add(
+        "per_request_decode_rate",
+        build_per_request_decode_rate,
+        with_measurements("output_toks_per_second_p50", "output_toks_per_second_p05"),
+    )
+    add(
+        "max_goodput_sweep",
+        build_max_goodput_sweep,
+        slo_samples,
+        ttft_thresholds,
+        itl_thresholds,
+    )
+    add(
+        "best_concurrency_sweep",
+        build_best_concurrency_sweep,
+        slo_samples,
+        ttft_thresholds,
+        itl_thresholds,
+    )
+    add(
+        "scheduler_queue_wait",
+        build_scheduler_queue_wait,
+        with_measurements("queue_wait_p50_s"),
+    )
+    add(
+        "effective_prefill_decode_rate",
+        build_effective_prefill_decode_rate,
+        with_measurements(
+            "effective_prefill_toksps_p50", "effective_decode_toksps_p50"
+        ),
+    )
+    add(
+        "useful_vs_wasted_output",
+        build_useful_vs_wasted_output,
+        [
+            row
+            for row in rows
+            if len(row["requests"]) == row["successful"]
+            and len(row["incomplete_requests"]) == row["incomplete"]
+        ],
+    )
+    add(
+        "cancelled_request_progress",
+        build_cancelled_request_progress,
+        with_measurements("incomplete_progress_mean"),
+    )
+    if include_per_gpu:
+        add("token_throughput_per_gpu", build_token_throughput_per_gpu, token_rates)
+        add(
+            "throughput_efficiency_per_gpu",
+            build_throughput_efficiency_per_gpu,
+            [row for row in output_rates if row["concurrency"] > 0],
+        )
+    add(
+        "ttft_vs_actual_concurrency",
+        build_ttft_vs_actual_concurrency,
+        [
+            row
+            for row in complete_samples
+            if row["errored"] == row["incomplete"] == 0
+            and all(
+                request.get("request_start_time") is not None
+                and request.get("request_end_time") is not None
+                for request in row["requests"]
+            )
+        ],
+    )
+    add(
+        "delay_decomposition",
+        build_delay_decomposition,
+        with_measurements("queue_wait_p50_s", "decode_duration_p50_s"),
+    )
+    return figures
 
 
 def save_html_report(
@@ -1390,7 +1522,13 @@ def main() -> None:
     rows = summarize_benchmarks(
         benchmarks, strict_slo, relaxed_slo, gpu_count=args.gpu_count
     )
-    figures = build_figures(rows, ttft_thresholds, itl_thresholds, args.time_bins)
+    figures = build_figures(
+        rows,
+        ttft_thresholds,
+        itl_thresholds,
+        args.time_bins,
+        include_per_gpu=args.gpu_count is not None,
+    )
     metadata = load_report_metadata(input_path, rows, args.gpu_count)
     save_html_report(args.output_prefix, figures, metadata)
 

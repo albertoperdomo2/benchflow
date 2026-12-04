@@ -12,17 +12,17 @@ import re
 import signal
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import quote, urlparse
 
-import mlflow
 import plotly.graph_objects as go
 import requests
-from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
 from plotly.offline import get_plotlyjs
 from plotly.subplots import make_subplots
 
 from ..cluster import CommandError, discover_repo_root, require_command
+from ..benchmarks.readers.aiperf import _nested_metric_value, aiperf_summary_metrics
+from ..benchmarks.readers import AIPERF_READER
 from ..mlflow_compat import create_mlflow_client, configure_mlflow_tracking
 from ..models import AiperfBenchmarkSpec, ResolvedRunPlan, ValidationError
 from ..plotting import REPORT_COLOR_PALETTE
@@ -38,6 +38,12 @@ from .comparison_metrics import (
     build_run_metric_panels,
     find_metrics_artifacts_dir,
 )
+
+if TYPE_CHECKING:
+    import mlflow
+
+    from ..contracts import BundleManifest
+
 
 _AIPERF_SUMMARY_CANDIDATES = (
     "results/profile_export_aiperf.json",
@@ -268,53 +274,16 @@ def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _nested_metric_value(
-    summary: dict[str, Any], key: str, field: str = "avg"
-) -> float | None:
-    value = summary.get(key)
-    if isinstance(value, dict):
-        metric = value.get(field)
-        if metric is None:
-            return None
-        try:
-            return float(metric)
-        except (TypeError, ValueError):
-            return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _log_summary_metrics(summary: dict[str, Any]) -> None:
-    metric_map = {
-        "throughput/request_throughput": ("request_throughput", "avg"),
-        "tokens/output_token_throughput": ("output_token_throughput", "avg"),
-        "tokens/total_token_throughput": ("total_token_throughput", "avg"),
-        "latency/request_latency_ms": ("request_latency", "avg"),
-        "latency/request_latency_p95_ms": ("request_latency", "p95"),
-        "ttft/time_to_first_token_ms": ("time_to_first_token", "avg"),
-        "ttft/time_to_first_token_p95_ms": ("time_to_first_token", "p95"),
-        "itl/inter_token_latency_ms": ("inter_token_latency", "avg"),
-        "itl/inter_token_latency_p95_ms": ("inter_token_latency", "p95"),
-    }
-    for mlflow_name, (summary_key, field_name) in metric_map.items():
-        value = _nested_metric_value(summary, summary_key, field_name)
-        if value is not None:
-            mlflow.log_metric(mlflow_name, value)
+    import mlflow
 
-    for counter_key in (
-        "request_count",
-        "error_request_count",
-        "total_output_tokens",
-        "total_token_throughput",
-    ):
-        value = _nested_metric_value(summary, counter_key)
-        if value is not None:
-            mlflow.log_metric(counter_key, value)
+    for key, value in aiperf_summary_metrics(summary).items():
+        mlflow.log_metric(key, value)
 
 
 def _log_artifacts(artifact_dir: Path) -> None:
+    import mlflow
+
     for child in sorted(artifact_dir.iterdir()):
         if child.is_dir():
             mlflow.log_artifacts(
@@ -338,6 +307,8 @@ def _validate_agentx_summary(summary: dict[str, Any], *, enable_mlflow: bool) ->
     valid = metadata.get("submission_valid")
     reasons = metadata.get("submission_invalid_reasons") or []
     if enable_mlflow:
+        import mlflow
+
         mlflow.set_tags(
             {
                 "agentx.submission_valid": str(valid).lower()
@@ -472,6 +443,8 @@ def run_benchmark(
     detail(f"MLflow: {'enabled' if enable_mlflow else 'disabled'}")
     try:
         if enable_mlflow:
+            import mlflow
+
             tracking_uri = mlflow_tracking_uri or os.environ.get("MLFLOW_TRACKING_URI")
             if not tracking_uri:
                 raise BenchmarkRunFailed(
@@ -572,6 +545,8 @@ def is_aiperf_artifacts_dir(path: Path) -> bool:
 def _resolve_artifact_file(
     artifact_uri: str, candidates: tuple[str, ...]
 ) -> str | None:
+    from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
+
     repo = get_artifact_repository(artifact_uri)
     for candidate in candidates:
         root = str(Path(candidate).parent).replace("\\", "/")
@@ -583,6 +558,8 @@ def _resolve_artifact_file(
 
 
 def _download_run_file(artifact_uri: str, artifact_path: str, cache_dir: Path) -> Path:
+    from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
+
     repo = get_artifact_repository(artifact_uri)
     downloaded = repo.download_artifacts(artifact_path, dst_path=str(cache_dir))
     return Path(downloaded)
@@ -701,7 +678,7 @@ def _load_aiperf_log_session_metrics(path: Path) -> dict[str, Any]:
     return session_metrics
 
 
-def _load_jsonl_analysis(path: Path) -> dict[str, Any]:
+def _load_jsonl_analysis(path: Path, *, partial: bool = False) -> dict[str, Any]:
     distributions: dict[str, list[float]] = {
         "request_latency": [],
         "time_to_first_token": [],
@@ -710,24 +687,38 @@ def _load_jsonl_analysis(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"distributions": distributions}
 
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
+    skipped = 0
+    with path.open("rb") as handle:
+        for line_number, line in enumerate(handle, 1):
             if not line.strip():
                 continue
-            payload = json.loads(line)
+            try:
+                payload = json.loads(line)
+                if not isinstance(payload, dict):
+                    raise ValueError("expected an object")
+            except ValueError as exc:
+                if not partial:
+                    raise ValidationError(
+                        f"Invalid record in {path.name} at line {line_number}: {exc}"
+                    ) from exc
+                skipped += 1
+                continue
             metrics = payload.get("metrics") or {}
             for name in list(distributions):
                 value = (metrics.get(name) or {}).get("value")
                 if isinstance(value, (int, float)):
                     distributions[name].append(float(value))
-    return {"distributions": distributions}
+    return {"distributions": distributions, "skipped": skipped}
 
 
 def _load_aiperf_session_analysis(
-    *, jsonl_path: Path | None = None, log_path: Path | None = None
+    *,
+    jsonl_path: Path | None = None,
+    log_path: Path | None = None,
+    partial: bool = False,
 ) -> dict[str, Any]:
     jsonl_analysis = (
-        _load_jsonl_analysis(jsonl_path)
+        _load_jsonl_analysis(jsonl_path, partial=partial)
         if jsonl_path is not None
         else {"distributions": {}}
     )
@@ -737,6 +728,7 @@ def _load_aiperf_session_analysis(
     return {
         "distributions": jsonl_analysis.get("distributions") or {},
         "session_metrics": session_metrics,
+        "skipped": jsonl_analysis.get("skipped", 0),
     }
 
 
@@ -1569,7 +1561,7 @@ def _build_header_figure(*, title: str, subtitle_lines: list[str]) -> go.Figure:
                 "yanchor": "middle",
                 "showarrow": False,
                 "align": "left",
-                "text": title,
+                "text": html.escape(title),
                 "font": {
                     "family": _TITLE_FONT,
                     "size": 28,
@@ -1610,7 +1602,7 @@ def _render_report_html(
         "<html>",
         "<head>",
         "<meta charset='utf-8'>",
-        f"<title>{title}</title>",
+        f"<title>{html.escape(title)}</title>",
         f"<script type='text/javascript'>{get_plotlyjs()}</script>",
         "<style>",
         _report_table_css(),
@@ -2438,11 +2430,23 @@ def generate_run_report(
     output_dir: Path | None,
     output_file: Path | None,
     metrics_yaml_path: Path | None = None,
+    benchmark_path: Path | None = None,
+    manifest: BundleManifest | None = None,
+    title: str | None = None,
 ) -> Path:
+    partial = manifest is not None and manifest.outcome in {"failed", "cancelled"}
+    notes = []
+    benchmark_path = benchmark_path or artifacts_dir
+    benchmark_dir = (
+        benchmark_path.parent if benchmark_path.is_file() else benchmark_path
+    )
     summary_path = next(
         (
             candidate
             for candidate in (
+                benchmark_path
+                if benchmark_path.is_file()
+                else benchmark_dir / "profile_export_aiperf.json",
                 artifacts_dir / "profile_export_aiperf.json",
                 artifacts_dir / "benchmark" / "profile_export_aiperf.json",
                 artifacts_dir / "results" / "profile_export_aiperf.json",
@@ -2451,12 +2455,22 @@ def generate_run_report(
         ),
         None,
     )
-    if summary_path is None:
-        raise ValidationError(f"could not find AIPerf summary under {artifacts_dir}")
+    try:
+        if summary_path is None:
+            raise ValidationError(
+                f"Could not find AIPerf summary under {artifacts_dir}"
+            )
+        summary = AIPERF_READER.read(summary_path)
+    except ValidationError as exc:
+        if not partial:
+            raise
+        notes.append(str(exc))
+        summary = {}
     jsonl_path = next(
         (
             candidate
             for candidate in (
+                benchmark_dir / "profile_export.jsonl",
                 artifacts_dir / "profile_export.jsonl",
                 artifacts_dir / "benchmark" / "profile_export.jsonl",
             )
@@ -2468,6 +2482,7 @@ def generate_run_report(
         (
             candidate
             for candidate in (
+                benchmark_dir / "logs" / "aiperf.log",
                 artifacts_dir / "benchmark" / "logs" / "aiperf.log",
                 artifacts_dir / "results" / "logs" / "aiperf.log",
                 artifacts_dir / "logs" / "aiperf.log",
@@ -2477,10 +2492,10 @@ def generate_run_report(
         ),
         None,
     )
-    summary = _load_json(summary_path)
     session_analysis = _load_aiperf_session_analysis(
         jsonl_path=jsonl_path,
         log_path=log_path,
+        partial=partial,
     )
     distributions = session_analysis["distributions"]
     session_metrics = session_analysis["session_metrics"]
@@ -2489,13 +2504,17 @@ def generate_run_report(
         panel
         for panel in build_run_metric_panels(
             metrics_yaml_path=report_metrics_yaml_path,
-            metrics_dir=find_metrics_artifacts_dir(artifacts_dir),
+            metrics_dir=(
+                artifacts_dir / manifest.evidence["metrics"]
+                if manifest and "metrics" in manifest.evidence
+                else find_metrics_artifacts_dir(artifacts_dir)
+            ),
         )
         if list(getattr(panel, "traces", []) or [])
     ]
 
-    figures = [_summary_table_figure(summary)]
-    for metric_name, title in (
+    figures = [_summary_table_figure(summary)] if summary else []
+    for metric_name, distribution_title in (
         ("time_to_first_token", "TTFT Distribution"),
         ("inter_token_latency", "ITL Distribution"),
         ("request_latency", "Request Latency Distribution"),
@@ -2513,7 +2532,7 @@ def generate_run_report(
             ]
         )
         figure.update_layout(
-            title=title,
+            title=distribution_title,
             width=_HEADER_WIDTH,
             height=460,
             paper_bgcolor=_COLORS["paper"],
@@ -2534,12 +2553,31 @@ def generate_run_report(
         output_file=output_file,
         default_dir=artifacts_dir / "reports",
     )
-    subtitle = [
-        f"Model: {summary.get('input_config', {}).get('model') or 'unknown'}",
-        f"Requests: {summary.get('request_count', 'unknown')}",
-    ]
+    model = (manifest.model if manifest else None) or _comparison_model_name(
+        [
+            {
+                "summary": summary,
+                "model": (summary.get("input_config") or {}).get("model"),
+            }
+        ]
+    )
+    subtitle = [f"Model: {html.escape(model)}"]
+    request_count = _nested_metric_value(summary, "request_count")
+    if request_count is not None:
+        subtitle.append(f"Requests: {request_count:g}")
+    if manifest and manifest.outcome:
+        subtitle.append(f"Run outcome: {html.escape(manifest.outcome)}")
+    if manifest and manifest.error_summary:
+        subtitle.append(html.escape(manifest.error_summary))
+    if session_analysis["skipped"]:
+        notes.append(
+            f"Skipped {session_analysis['skipped']} unreadable AIPerf request records."
+        )
+    subtitle.extend(html.escape(note) for note in notes)
+    if not figures and not metric_panels and not session_metrics:
+        subtitle.append("No benchmark or system measurements were available to plot.")
     _render_report_html(
-        title="BenchFlow AIPerf Run Report",
+        title=title or "BenchFlow AIPerf Run Report",
         subtitle_lines=subtitle,
         figures=figures,
         raw_sections=[

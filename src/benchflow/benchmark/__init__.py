@@ -4,19 +4,15 @@ import os
 from pathlib import Path
 from typing import Callable
 
-from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
-
-from ..mlflow_compat import create_mlflow_client, configure_mlflow_tracking
 from ..models import ResolvedRunPlan, ValidationError
-from . import aiperf as aiperf_backend
-from . import forge as forge_backend
-from . import guidellm as guidellm_backend
-from . import inference_perf as inference_perf_backend
 from .common import BenchmarkRunFailed, benchmark_version_from_plan
-from .run_report import generate_run_report as generate_guidellm_run_report
 
 
 def _list_run_artifact_paths(artifact_uri: str) -> set[str]:
+    from mlflow.store.artifact.artifact_repository_registry import (
+        get_artifact_repository,
+    )
+
     repo = get_artifact_repository(artifact_uri)
     pending = [""]
     discovered: set[str] = set()
@@ -36,6 +32,9 @@ def _detect_mlflow_report_tool(
     tracking_uri = mlflow_tracking_uri or os.environ.get("MLFLOW_TRACKING_URI")
     if not tracking_uri:
         return "guidellm"
+    from ..mlflow_compat import configure_mlflow_tracking, create_mlflow_client
+    from . import forge as forge_backend, inference_perf as inference_perf_backend
+
     configure_mlflow_tracking(tracking_uri)
     client = create_mlflow_client(tracking_uri)
     detected: set[str] = set()
@@ -81,6 +80,8 @@ def run_benchmark(
     on_measurement_start: Callable[[], None] | None = None,
 ) -> tuple[str, str, str]:
     if plan.benchmark.tool == "guidellm":
+        from . import guidellm as guidellm_backend
+
         return guidellm_backend.run_benchmark(
             plan=plan,
             target=target,
@@ -97,6 +98,8 @@ def run_benchmark(
             ),
         )
     if plan.benchmark.tool in {"aiperf", "agentx"}:
+        from . import aiperf as aiperf_backend
+
         return aiperf_backend.run_benchmark(
             plan=plan,
             target=target,
@@ -108,6 +111,8 @@ def run_benchmark(
             on_load_generator_launch=on_load_generator_launch,
         )
     if plan.benchmark.tool == "inference-perf":
+        from . import inference_perf as inference_perf_backend
+
         return inference_perf_backend.run_benchmark(
             plan=plan,
             target=target,
@@ -173,6 +178,8 @@ def generate_report(
             raise ValidationError(
                 "AIPerf comparison reports do not support --additional-csv"
             )
+        from . import aiperf as aiperf_backend
+
         return aiperf_backend.generate_report(
             mlflow_run_ids=mlflow_run_ids or [],
             mlflow_tracking_uri=mlflow_tracking_uri,
@@ -196,6 +203,8 @@ def generate_report(
                 "Forge comparison reports do not support --json-path; use "
                 "--mlflow-run-ids, --local-runs-dir, or both"
             )
+        from . import forge as forge_backend
+
         return forge_backend.generate_report(
             mlflow_run_ids=mlflow_run_ids or [],
             local_runs_dirs=local_runs_dirs or [],
@@ -217,6 +226,8 @@ def generate_report(
         raise ValidationError(
             "--forge-workload is only supported for Forge MLflow runs"
         )
+    from . import guidellm as guidellm_backend
+
     return guidellm_backend.generate_report(
         json_path=json_path,
         model=model,
@@ -249,18 +260,13 @@ def generate_run_report(
     columns: int = 3,
     metrics_yaml_path: Path | None = None,
 ) -> Path:
-    if aiperf_backend.is_aiperf_artifacts_dir(artifacts_dir):
-        return aiperf_backend.generate_run_report(
-            artifacts_dir=artifacts_dir,
-            output_dir=output_dir,
-            output_file=output_file,
-            metrics_yaml_path=metrics_yaml_path,
-        )
-    return generate_guidellm_run_report(
-        artifacts_dir=artifacts_dir,
-        output_dir=output_dir,
-        output_file=output_file,
-        columns=columns,
+    from ..reporting import report_run
+
+    output = output_file or (
+        (output_dir or artifacts_dir / "reports") / "full_run_artifacts_report.html"
+    )
+    return report_run(
+        artifacts_dir, output, columns=columns, metrics_yaml_path=metrics_yaml_path
     )
 
 

@@ -17,6 +17,7 @@ The implemented execution paths are `llm-d`, `rhoai`, and RHAIIS `raw-vllm`.
 - [Runtime Commands](#runtime-commands)
 - [Maintainer Image Releases](#maintainer-image-releases)
 - [Monitoring and Results](#monitoring-and-results)
+- [Standalone Results](#standalone-results)
 - [Local Metrics Viewer](#local-metrics-viewer)
 - [Comparison Reports](#comparison-reports)
 - [RHOAI Profiling](#rhoai-profiling)
@@ -1635,6 +1636,41 @@ RSS or working-set memory. Metrics profiles used for performance analysis must
 still query EPP CPU usage and working-set/RSS memory and should also query CPU
 throttling. Those Prometheus series are independent of pprof capture.
 
+## Standalone Results
+
+A bundle is a directory of saved evidence. `bundle.json` records the tool, paths to the files and any known run metadata. A collected BenchFlow directory with a recognizable benchmark or metrics archive can be used directly. To inspect what BenchFlow recognizes, run `bflow bundle validate ./run`.
+
+Use `bundle init` for raw output produced outside BenchFlow. Give it a new or empty destination. For a GuideLLM load sweep with separate files, give it the directory containing the files. AIPerf and AgentX accept a summary file or a directory containing `profile_export_aiperf.json`. Passing the directory also keeps request records, logs and other tool output.
+
+```bash
+bflow bundle init ./saved-guidellm --tool guidellm --version-label baseline -o ./baseline
+bflow bundle init ./saved-aiperf --tool aiperf --model Qwen/Qwen3-0.6B -o ./replay
+bflow report run ./baseline -o ./baseline.html
+bflow report run ./replay
+```
+
+The single-run report plots the available measurements. Hardware metadata is optional. Supply `--gpu-count`, or both `--tp` and `--replicas`, at import time for per-GPU plots. A failed or cancelled bundle can carry partial measurements, its outcome and an error summary. The default HTML destination is `reports/run.html` inside the bundle.
+
+Compare runs from the same benchmark tool and workload. GuideLLM, AIPerf and AgentX comparisons use the measured metric values at their recorded steps. Forge reads local artifact trees and accepts `--forge-workload` when you need to select a workload. Inference Perf results can be transferred and their collected Prometheus metrics plotted. Dedicated benchmark plots for Inference Perf are still pending.
+
+```bash
+bflow report compare ./baseline ./candidate -o ./comparison.html
+bflow report metrics ./baseline ./candidate -o ./prometheus.html
+```
+
+`report metrics` reads the saved `metrics/metrics_summary.json` and `metrics/raw/` from each directory. It can also be used with a single directory. It uses the recorded measurement window to align comparisons when each run has a start time.
+
+Set `MLFLOW_TRACKING_URI` or pass `--tracking-uri` to transfer a bundle. Publishing prints the run ID. It creates a local `publish.json` receipt before contacting MLflow. If a transfer is interrupted, rerun the same command against the same directory and experiment. The receipt allows publication to resume in the original MLflow run. The source files stay in the directory.
+
+```bash
+run_id=$(bflow mlflow publish ./baseline --experiment inference-benchmarks)
+bflow mlflow download "$run_id" -o ./recovered
+bflow bundle validate ./recovered
+bflow report run ./recovered
+```
+
+Download also accepts historical BenchFlow MLflow run IDs. It restores the available artifacts and writes the tracked metric values, steps and timestamps to `metadata/mlflow-metrics.json` when present. The destination must be new or empty.
+
 ## Local Metrics Viewer
 
 Use `bflow metrics serve` to inspect the stored Prometheus metrics for one
@@ -1692,7 +1728,7 @@ Notes:
 
 ## Benchmark Reports
 
-BenchFlow has two report commands:
+For local bundles, start with the [standalone results commands](#standalone-results). The existing plotting interfaces also accept inputs used by older workflows and MLflow-backed comparisons.
 
 - `bflow benchmark plot run`
 - `bflow benchmark plot comparison`

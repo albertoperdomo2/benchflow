@@ -1,6 +1,6 @@
 # BenchFlow Refactoring Architecture
 
-> **Status:** Agreed design, 2026-12-04. Implementation has not started.
+> **Status:** Implementation in progress on `refactor/modular-pipeline`. The branch includes the offline compatibility suite and standalone bundle, report and MLflow commands.
 > **Where:** all refactoring work happens on a dedicated branch in its own git worktree. Breaking CLI changes are allowed.
 
 This version replaces the earlier draft and its appended architecture review. Where the two disagreed, the review's position was kept; its evidence and acceptance checks are carried into [the delivery plan](#13-delivery-plan) and [Appendix A](#appendix-a-compatibility-baseline).
@@ -46,7 +46,7 @@ This version replaces the earlier draft and its appended architecture review. Wh
 
 ---
 
-## 3. What blocks standalone steps today
+## 3. Couplings identified before implementation
 
 These couplings, more than missing base classes, are what stop steps from running on their own.
 
@@ -472,6 +472,14 @@ Profiles, Tekton tasks and pipelines, and bootstrap manifests ship in the packag
 
 ## 13. Delivery plan
 
+### Implemented on the refactor branch
+
+- The compatibility fixture records each experiment's rendered children, serialized RunPlans and matrix supervisor, or its expected validation error. Task binding tests cover the corrected `verify_completions` switch. Import checks cover the package boundaries. [Compatibility tests](../tests/test_experiment_compatibility.py)
+- Local files can now move through raw import, single-run or comparison reporting, MLflow publication and download. A metrics archive can be plotted directly. Publication has offline tests for interrupted uploads and lost run-creation responses. [Standalone results guide](ADVANCED.md#standalone-results)
+- Pipeline runs still use the existing benchmark, upload and finalization tasks. Moving their MLflow writes to a single finalizer and capturing Grafana context during collection belong to slice 2. Standalone publication uses Grafana metadata already present in the bundle. Deployment reservations, platform lifecycle extraction and bootstrap roles follow in later slices.
+
+### Sequence
+
 **Before the worktree (on `main`):**
 
 - **Commit the baseline inputs.** Choose the base commit and commit only the uncommitted inputs needed to reproduce the compatibility baseline in [Appendix A](#appendix-a-compatibility-baseline): the profiles, the experiments, and the in-progress source and test changes they depend on.
@@ -530,7 +538,7 @@ Recorded 2026-12-04 by an offline check of the working tree, including uncommitt
 - Two experiments reference the missing `rhoai-cpu-kv-offload-24g` profile ([example](../experiments/rhoai/offloading/cpu-offloading-qwen3-32b.yaml#L11)).
 - Three LMCache experiments require a user-supplied runtime image ([requirement](lmcache.md#L144)).
 
-The slice 0 snapshot starts from this baseline. Expected changes are recorded in the slice that causes them.
+At the implementation baseline, two additional Mooncake experiment files contributed four child runs. A clean checkout contains 119 experiment files, with 114 resolving to 754 child PipelineRuns. The snapshot also checks two ignored experimental inputs when present. With both, it covers 121 files, 116 successful resolutions, 756 child runs and 83 matrix supervisors. The same five expected validation errors are checked by message. [Compatibility fixture](../tests/fixtures/pipelinerun-compatibility.json)
 
 **llm-d v0.9.0 cutoff impact (slice 3):** 24 resolved RunPlans in 10 experiment files use llm-d profiles below v0.9.0. This was counted on 2026-12-04 by resolving every experiment against the working-tree profiles; 5 experiments don't resolve, as above.
 

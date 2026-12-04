@@ -8,6 +8,7 @@ from .cluster import CommandError
 from .commands.experiment import experiment_group
 from .commands.image import image_group
 from .commands.profiles import profiles_group
+from .commands.results import bundle_group, mlflow_download, mlflow_publish, report_group
 from .commands.run_plan import run_plan_group
 from .commands.skill import skill_group
 from .commands.runtime import (
@@ -74,8 +75,12 @@ cli.add_command(deploy_group)
 cli.add_command(undeploy_group)
 cli.add_command(wait_group)
 cli.add_command(benchmark_group)
+cli.add_command(bundle_group)
+cli.add_command(report_group)
 cli.add_command(artifacts_group)
 cli.add_command(metrics_group)
+mlflow_group.add_command(mlflow_publish)
+mlflow_group.add_command(mlflow_download)
 cli.add_command(mlflow_group)
 cli.add_command(task_group)
 cli.add_command(watch_command)

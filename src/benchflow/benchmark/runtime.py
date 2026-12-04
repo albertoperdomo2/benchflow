@@ -1,6 +1,5 @@
 import json
 import logging
-import math
 import subprocess
 import sys
 import shutil
@@ -14,6 +13,12 @@ import click
 import mlflow
 from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
 
+from ..benchmarks.comparability import _extract_data_profile_params, validate_runs_compatibility
+from ..benchmarks.readers.guidellm import (
+    _extract_guidellm_load_step,
+    _metrics_for_mlflow,
+    extract_metrics_from_benchmark,
+)
 from ..mlflow_compat import configure_mlflow_tracking, create_mlflow_client
 from ..ui import configure_logging, emit
 from .comparison_metrics import build_comparison_metric_panels
@@ -39,91 +44,10 @@ log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
 configure_logging(log_level)
 logger = logging.getLogger(__name__)
 
-_MLFLOW_METRIC_SECTIONS: dict[str, set[str]] = {
-    "requests": {
-        "total_requests",
-        "successful_requests",
-        "failed_requests",
-        "error_rate",
-        "request_concurrency_mean",
-    },
-    "throughput": {
-        "throughput_requests_per_sec",
-        "throughput_output_tokens_per_sec",
-        "total_tokens_per_second",
-        "total_input_tokens",
-        "total_output_tokens",
-        "total_tokens",
-    },
-    "e2e_latency": {
-        "latency_mean_sec",
-        "latency_median_sec",
-        "latency_p50_sec",
-        "latency_p90_sec",
-        "latency_p95_sec",
-        "latency_p99_sec",
-    },
-    "ttft": {
-        "ttft_mean_ms",
-        "ttft_median_ms",
-        "ttft_p95_ms",
-        "ttft_p99_ms",
-    },
-    "tpot": {
-        "tpot_mean_ms",
-        "tpot_median_ms",
-        "tpot_p95_ms",
-        "tpot_p99_ms",
-    },
-    "itl": {
-        "itl_mean_ms",
-        "itl_median_ms",
-        "itl_p95_ms",
-        "itl_p99_ms",
-    },
-}
-
-DATA_PROFILE_PARAMS = {
-    "prompt_tokens",
-    "prompt_tokens_stdev",
-    "prompt_tokens_min",
-    "prompt_tokens_max",
-    "output_tokens",
-    "output_tokens_stdev",
-    "output_tokens_min",
-    "output_tokens_max",
-    "turns",
-    "prefix_tokens",
-    "prefix_count",
-    "prefix_buckets",
-}
-
-
-def _is_data_profile_param(key: str, value: Any) -> bool:
-    if value is None:
-        return False
-    # Pre-warmup is an execution phase used to populate caches; it does not
-    # define the benchmark workload shape being compared.
-    if key.startswith("pre_warmup_"):
-        return False
-    return key in DATA_PROFILE_PARAMS
-
-
 class BenchmarkExecutionError(RuntimeError):
     def __init__(self, message: str, *, run_id: str = "") -> None:
         super().__init__(message)
         self.run_id = run_id
-
-
-def _mlflow_metric_name(metric_name: str) -> str:
-    for section, names in _MLFLOW_METRIC_SECTIONS.items():
-        if metric_name in names:
-            return f"{section}/{metric_name}"
-    return metric_name
-
-
-def _metrics_for_mlflow(metrics: dict[str, Any]) -> dict[str, Any]:
-    return {_mlflow_metric_name(key): value for key, value in metrics.items()}
 
 
 def _stringify_data_profile_value(value: Any) -> Any:
@@ -451,88 +375,10 @@ def _resolve_report_output_path(
     return str(resolved)
 
 
-def _get_nested(d: Dict[str, Any], *keys: str, default: Any = None) -> Any:
-    """Safely get a nested value from a dictionary."""
-    for key in keys:
-        if not isinstance(d, dict):
-            return default
-        d = d.get(key, default)
-    return d
-
-
-def _sequence_value(value: Any, index: int) -> Any:
-    if isinstance(value, list):
-        if index < len(value):
-            return value[index]
-        return value[0] if value else None
-    return value
-
-
 def _join_optional_ints(values: list[int] | None) -> str | None:
     if not values:
         return None
     return ",".join(str(value) for value in values)
-
-
-def _mlflow_step_from_value(value: Any) -> int | None:
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return None
-
-    if not math.isfinite(numeric) or numeric < 0:
-        return None
-
-    if numeric.is_integer():
-        return int(numeric)
-
-    rounded = max(1, int(math.ceil(numeric)))
-    logger.warning(
-        "MLflow metric steps must be integers; rounded load value %s to step %s",
-        value,
-        rounded,
-    )
-    return rounded
-
-
-def _extract_guidellm_load_step(
-    benchmark: Dict[str, Any],
-    benchmark_index: int,
-    *,
-    rate_type: str,
-) -> tuple[int, str, Any] | None:
-    config = benchmark.get("config") or {}
-    args = benchmark.get("args") or {}
-    strategy = (
-        config.get("strategy")
-        or _get_nested(benchmark, "scheduler", "strategy")
-        or args.get("strategy")
-        or {}
-    )
-    profile = config.get("profile") or args.get("profile") or {}
-
-    if rate_type == "concurrent":
-        field_order = ("streams", "rate", "max_concurrency")
-    elif rate_type == "throughput":
-        field_order = ("max_concurrency", "streams", "rate")
-    else:
-        field_order = ("rate", "streams", "max_concurrency")
-
-    field_labels = {
-        "streams": "concurrency",
-        "rate": "request_rate",
-        "max_concurrency": "max_concurrency",
-    }
-
-    for field_name in field_order:
-        value = strategy.get(field_name) if isinstance(strategy, dict) else None
-        if value is None and isinstance(profile, dict):
-            value = _sequence_value(profile.get(field_name), benchmark_index)
-        step = _mlflow_step_from_value(value)
-        if step is not None:
-            return step, field_labels[field_name], value
-
-    return None
 
 
 def parse_multiturn_expression(expression: str, concurrency: int) -> str:
@@ -718,49 +564,6 @@ def _guidellm_args_for_load(
     return iteration_args
 
 
-def _coerce_profile_value(raw: Any) -> Any:
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        if not cleaned:
-            return cleaned
-        try:
-            return int(cleaned)
-        except ValueError:
-            try:
-                return float(cleaned)
-            except ValueError:
-                return cleaned
-    return raw
-
-
-def _extract_data_profile_params(params: dict[str, Any]) -> dict[str, Any]:
-    preferred_order = [
-        "prompt_tokens",
-        "prompt_tokens_stdev",
-        "prompt_tokens_min",
-        "prompt_tokens_max",
-        "output_tokens",
-        "output_tokens_stdev",
-        "output_tokens_min",
-        "output_tokens_max",
-        "turns",
-        "prefix_tokens",
-        "prefix_count",
-    ]
-    extracted = {
-        key: _coerce_profile_value(value)
-        for key, value in params.items()
-        if _is_data_profile_param(key, value)
-    }
-    ordered: dict[str, Any] = {}
-    for key in preferred_order:
-        if key in extracted:
-            ordered[key] = extracted.pop(key)
-    for key in sorted(extracted):
-        ordered[key] = extracted[key]
-    return ordered
-
-
 def _has_multiturn_expression(value: Any) -> bool:
     if value is None:
         return False
@@ -773,146 +576,6 @@ def _has_multiturn_expression(value: Any) -> bool:
 
 def _multiturn_mode_enabled(benchmark_args: dict[str, Any]) -> bool:
     return _has_multiturn_expression(benchmark_args)
-
-
-def extract_metrics_from_benchmark(benchmark: Dict[str, Any]) -> Dict[str, Any]:
-    metrics = {}
-    try:
-        all_metrics = benchmark.get("metrics", {})
-        scheduler_metrics = benchmark.get("scheduler_metrics", {})
-        run_stats = benchmark.get("run_stats", {})
-
-        # Fallback from scheduler_metrics to run_stats for older versions
-        requests_made = scheduler_metrics.get("requests_made", {}) or run_stats.get(
-            "requests_made", {}
-        )
-
-        metric_map = {
-            "total_requests": requests_made.get("total"),
-            "successful_requests": requests_made.get("successful"),
-            "failed_requests": requests_made.get("errored"),
-            "throughput_requests_per_sec": _get_nested(
-                all_metrics, "requests_per_second", "total", "mean"
-            ),
-            "total_tokens_per_second": _get_nested(
-                all_metrics, "tokens_per_second", "total", "mean"
-            ),
-            "throughput_output_tokens_per_sec": _get_nested(
-                all_metrics, "output_tokens_per_second", "total", "mean"
-            ),
-            "request_concurrency_mean": _get_nested(
-                all_metrics, "request_concurrency", "total", "mean"
-            ),
-            "latency_mean_sec": _get_nested(
-                all_metrics, "request_latency", "total", "mean"
-            ),
-            "latency_median_sec": _get_nested(
-                all_metrics, "request_latency", "total", "median"
-            ),
-            "latency_p50_sec": _get_nested(
-                all_metrics, "request_latency", "total", "percentiles", "p50"
-            ),
-            "latency_p90_sec": _get_nested(
-                all_metrics, "request_latency", "total", "percentiles", "p90"
-            ),
-            "latency_p95_sec": _get_nested(
-                all_metrics, "request_latency", "total", "percentiles", "p95"
-            ),
-            "latency_p99_sec": _get_nested(
-                all_metrics, "request_latency", "total", "percentiles", "p99"
-            ),
-            "ttft_mean_ms": _get_nested(
-                all_metrics, "time_to_first_token_ms", "total", "mean"
-            ),
-            "ttft_median_ms": _get_nested(
-                all_metrics, "time_to_first_token_ms", "total", "median"
-            ),
-            "ttft_p95_ms": _get_nested(
-                all_metrics,
-                "time_to_first_token_ms",
-                "total",
-                "percentiles",
-                "p95",
-            ),
-            "ttft_p99_ms": _get_nested(
-                all_metrics,
-                "time_to_first_token_ms",
-                "total",
-                "percentiles",
-                "p99",
-            ),
-            "itl_mean_ms": _get_nested(
-                all_metrics, "inter_token_latency_ms", "total", "mean"
-            ),
-            "itl_median_ms": _get_nested(
-                all_metrics, "inter_token_latency_ms", "total", "median"
-            ),
-            "itl_p95_ms": _get_nested(
-                all_metrics,
-                "inter_token_latency_ms",
-                "total",
-                "percentiles",
-                "p95",
-            ),
-            "itl_p99_ms": _get_nested(
-                all_metrics,
-                "inter_token_latency_ms",
-                "total",
-                "percentiles",
-                "p99",
-            ),
-            "tpot_mean_ms": _get_nested(
-                all_metrics, "time_per_output_token_ms", "total", "mean"
-            ),
-            "tpot_median_ms": _get_nested(
-                all_metrics, "time_per_output_token_ms", "total", "median"
-            ),
-            "tpot_p95_ms": _get_nested(
-                all_metrics,
-                "time_per_output_token_ms",
-                "total",
-                "percentiles",
-                "p95",
-            ),
-            "tpot_p99_ms": _get_nested(
-                all_metrics,
-                "time_per_output_token_ms",
-                "total",
-                "percentiles",
-                "p99",
-            ),
-            "total_input_tokens": _get_nested(
-                all_metrics, "prompt_token_count", "total", "total_sum"
-            ),
-            "total_output_tokens": _get_nested(
-                all_metrics, "output_token_count", "total", "total_sum"
-            ),
-        }
-
-        # Add only non-None metrics
-        metrics = {k: v for k, v in metric_map.items() if v is not None}
-
-        # Calculated metrics
-        if metrics.get("total_requests", 0) > 0 and "failed_requests" in metrics:
-            metrics["error_rate"] = (
-                metrics["failed_requests"] / metrics["total_requests"]
-            )
-        elif "total_requests" in metrics:
-            metrics["error_rate"] = 0.0
-
-        total_input = metrics.get("total_input_tokens", 0)
-        total_output = metrics.get("total_output_tokens", 0)
-        if total_input > 0 or total_output > 0:
-            metrics["total_tokens"] = total_input + total_output
-
-        logger.info(f"Extracted {len(metrics)} metrics from benchmark object")
-        return metrics
-
-    except Exception as e:
-        logger.error(
-            f"Error extracting metrics from benchmark object: {e}", exc_info=True
-        )
-        return {}
 
 
 def run_guidellm_cli(
@@ -1897,78 +1560,6 @@ def fetch_mlflow_runs(run_ids: list, mlflow_tracking_uri: str = None) -> list:
     return runs_data
 
 
-def validate_runs_compatibility(runs_data: list) -> tuple:
-    """
-    Validate that runs have compatible configurations for plotting.
-
-    Args:
-        runs_data: List of run data dictionaries
-
-    Returns:
-        Tuple of (model, data_profile) if compatible
-
-    Raises:
-        ValueError if runs are incompatible
-    """
-    if not runs_data:
-        raise ValueError("No runs provided for validation")
-
-    # Extract model and data profile from first run
-    first_run = runs_data[0]
-    model = first_run["params"].get("model")
-
-    first_profile = _extract_data_profile_params(first_run["params"])
-    rate_configs = [first_run["params"].get("rates")]
-
-    # Validate all runs have same configuration
-    for run_data in runs_data[1:]:
-        params = run_data["params"]
-
-        if params.get("model") != model:
-            raise ValueError(
-                f"Model mismatch: {params.get('model')} != {model}. "
-                f"All runs must use the same model."
-            )
-
-        rate_configs.append(params.get("rates"))
-
-        current_profile = _extract_data_profile_params(params)
-        if current_profile != first_profile:
-            all_keys = sorted(set(first_profile) | set(current_profile))
-            mismatch_parts = [
-                f"{key}={current_profile.get(key)} != {first_profile.get(key)}"
-                for key in all_keys
-                if current_profile.get(key) != first_profile.get(key)
-            ]
-            raise ValueError(
-                "Data profile mismatch: "
-                + "; ".join(mismatch_parts)
-                + ". All runs must use the same data profile."
-            )
-
-    profile_parts = [
-        f"{param}={value}"
-        for param, value in first_profile.items()
-        if value is not None
-    ]
-
-    data_profile = ",".join(profile_parts) if profile_parts else None
-
-    logger.info("All runs validated successfully:")
-    logger.info(f"  Model: {model}")
-    unique_rate_configs = {str(value) for value in rate_configs}
-    if len(unique_rate_configs) == 1:
-        logger.info(f"  Rate: {rate_configs[0]}")
-    else:
-        logger.info(
-            "  Rate: mixed configurations; comparison report will use each "
-            "benchmark row's own load-axis value"
-        )
-    logger.info(f"  Data profile: {data_profile}")
-
-    return model, data_profile
-
-
 def _filter_rows_for_workload(
     dataframe: Any,
     workload_data_profile: dict[str, Any],
@@ -2048,6 +1639,7 @@ def generate_plot_only_report(
     metrics_yaml_path: str | None = None,
     workload_data_profile: dict[str, Any] | None = None,
     force: bool = False,
+    include_historical_csv: bool = True,
 ) -> str:
     """
     Generate HTML report from existing MLflow runs without running benchmarks.
@@ -2144,10 +1736,6 @@ def generate_plot_only_report(
         "S3_KEY", "main/llmd-dashboard/llmd-dashboard.csv"
     )  # Primary key (legacy env var, not used when downloading both)
 
-    # Download and merge consolidated CSVs from S3
-    logger.info(
-        "Downloading consolidated CSVs from S3 (llmd-dashboard + rhaiis-dashboard)"
-    )
     from .processor import BenchmarkProcessor
     import pandas as pd
 
@@ -2166,8 +1754,7 @@ def generate_plot_only_report(
         repeat_section_legends=repeat_section_legends,
         include_total_throughput=include_total_throughput,
     )
-    consolidated_df = temp_processor.download_s3_csv()
-    logger.info(f"Downloaded consolidated CSV with {len(consolidated_df)} rows")
+    consolidated_df = temp_processor.download_s3_csv() if include_historical_csv else pd.DataFrame()
 
     # Mark CSV data with source column for filtering logic
     if not consolidated_df.empty:

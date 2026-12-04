@@ -1,0 +1,18 @@
+"""JSON object validation shared by on-disk bundle and benchmark readers."""
+
+import json
+from pathlib import Path
+
+from .contracts import ValidationError
+
+
+def read_object(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValidationError(f"Invalid JSON in {path}: {exc}") from exc
+    except OSError as exc:
+        raise ValidationError(f"Cannot read JSON from {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValidationError(f"Expected a JSON object in {path}")
+    return data

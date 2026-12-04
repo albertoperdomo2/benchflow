@@ -112,6 +112,26 @@ For the full command surface, RunPlan PipelineRun flow, matrix execution, and lo
 
 The llm-d precise-prefix vLLM recipe renders prompts on ready model-server endpoints when the guide has no root-level `render/` overlay. Older guides retain their dedicated render service. Profile-owned EPP configurations keep their explicit rendering settings.
 
+## Work with local results
+
+Turn a saved GuideLLM run into a portable directory and plot it on your laptop. These commands work without a cluster or MLflow configuration.
+
+```bash
+bflow bundle init ./benchmarks.json --tool guidellm -o ./my-run
+bflow report run ./my-run
+```
+
+Open `my-run/reports/run.html`. To share the run or recover it on another machine, point MLflow at your tracking store. The example uses a local SQLite database.
+
+```bash
+export MLFLOW_TRACKING_URI="sqlite:///$(pwd)/tracking.db"
+run_id=$(bflow mlflow publish ./my-run --experiment local-benchmarks)
+bflow mlflow download "$run_id" -o ./recovered
+bflow report run ./recovered -o ./recovered.html
+```
+
+The same commands work with existing BenchFlow result directories. For AIPerf and AgentX imports, comparisons and archived Prometheus plots, see the [standalone results guide](docs/ADVANCED.md#standalone-results).
+
 ## Known Limitations
 
 - The current AIPerf support is intentionally narrow: the explicit `aiperf-mooncake-trace`, `aiperf-mooncake-toolagent-trace`, and `aiperf-weka-trace` benchmark profiles for existing chat-style endpoints. It is not generic AIPerf support.

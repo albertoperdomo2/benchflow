@@ -13,55 +13,22 @@ import mlflow
 from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
 
 from .cluster import require_any_command, run_command
+from .mlflow.artifacts import (
+    MLFLOW_UPLOAD_ATTEMPTS,
+    _benchmark_workspace_artifact_root,
+    _configure_resilient_artifact_uploads,
+    _run_artifact_sizes,
+    _upload_artifact_with_recovery,
+    is_transient_mlflow_error,
+)
 from .mlflow_compat import create_mlflow_client, configure_mlflow_tracking
 from .models import ResolvedRunPlan
 from .remote_jobs import copy_remote_results_directory, delete_remote_results_directory
 from .reports import generate_post_run_reports
 from .ui import detail, step, success, warning
 
-MLFLOW_MULTIPART_MINIMUM_FILE_SIZE = 64 * 1024 * 1024
-MLFLOW_MULTIPART_CHUNK_SIZE = 64 * 1024 * 1024
-MLFLOW_UPLOAD_ATTEMPTS = 3
-
-_TRANSIENT_MLFLOW_ERROR_MARKERS = (
-    "connection aborted",
-    "connection refused",
-    "connection reset",
-    "gateway timeout",
-    "max retries exceeded",
-    "read timed out",
-    "remote end closed connection",
-    "responseerror",
-    "service unavailable",
-    "temporarily unavailable",
-    "timeout",
-    "too many 429",
-    "too many 500",
-    "too many 502",
-    "too many 503",
-    "too many 504",
-)
-
-
 class ArtifactUploadFailed(RuntimeError):
     pass
-
-
-def _configure_resilient_artifact_uploads() -> None:
-    os.environ.setdefault("MLFLOW_ENABLE_PROXY_MULTIPART_UPLOAD", "true")
-    os.environ.setdefault(
-        "MLFLOW_MULTIPART_UPLOAD_MINIMUM_FILE_SIZE",
-        str(MLFLOW_MULTIPART_MINIMUM_FILE_SIZE),
-    )
-    os.environ.setdefault(
-        "MLFLOW_MULTIPART_UPLOAD_CHUNK_SIZE", str(MLFLOW_MULTIPART_CHUNK_SIZE)
-    )
-    os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "600")
-
-
-def is_transient_mlflow_error(exc: BaseException) -> bool:
-    message = str(exc).strip().lower()
-    return any(marker in message for marker in _TRANSIENT_MLFLOW_ERROR_MARKERS)
 
 
 def _retry_mlflow_write(operation: Callable[[], None], *, description: str) -> None:
@@ -438,28 +405,6 @@ def _list_run_artifact_paths(
     return discovered
 
 
-def _benchmark_workspace_artifact_root(relative_path: Path) -> str:
-    if relative_path.parts and relative_path.parts[0] == "replay":
-        # Keep the manifest, request bodies and audits together for verification.
-        return ""
-    if relative_path.parts and relative_path.parts[0] in {
-        "pprof",
-        "diagnostics",
-        "profiling",
-    }:
-        # Keep capture metadata, logs and event streams together instead of
-        # splitting one diagnostic capture across artifact roots by extension.
-        return "benchmark"
-    suffix = relative_path.suffix.lower()
-    if suffix == ".log":
-        return "logs"
-    if suffix in {".html", ".htm"}:
-        return "reports"
-    if suffix in {".json", ".csv"}:
-        return "results"
-    return "benchmark"
-
-
 def _upload_missing_benchmark_artifacts(
     *,
     client,
@@ -556,73 +501,6 @@ def _artifact_candidates(
             remote_dir = ""
         candidates.append((file_path, remote_dir, remote_path))
     return candidates
-
-
-def _run_artifact_sizes(client, mlflow_run_id: str) -> dict[str, int]:
-    pending = [""]
-    discovered: dict[str, int] = {}
-    while pending:
-        current_path = pending.pop()
-        for entry in client.list_artifacts(mlflow_run_id, current_path):
-            if entry.is_dir:
-                pending.append(entry.path)
-            else:
-                discovered[entry.path] = int(entry.file_size or 0)
-    return discovered
-
-
-def _committed_artifact_size(
-    client,
-    *,
-    mlflow_run_id: str,
-    remote_path: str,
-) -> int | None:
-    parent = str(Path(remote_path).parent.as_posix())
-    if parent == ".":
-        parent = ""
-    for entry in client.list_artifacts(mlflow_run_id, parent):
-        if not entry.is_dir and entry.path == remote_path:
-            return int(entry.file_size or 0)
-    return None
-
-
-def _upload_artifact_with_recovery(
-    client,
-    *,
-    mlflow_run_id: str,
-    file_path: Path,
-    artifact_dir: str,
-    remote_path: str,
-) -> None:
-    expected_size = file_path.stat().st_size
-    for attempt in range(1, MLFLOW_UPLOAD_ATTEMPTS + 1):
-        try:
-            client.log_artifact(
-                mlflow_run_id,
-                str(file_path),
-                artifact_path=artifact_dir or None,
-            )
-            return
-        except Exception as exc:  # noqa: BLE001
-            try:
-                committed_size = _committed_artifact_size(
-                    client,
-                    mlflow_run_id=mlflow_run_id,
-                    remote_path=remote_path,
-                )
-            except Exception:  # noqa: BLE001
-                committed_size = None
-            if committed_size == expected_size:
-                detail(f"MLflow committed {remote_path} despite an ambiguous response")
-                return
-            if not is_transient_mlflow_error(exc) or attempt >= MLFLOW_UPLOAD_ATTEMPTS:
-                raise
-            delay = 30 * attempt
-            warning(
-                f"Transient MLflow error uploading {remote_path}; "
-                f"retrying in {delay}s: {exc}"
-            )
-            time.sleep(delay)
 
 
 def upload_artifact_directory_to_mlflow(

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import tempfile
+from functools import cached_property
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
@@ -633,10 +634,7 @@ class BenchmarkProcessor:
 
         self.compare_versions = compare_versions
 
-        session = (
-            boto3.Session(profile_name=aws_profile) if aws_profile else boto3.Session()
-        )
-        self.s3_client = session.client("s3")
+        self.aws_profile = aws_profile
 
         self.consolidated_df: Optional[pd.DataFrame] = None
         self.new_data_df: Optional[pd.DataFrame] = None
@@ -662,6 +660,10 @@ class BenchmarkProcessor:
             benchmarks[0], "request_loader", "data"
         ) or _get_nested(benchmarks[0], "config", "requests", "data")
         return _parse_request_profile(requests_data)
+
+    @cached_property
+    def s3_client(self):
+        return boto3.Session(profile_name=self.aws_profile).client("s3")
 
     def download_s3_csv(self) -> pd.DataFrame:
         """

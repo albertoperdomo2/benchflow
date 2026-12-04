@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+REPORT_COLORS = {
+    "blue": "#3274A1",
+    "orange": "#E1812C",
+    "green": "#7CB57C",
+    "red": "#D95F5F",
+    "purple": "#9E67AB",
+    "brown": "#B8704F",
+    "pink": "#E89CAE",
+    "gray": "#7C7C7C",
+}
+
 REPORT_COLOR_PALETTE = (
-    "#3274A1",
-    "#E1812C",
-    "#7CB57C",
-    "#D95F5F",
-    "#9E67AB",
-    "#B8704F",
-    "#E89CAE",
-    "#7C7C7C",
+    *REPORT_COLORS.values(),
     "#1F77B4",
     "#FF7F0E",
     "#2CA02C",

@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
 
 from ..contracts import ValidationError
 
@@ -405,6 +404,8 @@ def _download_metrics_artifacts(run_data: dict[str, Any]) -> Path | None:
     cache_root.mkdir(parents=True, exist_ok=True)
     if metrics_dir.exists():
         shutil.rmtree(metrics_dir)
+    from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
+
     repo = get_artifact_repository(artifact_uri)
     try:
         downloaded_path = Path(
