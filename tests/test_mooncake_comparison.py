@@ -81,16 +81,22 @@ def test_nvme_arms_match_controls_and_deploy_the_storage_path(nvme_cohort):
     ]
     rendered = render_rhoai_manifest(mooncake)
     pod = rendered["spec"]["template"]
+    assert pod["runtimeClassName"] == "nvidia-legacy"
     store = next(c for c in pod["containers"] if c["name"] == "mooncake-store")
     assert store["resources"] == {
         "requests": {"cpu": "8", "memory": f"{gib + 32}Gi"},
         "limits": {"memory": f"{gib + 64}Gi"},
     }
     env = {e["name"]: e.get("value") for e in store["env"]}
+    assert env["NVIDIA_VISIBLE_DEVICES"] == "none"
+    assert env["NVIDIA_DRIVER_CAPABILITIES"] == "compute,utility"
+    assert "nvidia.com/gpu" not in store["resources"]["requests"]
+    assert "nvidia.com/gpu" not in store["resources"]["limits"]
     assert env["MOONCAKE_GLOBAL_SEGMENT_SIZE"] == f"{gib}GB"
     assert env["MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES"] == str(4 * 1024**4)
     assert "--device_names=" in store["args"][0]
     assert mooncake.deployment.release_name in store["args"][0]
+    assert "runtimeClassName" not in render_rhoai_manifest(native)["spec"]["template"]
     model = next(c for c in pod["containers"] if c["name"] != "mooncake-store")
     assert any(e["name"] == "MOONCAKE_PREFERRED_SEGMENT" for e in model["env"])
     support = render_rhoai_mooncake_manifests(mooncake)
@@ -251,6 +257,7 @@ def test_hbm_baseline_has_no_external_cache_in_rendered_deployment(cohort):
     assert "mooncake_store" not in baseline.deployment.options
     assert render_rhoai_mooncake_manifests(baseline) == []
     pod = render_rhoai_manifest(baseline)["spec"]["template"]
+    assert "runtimeClassName" not in pod
     assert len(pod["containers"]) == 1
     assert not any(
         env["name"] == "MOONCAKE_CONFIG_PATH"
@@ -322,6 +329,7 @@ def test_master_placement_and_metrics_are_scoped_and_cleanup_removes_them(
     }
     assert _connector(mooncake)["kv_connector"] == "MooncakeStoreConnector"
     manifest = render_rhoai_manifest(mooncake)
+    assert "runtimeClassName" not in manifest["spec"]["template"]
     assert manifest["spec"]["template"]["nodeSelector"] == pod["nodeSelector"]
     assert manifest["spec"]["template"]["containers"][0]["resources"]["limits"][
         "nvidia.com/gpu"

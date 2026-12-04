@@ -100,6 +100,28 @@ paths at runtime instead of assuming a Python version. Prepared NVMe mounts and
 working RDMA remain infrastructure prerequisites for the corresponding profiles.
 There is no managed Mooncake deployment path for `rhaiis` or llm-d yet.
 
+## NVIDIA runtime for the NVMe store
+
+Standalone NVMe deployments reuse the CUDA-enabled serving image for the
+`mooncake-store` sidecar. Even in TCP mode its native client links to
+`libcuda.so.1`. BenchFlow selects the `nvidia-legacy` RuntimeClass for these model
+pods and sets `NVIDIA_VISIBLE_DEVICES=none` and
+`NVIDIA_DRIVER_CAPABILITIES=compute,utility` on the store sidecar. This injects
+the node's real driver libraries without exposing GPU devices to the store or
+requesting additional GPUs. Model GPU requests and limits stay unchanged.
+
+The GPU Operator/toolkit must provide the `nvidia-legacy` RuntimeClass. The
+generic `nvidia` class can select CDI mode, where `none` is interpreted as an
+unresolved CDI device; it is not interchangeable for this driver-only path.
+See [NVIDIA's runtime environment-variable documentation](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html).
+
+Embedded CPU offloading runs Mooncake inside the GPU-enabled vLLM container and
+does not add this sidecar or change its RuntimeClass. The separate Mooncake
+master's runtime is unchanged. An updated BenchFlow control image is required
+for the NVMe deployment fix; the existing vLLM + Mooncake serving image can be
+reused. Qualify store startup and a write/read cycle before a full matrix; these
+checks alone do not demonstrate physical NVMe cache reuse.
+
 ## Configure the KV read lease
 
 RHOAI Mooncake deployment profiles can set an optional master lease duration for
