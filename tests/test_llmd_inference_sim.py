@@ -37,10 +37,7 @@ def test_simulator_selects_released_cpu_overlay(tmp_path, nested):
     overlay = backend / "base" if nested else backend
     overlay.mkdir(parents=True)
     (overlay / "patch-vllm.yaml").write_text("kind: Deployment\n")
-    assert (
-        _llmd_recipe_modelserver_overlay_dir(tmp_path, plan)
-        == overlay
-    )
+    assert _llmd_recipe_modelserver_overlay_dir(tmp_path, plan) == overlay
 
 
 def _simulator_tracing_plan(tmp_path: Path):

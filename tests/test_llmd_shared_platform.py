@@ -38,9 +38,13 @@ def shared_cluster(monkeypatch):
         platform, "platform_prepare_lock", lambda *a, **kw: nullcontext()
     )
     monkeypatch.setattr(platform, "load_cluster_platform_state", lambda *_: installed)
+    monkeypatch.setattr(
+        platform,
+        "persist_cluster_platform_state",
+        lambda _cmd, _ns, record: installed.update(record),
+    )
     for name in (
         "_reset_platform_for_state",
-        "persist_cluster_platform_state",
         "clear_cluster_platform_state",
     ):
         monkeypatch.setattr(
@@ -88,6 +92,8 @@ def test_setup_validates_shared_prerequisites_before_changing_services(
             )
         assert calls == []
         assert not state_path.exists()
+    if crds_ready and istio_ready:
+        original["setup_state"]["shared_services"] = ["tracing"]
     assert shared_cluster == original
 
 

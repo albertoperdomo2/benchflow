@@ -13,7 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SMOKE = ROOT / "experiments/smoke/qwen3-06b-vllm-smoke.yaml"
 
 
-def profile(directory, name, spec, parent=None, kind="DeploymentProfile", filename=None):
+def profile(
+    directory, name, spec, parent=None, kind="DeploymentProfile", filename=None
+):
     raw = {"kind": kind, "metadata": {"name": name}, "spec": spec}
     if parent is not None:
         raw["extends"] = parent
@@ -21,8 +23,18 @@ def profile(directory, name, spec, parent=None, kind="DeploymentProfile", filena
 
 
 def test_inherit_builtins_and_override_by_type(tmp_path, monkeypatch):
-    profile(tmp_path, "team-base", {"runtime": {"env": {"TEAM": "one"}, "vllm_args": ["--abc"]}}, "vllm")
-    profile(tmp_path, "team-small", {"runtime": {"env": {"USER": None, "EXTRA": "two"}, "vllm_args": ["--new"]}}, "team-base")
+    profile(
+        tmp_path,
+        "team-base",
+        {"runtime": {"env": {"TEAM": "one"}, "vllm_args": ["--abc"]}},
+        "vllm",
+    )
+    profile(
+        tmp_path,
+        "team-small",
+        {"runtime": {"env": {"USER": None, "EXTRA": "two"}, "vllm_args": ["--new"]}},
+        "team-base",
+    )
     monkeypatch.setenv("BENCHFLOW_PROFILES_PATH", str(tmp_path))
     spec = named_document("team-small", "deployment").data["spec"]
     assert spec["runtime"]["env"] == {"TEAM": "one", "EXTRA": "two"}
@@ -31,9 +43,14 @@ def test_inherit_builtins_and_override_by_type(tmp_path, monkeypatch):
     assert named_document("vllm").data["spec"]["runtime"]["env"]["USER"] == "benchflow"
 
 
-@pytest.mark.parametrize(("invalid", "message"), [
-    ("missing", "Unknown parent"), ("cycle", "inheritance cycle"), ("duplicate", "Duplicate"),
-])
+@pytest.mark.parametrize(
+    ("invalid", "message"),
+    [
+        ("missing", "Unknown parent"),
+        ("cycle", "inheritance cycle"),
+        ("duplicate", "Duplicate"),
+    ],
+)
 def test_bad_catalog_has_no_implicit_fallback(tmp_path, invalid, message):
     if invalid == "duplicate":
         profile(tmp_path, "vllm", {})
@@ -47,7 +64,12 @@ def test_bad_catalog_has_no_implicit_fallback(tmp_path, invalid, message):
 
 
 def test_typed_cli_values_and_immutable_saved_plan(tmp_path):
-    plans = resolve_inputs(model="Qwen/Qwen3-0.6B", deployment_profile="vllm", benchmark_profile="guidellm-smoke", changes=("overrides.scale.replicas=[1, 2]", "stages.cleanup=false"))
+    plans = resolve_inputs(
+        model="Qwen/Qwen3-0.6B",
+        deployment_profile="vllm",
+        benchmark_profile="guidellm-smoke",
+        changes=("overrides.scale.replicas=[1, 2]", "stages.cleanup=false"),
+    )
     assert [p.deployment.runtime.replicas for p in plans] == [1, 2]
     assert all(not p.stages.cleanup for p in plans)
     saved = tmp_path / "plans.json"
@@ -55,7 +77,12 @@ def test_typed_cli_values_and_immutable_saved_plan(tmp_path):
     assert [p.to_dict() for p in resolve_inputs(saved)] == [p.to_dict() for p in plans]
     with pytest.raises(ValidationError, match="immutable"):
         resolve_inputs(saved, changes=("stages.cleanup=true",))
-    for value in ("overrides.scale.typo=1", "execution._namespace_explicit=false", "stages.deploy=[true]", "overrides.scale.replicas=3.5"):
+    for value in (
+        "overrides.scale.typo=1",
+        "execution._namespace_explicit=false",
+        "stages.deploy=[true]",
+        "overrides.scale.replicas=3.5",
+    ):
         with pytest.raises(ValidationError):
             resolve_inputs(SMOKE, changes=(value,))
 
@@ -76,7 +103,12 @@ def test_study_is_an_explicit_addition_to_the_installed_catalog():
     name = "epp-tracing-full-pprof"
     with pytest.raises(ValidationError):
         named_document(name, "metrics")
-    assert named_document(name, "metrics", ROOT / "studies/profiles").data["metadata"]["name"] == name
+    assert (
+        named_document(name, "metrics", ROOT / "studies/profiles").data["metadata"][
+            "name"
+        ]
+        == name
+    )
 
 
 def test_direct_target_selection_is_portable_and_renders_offline():

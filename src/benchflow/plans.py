@@ -3,7 +3,6 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
-import re
 
 from .loaders import ProfileCatalog
 from .llmd_layout import (
@@ -474,8 +473,11 @@ def scope_execution_release(
     labels[_EXECUTION_RELEASE_BASE_LABEL] = base_release
     labels[_EXECUTION_RELEASE_SCOPE_LABEL] = scope
     previous_scope_suffix = f"-{existing_scope}" if existing_scope else ""
+
     def scoped_claim_name(name):
-        base = name.removesuffix(previous_scope_suffix) if previous_scope_suffix else name
+        base = (
+            name.removesuffix(previous_scope_suffix) if previous_scope_suffix else name
+        )
         prefix = base[: _PVC_CLAIM_MAX_LENGTH - len(suffix)].rstrip("-.")
         if not prefix:
             raise ValidationError("created PVC claim name must not be empty")
@@ -485,16 +487,22 @@ def scope_execution_release(
     offload = options.get("storage_offloading")
     if isinstance(offload, dict) and offload.get("enabled", True):
         from .storage_offloading import storage_offloading_config
+
         config = storage_offloading_config(plan)
         if config and config["type"] == "pvc":
-            options["storage_offloading"] = {**offload, "pvc_name":scoped_claim_name(config["pvc_name"])}
+            options["storage_offloading"] = {
+                **offload,
+                "pvc_name": scoped_claim_name(config["pvc_name"]),
+            }
 
     scoped_pvc_mounts = []
     for pvc_mount in plan.deployment.runtime.pvc_mounts:
         if not pvc_mount.create:
             scoped_pvc_mounts.append(pvc_mount)
             continue
-        scoped_pvc_mounts.append(replace(pvc_mount, claim_name=scoped_claim_name(pvc_mount.claim_name)))
+        scoped_pvc_mounts.append(
+            replace(pvc_mount, claim_name=scoped_claim_name(pvc_mount.claim_name))
+        )
     scoped_runtime = replace(
         plan.deployment.runtime,
         pvc_mounts=scoped_pvc_mounts,
@@ -524,7 +532,9 @@ def _target_for(
 ) -> TargetSpec:
     if platform == "llm-d":
         if gateway == "standalone":
-            base_url = f"http://gaie-{release_name}-epp.{namespace}.svc.cluster.local:80"
+            base_url = (
+                f"http://gaie-{release_name}-epp.{namespace}.svc.cluster.local:80"
+            )
         else:
             gateway_name = _llmd_recipe_gateway_name(release_name)
             return TargetSpec(
@@ -1181,7 +1191,8 @@ def resolve_run_plan(
     )
 
     deployment = ResolvedDeployment(
-        _namespace_explicit=experiment.spec._namespace_explicit or bool(deployment_profile.spec.namespace),
+        _namespace_explicit=experiment.spec._namespace_explicit
+        or bool(deployment_profile.spec.namespace),
         platform=deployment_profile.spec.platform,
         mode=deployment_profile.spec.mode,
         namespace=namespace,
@@ -1201,7 +1212,11 @@ def resolve_run_plan(
 
     from .lmcache import configure_lmcache
 
-    deployment = configure_lmcache(deployment, model_name=model_name, namespace=experiment.spec.target_cluster.coordination_namespace)
+    deployment = configure_lmcache(
+        deployment,
+        model_name=model_name,
+        namespace=experiment.spec.target_cluster.coordination_namespace,
+    )
     tags = dict(experiment.spec.mlflow.tags)
     tags.setdefault("deployment_type", f"{deployment.platform}-{deployment.mode}")
     tags.setdefault("deployment_profile", deployment_profile.metadata.name)
@@ -1261,4 +1276,5 @@ def resolve_run_plan(
 
     validate_nsys(plan)
     from .platforms.options import validate_features
+
     return validate_features(plan)

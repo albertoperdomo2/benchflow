@@ -10,7 +10,12 @@ import plotly.graph_objects as go
 import yaml
 from plotly.subplots import make_subplots
 
-from ..benchmarks.readers.guidellm import _coerce_data_profile_value, _get_nested, parse_request_profile, _parse_request_data
+from ..benchmarks.readers.guidellm import (
+    _coerce_data_profile_value,
+    _get_nested,
+    parse_request_profile,
+    _parse_request_data,
+)
 from ..benchmark.load_axis import (
     benchmark_axis_label as _benchmark_axis_label,
     extract_intended_load as _extract_intended_concurrency,
@@ -498,7 +503,9 @@ class BenchmarkProcessor:
         self.prefix_tokens = normalized_profile.get("prefix_tokens")
         self.prefix_count = normalized_profile.get("prefix_count")
 
-        self.compare_versions = list(dict.fromkeys([*(compare_versions or []), version]))
+        self.compare_versions = list(
+            dict.fromkeys([*(compare_versions or []), version])
+        )
 
         self.consolidated_df: Optional[pd.DataFrame] = None
         self.new_data_df: Optional[pd.DataFrame] = None
@@ -524,9 +531,6 @@ class BenchmarkProcessor:
             benchmarks[0], "request_loader", "data"
         ) or _get_nested(benchmarks[0], "config", "requests", "data")
         return parse_request_profile(requests_data)
-
-
-
 
     def process_benchmark_section(
         self, benchmark_run: Dict[str, Any], benchmark_index: int

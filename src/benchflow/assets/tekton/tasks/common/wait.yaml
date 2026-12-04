@@ -7,28 +7,28 @@ metadata:
 spec:
   description: Wait for the endpoint and verify a completion when the plan requests it.
   params:
-  - name: IMAGE
-    type: string
-    default: ghcr.io/albertoperdomo2/benchflow:latest
-  - name: RUN_PLAN
-    type: string
+    - name: IMAGE
+      type: string
+      default: ghcr.io/albertoperdomo2/benchflow:latest
+    - name: RUN_PLAN
+      type: string
   workspaces:
-  - name: bundle
-  - name: target-kubeconfig
-    optional: true
+    - name: bundle
+    - name: target-kubeconfig
+      optional: true
   steps:
-  - name: wait
-    image: $(params.IMAGE)
-    imagePullPolicy: Always
-    command:
-    - bflow
-    args:
-    - deploy
-    - wait
-    - --run-plan-json
-    - $(params.RUN_PLAN)
-    - --bundle
-    - $(workspaces.bundle.path)
-    env:
-    - name: BENCHFLOW_REMOTE_IMAGE
-      value: $(params.IMAGE)
+    - name: wait
+      image: $(params.IMAGE)
+      imagePullPolicy: Always
+      command:
+        - bflow
+      args:
+        - deploy
+        - wait
+        - --run-plan-json
+        - $(params.RUN_PLAN)
+        - --bundle
+        - $(workspaces.bundle.path)
+      env:
+        - name: BENCHFLOW_REMOTE_IMAGE
+          value: $(params.IMAGE)

@@ -177,16 +177,12 @@ def test_router_values_make_pprof_explicitly_opt_in(
     values_path = tmp_path / "values.yaml"
     values_path.write_text("router: {}\n", encoding="utf-8")
 
-    _patch_scheduler_values(
-        tracing_plan, values_path
-    )
+    _patch_scheduler_values(tracing_plan, values_path)
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
     assert values["router"]["epp"]["flags"]["enable-pprof"] is False
 
     tracing_plan.metrics.epp_pprof = EppPprofSpec()
-    _patch_scheduler_values(
-        tracing_plan, values_path
-    )
+    _patch_scheduler_values(tracing_plan, values_path)
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
     assert values["router"]["epp"]["flags"]["enable-pprof"] is True
 
@@ -434,7 +430,7 @@ def test_successful_benchmark_fails_when_required_pprof_is_incomplete(
             tracing_plan,
             target_url="http://example.test",
             bundle=tmp_path,
-            )
+        )
 
     assert exc.value.start_time
     assert exc.value.end_time

@@ -98,7 +98,9 @@ def require_any_command(*names: str) -> str:
     raise CommandError(f"none of the required commands are available: {joined}")
 
 
-_selected_kubeconfig: ContextVar[str | None] = ContextVar("benchflow_kubeconfig", default=None)
+_selected_kubeconfig: ContextVar[str | None] = ContextVar(
+    "benchflow_kubeconfig", default=None
+)
 
 
 @contextmanager

@@ -74,11 +74,21 @@ class InferencePerfReader(ResultReader):
 
     def files(self, source: Path, *, allow_custom_name: bool = False):
         reports = source / "reports"
-        return super().files(source) or super().files(reports) or (super().files(source, allow_custom_name=True) if allow_custom_name else ())
+        return (
+            super().files(source)
+            or super().files(reports)
+            or (
+                super().files(source, allow_custom_name=True)
+                if allow_custom_name
+                else ()
+            )
+        )
 
     def read(self, path: Path) -> dict:
         summary = read_object(path)
-        if not any(isinstance(summary.get(phase), dict) for phase in ("successes", "failures")):
+        if not any(
+            isinstance(summary.get(phase), dict) for phase in ("successes", "failures")
+        ):
             raise ValidationError(
                 f"Expected an Inference Perf lifecycle summary in {path}"
             )

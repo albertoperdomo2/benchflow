@@ -208,7 +208,9 @@ def test_execution_metrics_validation_and_failure_artifacts(
             "benchmark/logs",
         } <= paths
         assert (output / "benchmark/logs/aiperf.log").is_file()
-        restored = download_bundle(run_id, tmp_path / "restored-agentx", tracking_uri=uri)
+        restored = download_bundle(
+            run_id, tmp_path / "restored-agentx", tracking_uri=uri
+        )
         assert load_bundle(restored).tool == "agentx"
         if valid == "true" and exit_code == 0:
             with mlflow.start_run(tags={"benchmark_tool": "aiperf"}) as other:
@@ -216,7 +218,9 @@ def test_execution_metrics_validation_and_failure_artifacts(
                 mlflow.log_artifact(
                     str(output / "benchmark/profile_export_aiperf.json")
                 )
-            second = download_bundle(other_id, tmp_path / "restored-aiperf", tracking_uri=uri)
+            second = download_bundle(
+                other_id, tmp_path / "restored-aiperf", tracking_uri=uri
+            )
             with pytest.raises(ValidationError, match="one benchmark tool"):
                 report_compare((restored, second), tmp_path / "mixed.html")
     finally:

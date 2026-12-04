@@ -280,7 +280,9 @@ class NamespaceResources:
             raise ValidationError("namespace resources must be an object")
         unknown = set(raw) - cls.__dataclass_fields__.keys()
         if unknown:
-            raise ValidationError(f"Unknown namespace resources: {', '.join(sorted(unknown))}")
+            raise ValidationError(
+                f"Unknown namespace resources: {', '.join(sorted(unknown))}"
+            )
         return cls(**{k: resource_name(v, k) for k, v in raw.items()})
 
 
@@ -321,7 +323,9 @@ class ExecutionSpec:
         if priority < 0 or priority > 2_147_483_647:
             raise ValidationError("execution.priority must be between 0 and 2147483647")
         return cls(
-            namespace=resource_name(raw.get("namespace", "benchflow"), "execution.namespace"),
+            namespace=resource_name(
+                raw.get("namespace", "benchflow"), "execution.namespace"
+            ),
             _namespace_explicit="namespace" in raw,
             mode=mode,
             timeout=timeout,

@@ -192,16 +192,20 @@ def test_ordinary_rhoai_profile_remains_uninstrumented(catalog: ProfileCatalog) 
 def test_rhoai_platform_reset_removes_shared_tracing_plane(
     monkeypatch, tracing_plan
 ) -> None:
+    monkeypatch.setattr(platform, "persist_cluster_platform_state", lambda *_: None)
     resets: list[str] = []
     removals: list[tuple[str, str]] = []
     cache_removals: list[tuple[str, str]] = []
-    monkeypatch.setattr("benchflow.lmcache_gpu.release_lmcache_gpu_access", lambda *_: None)
     monkeypatch.setattr(
-        "benchflow.lmcache.remove_lmcache", lambda cmd, ns: cache_removals.append((cmd, ns))
+        "benchflow.lmcache_gpu.release_lmcache_gpu_access", lambda *_: None
+    )
+    monkeypatch.setattr(
+        "benchflow.lmcache.remove_lmcache",
+        lambda cmd, ns: cache_removals.append((cmd, ns)),
     )
 
     monkeypatch.setattr(
-        "benchflow.setup.reset_rhoai_platform", lambda: resets.append("rhoai")
+        "benchflow.setup.teardown_rhoai", lambda *_: resets.append("rhoai")
     )
     monkeypatch.setattr(platform, "require_any_command", lambda *_commands: "oc")
     monkeypatch.setattr(
@@ -209,7 +213,9 @@ def test_rhoai_platform_reset_removes_shared_tracing_plane(
         lambda command, namespace: removals.append((command, namespace)),
     )
 
-    platform._reset_platform_for_state(tracing_plan, {"platform": "rhoai"})
+    platform._reset_platform_for_state(
+        tracing_plan, {"platform": "rhoai", "shared_services": ["lmcache", "tracing"]}
+    )
     assert cache_removals == [("oc", "benchflow")]
 
     assert resets == ["rhoai"]

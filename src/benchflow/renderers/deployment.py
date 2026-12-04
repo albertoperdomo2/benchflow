@@ -9,7 +9,11 @@ import yaml
 
 from ..assets import asset_text, render_jinja_text, render_jinja_yaml_document
 from ..gpu_resources import gpu_count_per_pod
-from ..contracts.models import ResolvedRunPlan, ValidationError, model_storage_relative_path
+from ..contracts.models import (
+    ResolvedRunPlan,
+    ValidationError,
+    model_storage_relative_path,
+)
 from ..placement import (
     runtime_node_selector,
     runtime_topology_spread_constraints,
@@ -1034,9 +1038,7 @@ def _render_distributed_vllm_manifests(
 
 def render_vllm_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
     if not plan.deployment.runtime.image:
-        raise ValidationError(
-            "vllm deployments require deployment.runtime.image"
-        )
+        raise ValidationError("vllm deployments require deployment.runtime.image")
     if vllm_is_distributed(plan):
         return _render_distributed_vllm_manifests(plan)
     return _render_single_vllm_manifests(plan)

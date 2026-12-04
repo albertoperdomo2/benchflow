@@ -198,13 +198,15 @@ def lifecycle(monkeypatch, plan):
         "benchflow.lmcache.remove_lmcache", lambda *_: calls.append(("remove",))
     )
     monkeypatch.setattr(
-        "benchflow.lmcache_gpu.release_lmcache_gpu_access", lambda *_: calls.append(("gpu-access",))
+        "benchflow.lmcache_gpu.release_lmcache_gpu_access",
+        lambda *_: calls.append(("gpu-access",)),
     )
     monkeypatch.setattr(
-        "benchflow.setup.setup_rhoai", lambda *_a, **_kw: pytest.fail("must reuse RHOAI")
+        "benchflow.setup.setup_rhoai",
+        lambda *_a, **_kw: pytest.fail("must reuse RHOAI"),
     )
     monkeypatch.setattr(
-        "benchflow.setup.reset_rhoai_platform",
+        "benchflow.setup.teardown_rhoai",
         lambda: pytest.fail("must not uninstall RHOAI"),
     )
     return state, calls
@@ -269,10 +271,14 @@ def test_release_specific_cache_cleanup_keeps_base_services(plan, lifecycle, tmp
     assert state_path.exists()  # A separate operator may still use the setup evidence.
 
 
-def test_failed_setup_cache_is_recoverable_by_release_cleanup(plan, lifecycle, monkeypatch):
+def test_failed_setup_cache_is_recoverable_by_release_cleanup(
+    plan, lifecycle, monkeypatch
+):
     state, calls = lifecycle
+
     def fail(*_):
         raise lmcache.CommandError("cache startup failed")
+
     monkeypatch.setattr("benchflow.lmcache.ensure_lmcache", fail)
     with pytest.raises(lmcache.CommandError, match="cache startup failed"):
         platform.setup_platform(plan)
@@ -301,6 +307,7 @@ def test_cache_cleanup_failure_keeps_owner_for_retry(
     state, calls = lifecycle
     platform.setup_platform(plan)
     from benchflow import lmcache_gpu
+
     module = lmcache if failure_step == "remove_lmcache" else lmcache_gpu
     original = getattr(module, failure_step)
 
@@ -554,9 +561,10 @@ def test_metrics_capture_final_cache_scrape_without_extending_benchmark(
         requested[query] = params
         result = []
         if "lmcache_mp_" in query:
-            evaluation = start_ts + math.ceil(
-                (first_scrape_ts - start_ts) / query_step
-            ) * query_step
+            evaluation = (
+                start_ts
+                + math.ceil((first_scrape_ts - start_ts) / query_step) * query_step
+            )
             if query_end >= evaluation:
                 result = [{"metric": {}, "values": [[evaluation, "24"]]}]
         return StringIO(json.dumps({"status": "success", "data": {"result": result}}))
@@ -571,9 +579,9 @@ def test_metrics_capture_final_cache_scrape_without_extending_benchmark(
     assert int(requested[queries["model_cpu"]]["end"][0]) == end_ts
     expected_end = end_ts
     if cache_enabled:
-        expected_end = start_ts + math.ceil(
-            (end_ts + 30 - start_ts) / query_step
-        ) * query_step
+        expected_end = (
+            start_ts + math.ceil((end_ts + 30 - start_ts) / query_step) * query_step
+        )
         cache_request = requested[cache_query.replace("$namespace", "benchflow")]
         assert int(cache_request["end"][0]) == expected_end
         assert int(cache_request["step"][0][:-1]) == query_step

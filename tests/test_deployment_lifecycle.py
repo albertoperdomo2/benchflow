@@ -505,3 +505,26 @@ def test_saved_plans_validate_used_platform_features(plan, opts, error):
     raw["deployment"].update(platform="llm-d", repo_ref="v0.9.0", options=opts)
     with pytest.raises(ValidationError, match=error):
         load_run_plan_data(raw)
+
+
+def test_deploy_list_uses_control_registry_from_current_workload_context(
+    cluster, plan, tmp_path, monkeypatch
+):
+    from benchflow.kube import namespaces
+
+    for ns in ("team-a", "team-b"):
+        scoped = replace(plan, execution=replace(plan.execution, namespace=ns))
+        life.apply_deployment(scoped, reference=tmp_path / ns / "deployment-ref.json")
+    monkeypatch.setattr(namespaces, "current_namespace", lambda: "team-a")
+
+    def record(namespace, name):
+        if (namespace, name) == ("team-a", namespaces.CONFIG_NAME):
+            return {"control-namespace": "management"}
+        assert (namespace, name) == ("management", namespaces.NAMESPACES_NAME)
+        return {"team-a": "true", "team-b": "true"}
+
+    monkeypatch.setattr(namespaces, "config_data", record)
+    assert {item["namespace"] for item in life.list_deployments(None)} == {
+        "team-a",
+        "team-b",
+    }

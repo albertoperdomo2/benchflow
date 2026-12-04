@@ -41,6 +41,7 @@ def _prepare_shared_services(
     replace_cache: bool,
 ) -> dict[str, Any]:
     state = {**state, "base_setup_key": base_setup_key_for_plan(plan)}
+    state.pop("installing", None)
     namespace = plan.target_cluster.coordination_namespace
     active = {service.name: service for service in active_services(plan)}
     previous = set(state.get("shared_services", []))
@@ -81,13 +82,16 @@ def _reset_platform_for_state(
     if platform in {"", "unknown"}:
         return
     kubectl = require_any_command("oc", "kubectl")
+    persist_cluster_platform_state(
+        kubectl,
+        plan.target_cluster.coordination_namespace,
+        {"installed_key": "", "setup_state": setup_state},
+    )
+    owned_services = set(setup_state.get("shared_services", []))
+    if setup_state.get("lmcache"):
+        owned_services.add(LMCACHE.name)
     for service in SERVICES:
-        # Legacy records predate the service list. These routines select only
-        # BenchFlow's dedicated, managed resources in the coordination namespace.
-        if (
-            "shared_services" not in setup_state
-            or service.name in setup_state["shared_services"]
-        ):
+        if service.name in owned_services:
             service.remove(kubectl, plan.target_cluster.coordination_namespace)
     for name in ("llm-d", "rhoai") if platform == "mixed" else (platform,):
         named_platform(name).reset(plan, setup_state, workspace_dir=workspace_dir)
@@ -142,7 +146,9 @@ def resolve_target_url(
     if target_url:
         return target_url, resolved_path
     if plan.deployment.target.discovery == "static":
-        return resolve_target_base_url(plan.deployment.target, plan.deployment.namespace), resolved_path
+        return resolve_target_base_url(
+            plan.deployment.target, plan.deployment.namespace
+        ), resolved_path
     with use_kubeconfig(plan.target_cluster.kubeconfig):
         base_url = resolve_target_base_url(
             plan.deployment.target, plan.deployment.namespace
@@ -178,6 +184,7 @@ def setup_platform(
 
                 if (
                     plan.deployment.platform == "llm-d"
+                    and installed_key
                     and installed_setup_state.get("platform") == "rhoai"
                     and not LMCACHE.identity(plan)
                 ):
@@ -185,7 +192,24 @@ def setup_platform(
                     # RHOAI or replacing its shared platform ownership record.
                     step("Validating shared llm-d prerequisites alongside RHOAI")
                     state = validate_shared_llmd_prerequisites(plan)
-                    for service in active_services(plan):
+                    services = active_services(plan)
+                    previous = set(installed_setup_state.get("shared_services", []))
+                    if installed_setup_state.get("lmcache"):
+                        previous.add(LMCACHE.name)
+                    owned = previous | {service.name for service in services}
+                    if owned != previous:
+                        persist_cluster_platform_state(
+                            kubectl_cmd,
+                            plan.target_cluster.coordination_namespace,
+                            {
+                                "installed_key": installed_key,
+                                "setup_state": {
+                                    **installed_setup_state,
+                                    "shared_services": sorted(owned),
+                                },
+                            },
+                        )
+                    for service in services:
                         service.ensure(plan, kubectl_cmd)
                     _write_state_path(state_path, state)
                     return state
@@ -214,6 +238,7 @@ def setup_platform(
                 )
                 if (
                     installed_setup_state
+                    and not installed_setup_state.get("installing")
                     and installed_base_key == base_setup_key_for_plan(plan)
                 ):
                     return _prepare_shared_services(
@@ -225,7 +250,10 @@ def setup_platform(
                         replace_cache=True,
                     )
 
-                if installed_setup_state:
+                resuming = installed_setup_state.get(
+                    "installing"
+                ) == base_setup_key_for_plan(plan)
+                if installed_setup_state and not resuming:
                     current_platform = str(
                         installed_setup_state.get("platform") or "unknown"
                     )
@@ -241,8 +269,20 @@ def setup_platform(
                         kubectl_cmd, plan.target_cluster.coordination_namespace
                     )
 
+                def checkpoint(progress):
+                    progress = {**progress, "installing": base_setup_key_for_plan(plan)}
+                    persist_cluster_platform_state(
+                        kubectl_cmd,
+                        plan.target_cluster.coordination_namespace,
+                        {"installed_key": "", "setup_state": progress},
+                    )
+
                 state = platform_for(plan).setup(
-                    plan, workspace_dir=workspace_dir, state_path=state_path
+                    plan,
+                    workspace_dir=workspace_dir,
+                    state_path=state_path,
+                    previous=installed_setup_state if resuming else None,
+                    checkpoint=checkpoint,
                 )
 
                 return _prepare_shared_services(

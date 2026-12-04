@@ -8,7 +8,7 @@ import time
 from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 import yaml
@@ -131,6 +131,11 @@ def _save(owner, ref, path=None):
 
 
 def _registered(plan):
+    if plan.target_cluster.kubeconfig and not (
+        plan.target_cluster.kubeconfig_secret or plan.target_cluster.name
+    ):
+        # A direct target has no registration on this management cluster.
+        return False
     name = kueue.cluster_name_from_plan(plan)
     result = _api(
         "get", "clusterqueue", name, "--ignore-not-found", "-o", "name", check=False
@@ -703,10 +708,17 @@ def finalize_deployment(plan, *, reference: Path, execution_name: str):
 
 def list_deployments(namespace):
     if namespace is None:
-        from .kube.namespaces import config_data, current_namespace, NAMESPACES_NAME
+        from .kube.namespaces import (
+            config_data,
+            current_namespace,
+            CONFIG_NAME,
+            NAMESPACES_NAME,
+        )
 
         current = current_namespace()
-        registered = config_data(current, NAMESPACES_NAME) or {}
+        config = config_data(current, CONFIG_NAME) or {}
+        control = config.get("control-namespace", current)
+        registered = config_data(control, NAMESPACES_NAME) or {}
         return [
             item
             for ns in sorted(set(registered) | {current})

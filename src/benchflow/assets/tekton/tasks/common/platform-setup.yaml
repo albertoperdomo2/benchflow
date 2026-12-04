@@ -7,29 +7,29 @@ metadata:
 spec:
   description: Prepare the target platform.
   params:
-  - name: IMAGE
-    type: string
-    default: ghcr.io/albertoperdomo2/benchflow:latest
-  - name: RUN_PLAN
-    type: string
-  - name: PIPELINE_RUN_NAME
-    type: string
+    - name: IMAGE
+      type: string
+      default: ghcr.io/albertoperdomo2/benchflow:latest
+    - name: RUN_PLAN
+      type: string
+    - name: PIPELINE_RUN_NAME
+      type: string
   workspaces:
-  - name: target-kubeconfig
-    optional: true
+    - name: target-kubeconfig
+      optional: true
   steps:
-  - name: platform-setup
-    image: $(params.IMAGE)
-    imagePullPolicy: Always
-    command:
-    - bflow
-    args:
-    - platform
-    - setup
-    - --run-plan-json
-    - $(params.RUN_PLAN)
-    - --execution-name
-    - $(params.PIPELINE_RUN_NAME)
-    env:
-    - name: BENCHFLOW_REMOTE_IMAGE
-      value: $(params.IMAGE)
+    - name: platform-setup
+      image: $(params.IMAGE)
+      imagePullPolicy: Always
+      command:
+        - bflow
+      args:
+        - platform
+        - setup
+        - --run-plan-json
+        - $(params.RUN_PLAN)
+        - --execution-name
+        - $(params.PIPELINE_RUN_NAME)
+      env:
+        - name: BENCHFLOW_REMOTE_IMAGE
+          value: $(params.IMAGE)

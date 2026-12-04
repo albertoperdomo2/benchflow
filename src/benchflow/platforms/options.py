@@ -4,13 +4,16 @@ from typing import get_args, get_type_hints, is_typeddict
 
 import yaml
 
-from ..contracts.platform_options import LlmdOptions, RhoaiOptions
+from ..contracts.platform_options import LlmdOptions, MooncakeOptions, RhoaiOptions
 from ..contracts.models import ValidationError, _as_bool
+from ..rhoai_mooncake import kv_lease_ttl_ms
 
 
 def _options(schema, values, field):
     if not isinstance(values, dict):
         raise ValidationError(f"{field} must be a mapping")
+    if schema is MooncakeOptions:
+        kv_lease_ttl_ms(values)
     hints = get_type_hints(schema)
     unknown = sorted(set(values) - hints.keys())
     if unknown:

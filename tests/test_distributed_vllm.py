@@ -65,9 +65,7 @@ class DistributedVllmTest(unittest.TestCase):
 
     def test_single_node_tp_preserves_api_server_entrypoint(self) -> None:
         plan = resolve_experiment_matrix(
-            load_experiment(
-                REPO_ROOT / "experiments/vllm/llama-33-70b-release.yaml"
-            ),
+            load_experiment(REPO_ROOT / "experiments/vllm/llama-33-70b-release.yaml"),
             ProfileCatalog.load(REPO_ROOT / "profiles"),
         )[0]
         for tp in (1, 2, 4, 8):

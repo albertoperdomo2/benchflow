@@ -146,7 +146,11 @@ def release_reservation(*, namespace: str, release: str, kubeconfig: str = "") -
 
 def lease_owner(plan: ResolvedRunPlan) -> str:
     release = plan.deployment.release_name
-    if plan.execution.namespace == plan.deployment.namespace == plan.target_cluster.coordination_namespace:
+    if (
+        plan.execution.namespace
+        == plan.deployment.namespace
+        == plan.target_cluster.coordination_namespace
+    ):
         return release
     identity = f"{plan.execution.namespace}/{plan.deployment.namespace}/{release}"
     return f"{release[:48]}-{hashlib.sha256(identity.encode()).hexdigest()[:12]}"

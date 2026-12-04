@@ -108,7 +108,14 @@ def ensure_tracing_plane(plan: ResolvedRunPlan, kubectl_cmd: str) -> None:
     )
     documents = render_yaml_documents("setup/llmd/tracing.yaml", {})
     run_command(
-        [kubectl_cmd, "apply", "-n", plan.target_cluster.coordination_namespace, "-f", "-"],
+        [
+            kubectl_cmd,
+            "apply",
+            "-n",
+            plan.target_cluster.coordination_namespace,
+            "-f",
+            "-",
+        ],
         input_text=yaml.safe_dump_all(documents, sort_keys=False),
     )
     for deployment in ("benchflow-otel-collector", "benchflow-jaeger"):

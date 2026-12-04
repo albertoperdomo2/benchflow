@@ -32,9 +32,21 @@ def cli():
 
 internal_group.add_command(probe_command)
 for group in (
-    bootstrap_command, cluster_group, experiment_group, platform_group, deploy_group,
-    model_group, benchmark, collect, report_group, mlflow_group, bundle_group,
-    profiles_group, image_group, skill_group, internal_group,
+    bootstrap_command,
+    cluster_group,
+    experiment_group,
+    platform_group,
+    deploy_group,
+    model_group,
+    benchmark,
+    collect,
+    report_group,
+    mlflow_group,
+    bundle_group,
+    profiles_group,
+    image_group,
+    skill_group,
+    internal_group,
 ):
     cli.add_command(group)
 

@@ -80,7 +80,8 @@ def test_five_run_cohort_roundtrip_and_pinned_router_values(plans, tmp_path):
 def test_final_three_preserves_clean_reference_runs_and_serving_configuration(plans):
     final = resolve_experiment_matrix(
         load_experiment(
-            ROOT / "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-final-three.yaml"
+            ROOT
+            / "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-final-three.yaml"
         ),
         ProfileCatalog.load(ROOT / "studies/profiles"),
     )
@@ -376,9 +377,7 @@ def test_toolbox_starts_and_stops_both_capture_sessions(
     def run(**kwargs):
         kwargs["on_load_generator_launch"]()
         if outcome == "benchmark-failure":
-            raise BenchmarkRunFailed(
-                "original benchmark error", end_time="end"
-            )
+            raise BenchmarkRunFailed("original benchmark error", end_time="end")
         if outcome == "interrupted":
             raise KeyboardInterrupt()
         return "run-id", "start", "end"

@@ -26,7 +26,9 @@ def bundle_group() -> None:
 @bundle_group.command("init")
 @click.argument("raw_output", type=click.Path(exists=True, path_type=Path))
 @click.option(
-    "--tool", type=click.Choice(["guidellm", "aiperf", "agentx", "inference-perf", "forge"]), required=True
+    "--tool",
+    type=click.Choice(["guidellm", "aiperf", "agentx", "inference-perf", "forge"]),
+    required=True,
 )
 @click.option(
     "-o",
@@ -97,13 +99,14 @@ def report_run_command(bundle: Path, output: Path | None, title: str | None) -> 
     """Plot one benchmark and its available diagnostics."""
     from ..reporting.post_run import generate_post_run_reports
 
-    reports = generate_post_run_reports(artifacts_dir=bundle, output=output, title=title)
+    reports = generate_post_run_reports(
+        artifacts_dir=bundle, output=output, title=title
+    )
     for result in (reports.benchmark, reports.tracing):
         if result is not None:
             click.echo(result)
     if reports.errors:
         raise click.ClickException("\n".join(reports.errors))
-
 
 
 @report_group.command("compare")
@@ -126,15 +129,27 @@ def report_compare_command(
 @click.option(
     "-o", "--output", type=_FILE_OUTPUT, required=True, help="Output HTML file."
 )
-@click.option("--profile", help="Named report-metrics profile. The default renders the full dashboard.")
+@click.option(
+    "--profile",
+    help="Named report-metrics profile. The default renders the full dashboard.",
+)
 @profile_option
-def report_metrics_command(bundles: tuple[Path, ...], output: Path, profile: str | None, profiles_dir: Path | None) -> None:
+def report_metrics_command(
+    bundles: tuple[Path, ...],
+    output: Path,
+    profile: str | None,
+    profiles_dir: Path | None,
+) -> None:
     """Plot collected Prometheus metrics from one or more local bundles."""
     from ..reporting.metrics import report_metrics
 
     from ..config.profiles import named_document
 
-    selection = named_document(profile, "report-metrics", profiles_dir).data["spec"] if profile else None
+    selection = (
+        named_document(profile, "report-metrics", profiles_dir).data["spec"]
+        if profile
+        else None
+    )
     click.echo(report_metrics(bundles, output, profile=selection))
 
 

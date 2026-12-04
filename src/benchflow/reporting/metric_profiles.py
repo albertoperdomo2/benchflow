@@ -11,7 +11,6 @@ from ..config.profiles import file_document
 from ..contracts import ValidationError
 
 
-
 _QUERY_RATE_INTERVAL = "5m"
 _LEGEND_TEMPLATE_RE = re.compile(r"\{\{([^{}]+)\}\}")
 _POD_HASH_RE = re.compile(r"-[a-z0-9]{8,10}-[a-z0-9]{4,6}$")
@@ -362,7 +361,9 @@ def _reference_lines_from_raw(
 
 def load_report_metrics_spec(path: Path) -> ReportMetricsSpec:
     document = file_document(path)
-    payload = document["spec"] if document.get("kind") == "ReportMetricsProfile" else document
+    payload = (
+        document["spec"] if document.get("kind") == "ReportMetricsProfile" else document
+    )
     return parse_report_metrics_spec(payload)
 
 

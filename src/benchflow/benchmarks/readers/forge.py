@@ -26,22 +26,6 @@ def _load_yaml(path: str) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _deployment_values(
     config: dict[str, Any], deployment_profile: str
 ) -> dict[str, Any]:
@@ -130,7 +114,12 @@ def _validate_forge_runs(
 
 
 def _local_test_directories(run_root: Path) -> list[Path]:
-    for root in (run_root / "01__test", run_root / "artifacts/01__test", run_root / "benchmark/01__test", run_root / "benchmark/artifacts/01__test"):
+    for root in (
+        run_root / "01__test",
+        run_root / "artifacts/01__test",
+        run_root / "benchmark/01__test",
+        run_root / "benchmark/artifacts/01__test",
+    ):
         if not root.is_dir():
             continue
         test_directories = sorted(
@@ -223,9 +212,14 @@ def _local_benchmark_paths(test_root: Path) -> list[Path]:
                 continue
             local_path = str(entry.get("local_path") or "").strip()
             if local_path:
-                result = (index_paths[0].parent / local_path.removeprefix("artifacts/results/")).resolve()
+                result = (
+                    index_paths[0].parent
+                    / local_path.removeprefix("artifacts/results/")
+                ).resolve()
                 if not result.is_relative_to(test_root.resolve()):
-                    raise ValidationError(f"Forge benchmark index names a file outside its test: {local_path}")
+                    raise ValidationError(
+                        f"Forge benchmark index names a file outside its test: {local_path}"
+                    )
                 result_paths.append(result)
         return result_paths
     if len(index_paths) > 1:
@@ -323,11 +317,7 @@ def fetch_local_runs(
             source_hash = hashlib.sha256(
                 str(run_root.resolve()).encode("utf-8")
             ).hexdigest()[:12]
-            cache_dir = (
-                cache
-                / source_hash
-                / test_root.name
-            )
+            cache_dir = cache / source_hash / test_root.name
             cache_dir.mkdir(parents=True, exist_ok=True)
             combined_path = cache_dir / "combined_benchmarks.json"
             combined_path.write_text(
@@ -364,20 +354,35 @@ def fetch_local_runs(
     return runs_data
 
 
-
 class ForgeResultReader(GuideLLMReader):
     """Read each archived test's GuideLLM data without mixing deployment arms."""
 
-    def files(self, source: Path, *, allow_custom_name: bool = False) -> tuple[Path, ...]:
-        return tuple(path for test in _local_test_directories(source) for path in _local_benchmark_paths(test) if path.is_file())
+    def files(
+        self, source: Path, *, allow_custom_name: bool = False
+    ) -> tuple[Path, ...]:
+        return tuple(
+            path
+            for test in _local_test_directories(source)
+            for path in _local_benchmark_paths(test)
+            if path.is_file()
+        )
 
     def bundle_name(self, path: Path) -> str:
         return path.name
 
     def samples(self, path: Path, timestamp: int):
         from .base import MetricSample
-        test = next((p.name for p in path.parents if re.fullmatch(r"\d+__llmd__.+", p.name)), None)
+
+        test = next(
+            (p.name for p in path.parents if re.fullmatch(r"\d+__llmd__.+", p.name)),
+            None,
+        )
         if test is None:
             raise ValidationError(f"Missing Forge test identity for {path}")
         for sample in super().samples(path, timestamp):
-            yield MetricSample(f"forge/{test}/{sample.key}", sample.value, sample.step, sample.timestamp)
+            yield MetricSample(
+                f"forge/{test}/{sample.key}",
+                sample.value,
+                sample.step,
+                sample.timestamp,
+            )

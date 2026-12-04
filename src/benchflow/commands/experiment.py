@@ -1,16 +1,36 @@
 """Experiment resolution and execution commands."""
+
 from pathlib import Path
 import click
 
 from ..cluster import CommandError, get_current_namespace
 from ..config.inputs import resolve_inputs
-from ..orchestration import (cancel_execution, follow_execution, list_benchflow_executions, list_execution_steps, render_execution_manifest, render_matrix_execution_manifest, stream_execution_logs, submit_execution_manifest, summarize_execution)
+from ..orchestration import (
+    cancel_execution,
+    follow_execution,
+    list_benchflow_executions,
+    list_execution_steps,
+    render_execution_manifest,
+    render_matrix_execution_manifest,
+    stream_execution_logs,
+    submit_execution_manifest,
+    summarize_execution,
+)
 from ..orchestration.rerun import render_rerun
 from ..ui import detail
 from .inputs import experiment_options
 from .shared import dump, dump_yaml, format_experiment_list
 
-LIST_STATUS_CHOICES = ("all","active","pending","queued","starting","running","succeeded","failed")
+LIST_STATUS_CHOICES = (
+    "all",
+    "active",
+    "pending",
+    "queued",
+    "starting",
+    "running",
+    "succeeded",
+    "failed",
+)
 
 
 def _list_status_matches(summary: dict[str, object], status: str) -> bool:
@@ -93,7 +113,7 @@ def experiment_validate(**selection):
 
 @experiment_group.command("resolve")
 @experiment_options
-@click.option("--format", "fmt", type=click.Choice(["yaml","json"]), default="yaml")
+@click.option("--format", "fmt", type=click.Choice(["yaml", "json"]), default="yaml")
 def experiment_resolve(fmt, **selection):
     """Print an immutable RunPlan or an array of matrix plans."""
     plans = [plan.to_dict() for plan in resolve_inputs(**selection)]
@@ -109,7 +129,7 @@ def _manifest(plans, image):
 @experiment_group.command("render")
 @experiment_options
 @click.option("--benchflow-image", envvar="BENCHFLOW_IMAGE")
-@click.option("--format", "fmt", type=click.Choice(["yaml","json"]), default="yaml")
+@click.option("--format", "fmt", type=click.Choice(["yaml", "json"]), default="yaml")
 def experiment_render(benchflow_image, fmt, **selection):
     """Print the Tekton PipelineRun without submitting it."""
     click.echo(dump(_manifest(resolve_inputs(**selection), benchflow_image), fmt))
@@ -131,33 +151,47 @@ def _submit(manifest, namespace, follow, output):
 def experiment_run(benchflow_image, follow, output, **selection):
     """Submit one execution or a matrix supervisor."""
     plans = resolve_inputs(configure=True, **selection)
-    return _submit(_manifest(plans, benchflow_image), plans[0].execution.namespace, follow, output)
+    return _submit(
+        _manifest(plans, benchflow_image), plans[0].execution.namespace, follow, output
+    )
 
 
 @experiment_group.command("rerun")
 @click.argument("identifier")
 @click.option("--namespace")
-@click.option("--status", type=click.Choice(["failed","succeeded","all"]), default="failed")
+@click.option(
+    "--status", type=click.Choice(["failed", "succeeded", "all"]), default="failed"
+)
 @click.option("--follow", is_flag=True)
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path))
 def experiment_rerun(identifier, namespace, status, follow, output):
     """Submit a new execution from the recorded plans of a completed run."""
     namespace = namespace or get_current_namespace()
-    return _submit(render_rerun(namespace, identifier, status), namespace, follow, output)
+    return _submit(
+        render_rerun(namespace, identifier, status), namespace, follow, output
+    )
 
 
 @experiment_group.command("list")
 @click.option("--namespace")
 @click.option("--status", type=click.Choice(LIST_STATUS_CHOICES), default="all")
-@click.option("--format", "fmt", type=click.Choice(["table", "yaml", "json"]), default="table")
+@click.option(
+    "--format", "fmt", type=click.Choice(["table", "yaml", "json"]), default="table"
+)
 def experiment_list(namespace, status, fmt):
     """List BenchFlow jobs and their admission and execution status."""
-    all_entries = list_benchflow_executions(namespace or get_current_namespace(), include_completed=True)
+    all_entries = list_benchflow_executions(
+        namespace or get_current_namespace(), include_completed=True
+    )
     entries = [entry for entry in all_entries if _list_status_matches(entry, status)]
-    if fmt in {"yaml","json"}:
+    if fmt in {"yaml", "json"}:
         click.echo(dump(entries, fmt))
     elif entries:
-        click.echo(format_experiment_list(_list_entries_with_matrix_context(all_entries, entries)))
+        click.echo(
+            format_experiment_list(
+                _list_entries_with_matrix_context(all_entries, entries)
+            )
+        )
     else:
         click.echo("No BenchFlow experiments found.")
 
@@ -169,7 +203,9 @@ def experiment_list(namespace, status, fmt):
 def experiment_cancel(identifier, namespace, all_matches):
     """Request cancellation and allow finalization to finish."""
     namespace = namespace or get_current_namespace()
-    for target in _resolve_cancel_targets(namespace, identifier, cancel_all=all_matches):
+    for target in _resolve_cancel_targets(
+        namespace, identifier, cancel_all=all_matches
+    ):
         name = str(target["name"])
         cancel_execution(namespace, name)
         click.echo(name)
@@ -180,7 +216,9 @@ def experiment_cancel(identifier, namespace, all_matches):
 @click.option("--namespace")
 def experiment_watch(identifier, namespace):
     """Follow an execution to completion."""
-    return 0 if follow_execution(namespace or get_current_namespace(), identifier) else 1
+    return (
+        0 if follow_execution(namespace or get_current_namespace(), identifier) else 1
+    )
 
 
 @experiment_group.command("logs")
@@ -195,7 +233,13 @@ def experiment_logs(identifier, namespace, step_name, all_logs, all_containers):
     if all_logs and step_name:
         raise click.UsageError("Choose --step or --all.")
     if all_logs or step_name:
-        stream_execution_logs(namespace, identifier, step_name=step_name, all_logs=all_logs, all_containers=all_containers)
+        stream_execution_logs(
+            namespace,
+            identifier,
+            step_name=step_name,
+            all_logs=all_logs,
+            all_containers=all_containers,
+        )
     else:
         steps = list_execution_steps(namespace, identifier)
         if not steps:

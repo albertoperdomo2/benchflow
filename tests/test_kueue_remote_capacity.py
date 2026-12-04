@@ -54,7 +54,9 @@ class StopController(RuntimeError):
 class KueueRemoteCapacityTest(unittest.TestCase):
     def setUp(self):
         # These fixtures contain only ordinary PipelineRun Workloads.
-        self.enterContext(patch("benchflow.deployment_lifecycle.recover_platform_operations"))
+        self.enterContext(
+            patch("benchflow.deployment_lifecycle.recover_platform_operations")
+        )
 
     def test_quota_reservation_is_not_admission(self) -> None:
         reserved = _workload(admitted=False)
@@ -236,7 +238,11 @@ class KueueRemoteCapacityTest(unittest.TestCase):
                 "BENCHFLOW_CONTROLLER_HOST_ALIASES": [],
             },
         )
-        roles = {doc["metadata"]["name"]: doc["rules"] for doc in documents if doc["kind"] == "ClusterRole"}
+        roles = {
+            doc["metadata"]["name"]: doc["rules"]
+            for doc in documents
+            if doc["kind"] == "ClusterRole"
+        }
         rules = roles["benchflow-controller-target-inventory"]
 
         def verbs_for(api_group: str, resource: str) -> set[str]:
@@ -260,7 +266,9 @@ class KueueRemoteCapacityTest(unittest.TestCase):
         rules = roles["benchflow-controller-execution"]
         self.assertIn("update", verbs_for("", "configmaps"))
         self.assertIn("list", verbs_for("kueue.x-k8s.io", "workloads"))
-        bound = {d["roleRef"]["name"] for d in documents if d["kind"] == "ClusterRoleBinding"}
+        bound = {
+            d["roleRef"]["name"] for d in documents if d["kind"] == "ClusterRoleBinding"
+        }
         self.assertNotIn("benchflow-controller-execution", bound)
         for role in bound:
             rules = roles[role]

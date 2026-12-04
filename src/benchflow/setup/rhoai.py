@@ -61,19 +61,16 @@ def _persist_state(state: dict[str, Any], state_path: Path | None) -> None:
 
 
 def _resource_exists(argv: list[str]) -> bool:
-    result = run_command(argv, capture_output=True, check=False)
-    return result.returncode == 0
+    result = run_command([*argv, "--ignore-not-found"], capture_output=True)
+    return bool(result.stdout.strip())
 
 
 def _namespace_manifest(kubectl_cmd: str, name: str) -> dict[str, Any] | None:
     result = run_command(
-        [kubectl_cmd, "get", "namespace", name, "-o", "json"],
+        [kubectl_cmd, "get", "namespace", name, "--ignore-not-found", "-o", "json"],
         capture_output=True,
-        check=False,
     )
-    if result.returncode != 0:
-        return None
-    return json.loads(result.stdout or "{}")
+    return json.loads(result.stdout) if result.stdout.strip() else None
 
 
 def _wait_for_namespace_absent(
@@ -456,129 +453,6 @@ def _resolve_rhoai_operator_package(
     return source, source_namespace, starting_csv
 
 
-def rhoai_platform_present(kubectl_cmd: str) -> bool:
-    return _operator_subscription_exists(kubectl_cmd) or _datasciencecluster_exists(
-        kubectl_cmd
-    )
-
-
-def reset_rhoai_platform() -> None:
-    kubectl_cmd = require_any_command("oc", "kubectl")
-
-    subscription = run_command(
-        [
-            kubectl_cmd,
-            "get",
-            "subscription",
-            RHOAI_OPERATOR_SUBSCRIPTION_NAME,
-            "-n",
-            RHOAI_OPERATOR_NAMESPACE,
-            "-o",
-            "json",
-        ],
-        capture_output=True,
-        check=False,
-    )
-    csv_candidates: list[str] = []
-    if subscription.returncode == 0:
-        payload = json.loads(subscription.stdout or "{}")
-        csv_candidates = [
-            str(candidate or "").strip()
-            for candidate in (
-                payload.get("status", {}).get("currentCSV"),
-                payload.get("status", {}).get("installedCSV"),
-            )
-            if str(candidate or "").strip()
-        ]
-
-    run_command(
-        [
-            kubectl_cmd,
-            "delete",
-            "gatewayclass",
-            RHOAI_GATEWAYCLASS_NAME,
-            "--ignore-not-found=true",
-        ],
-        check=False,
-    )
-    run_command(
-        [
-            kubectl_cmd,
-            "delete",
-            "gateway",
-            RHOAI_GATEWAY_NAME,
-            "-n",
-            RHOAI_GATEWAY_NAMESPACE,
-            "--ignore-not-found=true",
-        ],
-        check=False,
-    )
-    run_command(
-        [
-            kubectl_cmd,
-            "delete",
-            "datasciencecluster",
-            RHOAI_DSC_NAME,
-            "--ignore-not-found=true",
-        ],
-        check=False,
-    )
-    run_command(
-        [
-            kubectl_cmd,
-            "delete",
-            "subscription",
-            RHOAI_OPERATOR_SUBSCRIPTION_NAME,
-            "-n",
-            RHOAI_OPERATOR_NAMESPACE,
-            "--ignore-not-found=true",
-        ],
-        check=False,
-    )
-    for csv_name in csv_candidates:
-        run_command(
-            [
-                kubectl_cmd,
-                "delete",
-                "csv",
-                csv_name,
-                "-n",
-                RHOAI_OPERATOR_NAMESPACE,
-                "--ignore-not-found=true",
-            ],
-            check=False,
-        )
-
-    run_command(
-        [
-            kubectl_cmd,
-            "delete",
-            "operatorgroup",
-            RHOAI_OPERATORGROUP_NAME,
-            "-n",
-            RHOAI_OPERATOR_NAMESPACE,
-            "--ignore-not-found=true",
-        ],
-        check=False,
-    )
-    run_command(
-        [
-            kubectl_cmd,
-            "delete",
-            "namespace",
-            RHOAI_OPERATOR_NAMESPACE,
-            "--ignore-not-found=true",
-            "--wait=false",
-        ],
-        check=False,
-    )
-    detail(f"Waiting for namespace {RHOAI_OPERATOR_NAMESPACE} to be deleted")
-    _wait_for_namespace_absent(
-        kubectl_cmd, RHOAI_OPERATOR_NAMESPACE, timeout_seconds=900
-    )
-    success("RHOAI platform prerequisites have been reset")
-
-
 def _apply_documents(
     kubectl_cmd: str, documents: list[dict[str, Any]], *, namespace: str | None = None
 ) -> None:
@@ -810,7 +684,11 @@ def _wait_for_gateway_ready(
 
 
 def setup_rhoai(
-    plan: ResolvedRunPlan, *, state_path: Path | None = None
+    plan: ResolvedRunPlan,
+    *,
+    state_path: Path | None = None,
+    previous=None,
+    checkpoint=None,
 ) -> dict[str, Any]:
     kubectl_cmd = require_any_command("oc", "kubectl")
     requested_version = (
@@ -818,18 +696,32 @@ def setup_rhoai(
         or DEFAULT_RHOAI_PLATFORM_VERSION
     )
     channel_name = _rhoai_channel(plan)
-    state = _empty_state(requested_version)
+    state = {**_empty_state(requested_version), **(previous or {})}
+
+    def save():
+        _persist_state(state, state_path)
+        if checkpoint:
+            checkpoint(dict(state))
+
     state["platform_channel"] = channel_name
-    _persist_state(state, state_path)
+    save()
 
     if _operator_subscription_exists(kubectl_cmd):
+        if not state["operator_subscription_managed"]:
+            installed = discover_rhoai_mlflow_version(plan.target_cluster.kubeconfig)
+            if normalize_rhoai_platform_version(
+                installed
+            ) != normalize_rhoai_platform_version(requested_version):
+                raise CommandError(
+                    f"Existing RHOAI subscription is {installed}; this deployment requires {requested_version}"
+                )
         detail("RHOAI operator subscription already present")
     else:
         step("Installing the RHOAI operator")
-        state["operator_namespace_created"] = _ensure_namespace(
-            kubectl_cmd, RHOAI_OPERATOR_NAMESPACE
-        )
-        _persist_state(state, state_path)
+        if _namespace_manifest(kubectl_cmd, RHOAI_OPERATOR_NAMESPACE) is None:
+            state["operator_namespace_created"] = True
+            save()
+        _ensure_namespace(kubectl_cmd, RHOAI_OPERATOR_NAMESPACE)
         source, source_namespace, starting_csv = _resolve_rhoai_operator_package(
             kubectl_cmd, requested_version, channel_name
         )
@@ -870,14 +762,15 @@ def setup_rhoai(
             ]
         else:
             state["operatorgroup_managed"] = True
-        _apply_documents(kubectl_cmd, documents)
         state["operator_subscription_managed"] = True
-        _persist_state(state, state_path)
+        save()
+        _apply_documents(kubectl_cmd, documents)
+    if state["operator_subscription_managed"]:
         csv_name = _wait_for_subscription_current_csv(
             kubectl_cmd, namespace=RHOAI_OPERATOR_NAMESPACE, timeout_seconds=900
         )
         state["operator_csv_name"] = csv_name
-        _persist_state(state, state_path)
+        save()
         _wait_for_csv_succeeded(
             kubectl_cmd,
             namespace=RHOAI_OPERATOR_NAMESPACE,
@@ -903,9 +796,9 @@ def setup_rhoai(
     else:
         step("Creating the DataScienceCluster")
         documents = render_yaml_documents("setup/rhoai/datasciencecluster.yaml", {})
-        _apply_documents(kubectl_cmd, documents)
         state["datasciencecluster_managed"] = True
-        _persist_state(state, state_path)
+        save()
+        _apply_documents(kubectl_cmd, documents)
 
     _wait_for_resource(
         kubectl_cmd,
@@ -942,7 +835,7 @@ def setup_rhoai(
     else:
         step("Creating the RHOAI GatewayClass")
         state["gatewayclass_managed"] = True
-        _persist_state(state, state_path)
+        save()
     _apply_documents(kubectl_cmd, [gatewayclass_document])
 
     _wait_for_resource(
@@ -963,7 +856,7 @@ def setup_rhoai(
     else:
         step("Creating the RHOAI Gateway")
         state["gateway_managed"] = True
-        _persist_state(state, state_path)
+        save()
     _apply_documents(kubectl_cmd, [gateway_document])
 
     step("Waiting for the RHOAI Gateway to become ready")
@@ -1050,7 +943,6 @@ def teardown_rhoai(plan: ResolvedRunPlan | None, state: dict[str, Any]) -> None:
                 RHOAI_OPERATOR_NAMESPACE,
                 "--ignore-not-found=true",
             ],
-            check=False,
         )
 
     if state.get("operatorgroup_managed"):
@@ -1065,7 +957,6 @@ def teardown_rhoai(plan: ResolvedRunPlan | None, state: dict[str, Any]) -> None:
                 RHOAI_OPERATOR_NAMESPACE,
                 "--ignore-not-found=true",
             ],
-            check=False,
         )
 
     if state.get("operator_namespace_created"):
@@ -1076,10 +967,9 @@ def teardown_rhoai(plan: ResolvedRunPlan | None, state: dict[str, Any]) -> None:
                 "delete",
                 "namespace",
                 RHOAI_OPERATOR_NAMESPACE,
-                "--wait=false",
+                "--wait=true",
                 "--ignore-not-found=true",
             ],
-            check=False,
         )
 
     success("RHOAI platform setup has been torn down")

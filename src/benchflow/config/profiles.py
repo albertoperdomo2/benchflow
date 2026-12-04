@@ -24,7 +24,10 @@ KINDS = {
 
 def read_document(path: Path) -> Any:
     try:
-        return yaml.load(path.read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+        return yaml.load(
+            path.read_text(encoding="utf-8"),
+            Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+        )
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ValidationError(f"Cannot read {path}: {exc}") from exc
 
@@ -61,7 +64,11 @@ def documents(extra: Path | None = None) -> dict[tuple[str, str], ProfileDocumen
     if extra is not None:
         roots.append(extra)
     else:
-        roots.extend(Path(p) for p in os.environ.get("BENCHFLOW_PROFILES_PATH", "").split(os.pathsep) if p)
+        roots.extend(
+            Path(p)
+            for p in os.environ.get("BENCHFLOW_PROFILES_PATH", "").split(os.pathsep)
+            if p
+        )
     source: dict[tuple[str, str], ProfileDocument] = {}
     resolved: dict[tuple[str, str], ProfileDocument] = {}
     for root in dict.fromkeys(path.expanduser().resolve() for path in roots):
@@ -78,7 +85,9 @@ def documents(extra: Path | None = None) -> dict[tuple[str, str], ProfileDocumen
                 raise ValidationError(f"{path} needs a nonempty metadata.name")
             key = kind, name
             if key in source:
-                raise ValidationError(f"Duplicate {kind} {name!r} in {source[key].path} and {path}")
+                raise ValidationError(
+                    f"Duplicate {kind} {name!r} in {source[key].path} and {path}"
+                )
             source[key] = ProfileDocument(path, root, raw)
 
     def resolve(key: tuple[str, str], trail: tuple[str, ...]) -> ProfileDocument:
@@ -86,7 +95,9 @@ def documents(extra: Path | None = None) -> dict[tuple[str, str], ProfileDocumen
             return resolved[key]
         kind, name = key
         if name in trail:
-            raise ValidationError(f"{kind} inheritance cycle: {' -> '.join((*trail, name))}")
+            raise ValidationError(
+                f"{kind} inheritance cycle: {' -> '.join((*trail, name))}"
+            )
         if key not in source:
             raise ValidationError(f"Unknown parent {kind} {name!r} for {trail[-1]!r}")
         current = source[key]
@@ -94,7 +105,9 @@ def documents(extra: Path | None = None) -> dict[tuple[str, str], ProfileDocumen
         if "extends" in raw:
             parent = raw["extends"]
             if not isinstance(parent, str) or not parent.strip():
-                raise ValidationError(f"{current.path}: extends must name one parent profile")
+                raise ValidationError(
+                    f"{current.path}: extends must name one parent profile"
+                )
             parent_doc = resolve((kind, parent), (*trail, name))
             if not isinstance(raw.get("spec", {}), dict):
                 raise ValidationError(f"Expected a spec mapping in {current.path}")
@@ -119,11 +132,22 @@ def file_document(path: Path) -> dict:
     if path.is_relative_to(builtin_profiles()):
         catalog = documents()
     else:
-        roots = [Path(p).expanduser().resolve() for p in os.environ.get("BENCHFLOW_PROFILES_PATH", "").split(os.pathsep) if p]
+        roots = [
+            Path(p).expanduser().resolve()
+            for p in os.environ.get("BENCHFLOW_PROFILES_PATH", "").split(os.pathsep)
+            if p
+        ]
         if any(path.is_relative_to(root) for root in roots):
             catalog = documents()
         else:
-            local = next((directory for directory in path.parents if directory.name == "profiles"), path.parent)
+            local = next(
+                (
+                    directory
+                    for directory in path.parents
+                    if directory.name == "profiles"
+                ),
+                path.parent,
+            )
             catalog = documents(local)
     key = raw.get("kind"), (raw.get("metadata") or {}).get("name")
     if key not in catalog:
@@ -131,9 +155,12 @@ def file_document(path: Path) -> dict:
     return catalog[key].data
 
 
-def named_document(name: str, kind: str | None = None, extra: Path | None = None) -> ProfileDocument:
+def named_document(
+    name: str, kind: str | None = None, extra: Path | None = None
+) -> ProfileDocument:
     matches = [
-        doc for (doc_kind, doc_name), doc in documents(extra).items()
+        doc
+        for (doc_kind, doc_name), doc in documents(extra).items()
         if doc_name == name and (kind is None or KINDS[doc_kind] == kind)
     ]
     if not matches:

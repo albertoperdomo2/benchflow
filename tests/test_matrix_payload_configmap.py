@@ -144,7 +144,9 @@ class MatrixPayloadConfigMapTest(unittest.TestCase):
         self.assertEqual(step["command"], ["bflow"])
         args = step["args"]
         self.assertEqual(args[:2], ["internal", "matrix-supervisor"])
-        self.assertEqual(args[args.index("--configmap-name") + 1], "$(params.RUN_PLANS_CONFIGMAP)")
+        self.assertEqual(
+            args[args.index("--configmap-name") + 1], "$(params.RUN_PLANS_CONFIGMAP)"
+        )
         self.assertEqual(args[args.index("--namespace") + 1], "$(BENCHFLOW_NAMESPACE)")
         env = {entry["name"]: entry for entry in step["env"]}
         self.assertEqual(

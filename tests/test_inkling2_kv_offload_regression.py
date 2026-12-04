@@ -20,9 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def plans():
     return resolve_experiment_matrix(
-        load_experiment(
-            ROOT / "experiments/vllm/inkling2-kv-offload-regression.yaml"
-        ),
+        load_experiment(ROOT / "experiments/vllm/inkling2-kv-offload-regression.yaml"),
         ProfileCatalog.load(ROOT / "profiles"),
     )
 

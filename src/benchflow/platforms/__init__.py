@@ -20,7 +20,15 @@ class Platform(ABC):
     def setup_key(self, plan: ResolvedRunPlan) -> str:
         return f"{plan.deployment.platform}:{plan.deployment.mode}"
 
-    def setup(self, plan, *, workspace_dir=None, state_path=None) -> dict:
+    def setup(
+        self,
+        plan,
+        *,
+        workspace_dir=None,
+        state_path=None,
+        previous=None,
+        checkpoint=None,
+    ) -> dict:
         return {}
 
     def reset(self, plan, state, *, workspace_dir=None) -> None:
@@ -74,20 +82,29 @@ class LlmdPlatform(Platform):
     def setup_key(self, plan):
         return f"llm-d:{plan.deployment.repo_ref}:{plan.deployment.gateway}"
 
-    def setup(self, plan, *, workspace_dir=None, state_path=None):
+    def setup(
+        self,
+        plan,
+        *,
+        workspace_dir=None,
+        state_path=None,
+        previous=None,
+        checkpoint=None,
+    ):
         from ..setup import setup_llmd
 
-        return setup_llmd(plan, workspace_dir=workspace_dir, state_path=state_path)
+        return setup_llmd(
+            plan,
+            workspace_dir=workspace_dir,
+            state_path=state_path,
+            previous=previous,
+            checkpoint=checkpoint,
+        )
 
     def reset(self, plan, state, *, workspace_dir=None):
-        from ..setup import reset_llmd_platform
+        from ..setup import teardown_llmd
 
-        reset_llmd_platform(
-            repo_url=state.get("repo_url") or plan.deployment.repo_url,
-            repo_ref=state.get("repo_ref") or plan.deployment.repo_ref,
-            gateway=state.get("gateway") or plan.deployment.gateway or "istio",
-            workspace_dir=workspace_dir,
-        )
+        teardown_llmd(plan, state, workspace_dir=workspace_dir)
 
     def render_needs_target(self, plan):
         from ..deploy.llmd import _uses_managed_hostpath_runtime
@@ -177,15 +194,25 @@ class RhoaiPlatform(Platform):
     def setup_key(self, plan):
         return f"rhoai:{plan.deployment.platform_version.strip() or 'unknown'}"
 
-    def setup(self, plan, *, workspace_dir=None, state_path=None):
+    def setup(
+        self,
+        plan,
+        *,
+        workspace_dir=None,
+        state_path=None,
+        previous=None,
+        checkpoint=None,
+    ):
         from ..setup import setup_rhoai
 
-        return setup_rhoai(plan, state_path=state_path)
+        return setup_rhoai(
+            plan, state_path=state_path, previous=previous, checkpoint=checkpoint
+        )
 
     def reset(self, plan, state, *, workspace_dir=None):
-        from ..setup import reset_rhoai_platform
+        from ..setup import teardown_rhoai
 
-        reset_rhoai_platform()
+        teardown_rhoai(plan, state)
 
     def render_needs_target(self, plan):
         return plan.deployment.target.resource_kind == "LLMInferenceService"

@@ -24,7 +24,14 @@ from ..plotting import REPORT_COLOR_PALETTE
 from .output import check_html_output
 
 
-_TOOLS = {"guidellm": "GuideLLM", "aiperf": "AIPerf", "agentx": "AgentX", "inference-perf": "Inference Perf"}
+_TOOLS = {
+    "guidellm": "GuideLLM",
+    "aiperf": "AIPerf",
+    "agentx": "AgentX",
+    "inference-perf": "Inference Perf",
+}
+
+
 def _read_profile_evidence(path: Path, manifest: BundleManifest) -> dict:
     try:
         return read_object(path)
@@ -70,7 +77,14 @@ def _workload_params(root: Path, manifest: BundleManifest) -> list[dict[str, Any
     if manifest.tool == "inference-perf":
         workload = _get_nested(plan, "benchmark", "inference_perf") or {}
         if workload:
-            params["workload_sources"] = json.dumps({k: workload[k] for k in ("data", "load", "data_config", "config") if k in workload}, sort_keys=True)
+            params["workload_sources"] = json.dumps(
+                {
+                    k: workload[k]
+                    for k in ("data", "load", "data_config", "config")
+                    if k in workload
+                },
+                sort_keys=True,
+            )
         return [params]
     if manifest.tool != "guidellm":
         from .aiperf import _comparison_dataset_label, _comparison_model_name

@@ -5,239 +5,236 @@ metadata:
   labels:
     app.kubernetes.io/name: benchflow
 spec:
-  description: 'Generic run-plan pipeline for the BenchFlow end-to-end path. The pipeline consumes one immutable RUN_PLAN
-    and delegates platform-specific lifecycle steps to the BenchFlow control image.
-
-    '
+  description: Run the selected stages of an immutable BenchFlow RunPlan and finalize its evidence.
   params:
-  - name: RUN_PLAN
-    type: string
-  - name: BENCHFLOW_IMAGE
-    type: string
-    default: ghcr.io/albertoperdomo2/benchflow:latest
-  - name: MATRIX_RESULTS_CONFIGMAP
-    type: string
-    default: ''
-  - name: HF_SECRET
-    type: string
-    default: huggingface-token
-  - name: MLFLOW_SECRET
-    type: string
-    default: mlflow-ui-auth
-  - name: MLFLOW_S3_SECRET
-    type: string
-    default: mlflow-s3-secret
-  workspaces:
-  - name: results
-  - name: models-storage
-  - name: target-kubeconfig
-    optional: true
-  tasks:
-  - name: resolve-stages
-    taskRef:
-      name: resolve-stages
-    params:
-    - name: IMAGE
-      value: $(params.BENCHFLOW_IMAGE)
     - name: RUN_PLAN
-      value: $(params.RUN_PLAN)
-  - name: platform-setup
-    taskRef:
-      name: platform-setup
-    runAfter:
-    - resolve-stages
-    when:
-    - input: $(tasks.resolve-stages.results.stage-deploy)
-      operator: in
-      values:
-      - 'true'
-    params:
-    - name: IMAGE
-      value: $(params.BENCHFLOW_IMAGE)
-    - name: RUN_PLAN
-      value: $(params.RUN_PLAN)
-    - name: PIPELINE_RUN_NAME
-      value: $(context.pipelineRun.name)
-    workspaces:
-    - name: target-kubeconfig
-      workspace: target-kubeconfig
-  - name: download-model
-    timeout: 8h
-    taskRef:
-      name: download-model
-    runAfter:
-    - platform-setup
-    when:
-    - input: $(tasks.resolve-stages.results.stage-download)
-      operator: in
-      values:
-      - 'true'
-    params:
-    - name: IMAGE
-      value: $(params.BENCHFLOW_IMAGE)
-    - name: RUN_PLAN
-      value: $(params.RUN_PLAN)
-    - name: HF_SECRET
-      value: $(params.HF_SECRET)
-    workspaces:
-    - name: bundle
-      workspace: results
-      subPath: $(context.pipelineRun.name)
-    - name: models-storage
-      workspace: models-storage
-    - name: target-kubeconfig
-      workspace: target-kubeconfig
-  - name: deploy
-    timeout: 2h
-    taskRef:
-      name: deploy
-    runAfter:
-    - download-model
-    when:
-    - input: $(tasks.resolve-stages.results.stage-deploy)
-      operator: in
-      values:
-      - 'true'
-    params:
-    - name: IMAGE
-      value: $(params.BENCHFLOW_IMAGE)
-    - name: RUN_PLAN
-      value: $(params.RUN_PLAN)
-    - name: PIPELINE_RUN_NAME
-      value: $(context.pipelineRun.name)
-    workspaces:
-    - name: bundle
-      workspace: results
-      subPath: $(context.pipelineRun.name)
-    - name: target-kubeconfig
-      workspace: target-kubeconfig
-  - name: wait
-    timeout: 2h
-    taskRef:
-      name: wait
-    runAfter:
-    - deploy
-    when:
-    - input: $(tasks.resolve-stages.results.stage-wait)
-      operator: in
-      values:
-      - 'true'
-    params:
-    - name: IMAGE
-      value: $(params.BENCHFLOW_IMAGE)
-    - name: RUN_PLAN
-      value: $(params.RUN_PLAN)
-    workspaces:
-    - name: bundle
-      workspace: results
-      subPath: $(context.pipelineRun.name)
-    - name: target-kubeconfig
-      workspace: target-kubeconfig
-  - name: benchmark
-    timeout: 2h
-    taskRef:
-      name: benchmark
-    runAfter:
-    - wait
-    when:
-    - input: $(tasks.resolve-stages.results.stage-benchmark)
-      operator: in
-      values:
-      - 'true'
-    onError: continue
-    params:
-    - name: IMAGE
-      value: $(params.BENCHFLOW_IMAGE)
-    - name: RUN_PLAN
-      value: $(params.RUN_PLAN)
-    - name: PIPELINE_RUN_NAME
-      value: $(context.pipelineRun.name)
-    - name: HF_SECRET
-      value: $(params.HF_SECRET)
-    workspaces:
-    - name: bundle
-      workspace: results
-      subPath: $(context.pipelineRun.name)
-    - name: target-kubeconfig
-      workspace: target-kubeconfig
-  - name: collect-artifacts
-    taskRef:
-      name: collect-artifacts
-    runAfter:
-    - benchmark
-    when:
-    - input: $(tasks.resolve-stages.results.stage-collect)
-      operator: in
-      values:
-      - 'true'
-    retries: 2
-    params:
-    - name: IMAGE
-      value: $(params.BENCHFLOW_IMAGE)
-    - name: RUN_PLAN
-      value: $(params.RUN_PLAN)
-    - name: PIPELINE_RUN_NAME
-      value: $(context.pipelineRun.name)
-    workspaces:
-    - name: bundle
-      workspace: results
-      subPath: $(context.pipelineRun.name)
-    - name: target-kubeconfig
-      workspace: target-kubeconfig
-  - name: collect-metrics
-    taskRef:
-      name: collect-metrics
-    runAfter:
-    - collect-artifacts
-    when:
-    - input: $(tasks.resolve-stages.results.stage-collect)
-      operator: in
-      values:
-      - 'true'
-    - input: $(tasks.resolve-stages.results.stage-benchmark)
-      operator: in
-      values:
-      - 'true'
-    retries: 2
-    params:
-    - name: IMAGE
-      value: $(params.BENCHFLOW_IMAGE)
-    - name: RUN_PLAN
-      value: $(params.RUN_PLAN)
-    workspaces:
-    - name: bundle
-      workspace: results
-      subPath: $(context.pipelineRun.name)
-    - name: target-kubeconfig
-      workspace: target-kubeconfig
-  finally:
-  - name: finalize
-    taskRef:
-      name: finalize
-    params:
-    - name: IMAGE
-      value: $(params.BENCHFLOW_IMAGE)
-    - name: RUN_PLAN
-      value: $(params.RUN_PLAN)
-    - name: PIPELINE_RUN_NAME
-      value: $(context.pipelineRun.name)
-    - name: TASKS_STATUS
-      value: $(tasks.status)
-    - name: BENCHMARK_STATUS
-      value: $(tasks.benchmark.status)
-    - name: ARTIFACTS_STATUS
-      value: $(tasks.collect-artifacts.status)
-    - name: METRICS_STATUS
-      value: $(tasks.collect-metrics.status)
+      type: string
+    - name: BENCHFLOW_IMAGE
+      type: string
+      default: ghcr.io/albertoperdomo2/benchflow:latest
     - name: MATRIX_RESULTS_CONFIGMAP
-      value: $(params.MATRIX_RESULTS_CONFIGMAP)
+      type: string
+      default: ''
+    - name: HF_SECRET
+      type: string
+      default: huggingface-token
     - name: MLFLOW_SECRET
-      value: $(params.MLFLOW_SECRET)
+      type: string
+      default: mlflow-ui-auth
     - name: MLFLOW_S3_SECRET
-      value: $(params.MLFLOW_S3_SECRET)
-    workspaces:
-    - name: bundle
-      workspace: results
-      subPath: $(context.pipelineRun.name)
+      type: string
+      default: mlflow-s3-secret
+  workspaces:
+    - name: results
+    - name: models-storage
     - name: target-kubeconfig
-      workspace: target-kubeconfig
+      optional: true
+  tasks:
+    - name: resolve-stages
+      taskRef:
+        name: resolve-stages
+      params:
+        - name: IMAGE
+          value: $(params.BENCHFLOW_IMAGE)
+        - name: RUN_PLAN
+          value: $(params.RUN_PLAN)
+    - name: platform-setup
+      taskRef:
+        name: platform-setup
+      runAfter:
+        - resolve-stages
+      when:
+        - input: $(tasks.resolve-stages.results.stage-deploy)
+          operator: in
+          values:
+            - 'true'
+      params:
+        - name: IMAGE
+          value: $(params.BENCHFLOW_IMAGE)
+        - name: RUN_PLAN
+          value: $(params.RUN_PLAN)
+        - name: PIPELINE_RUN_NAME
+          value: $(context.pipelineRun.name)
+      workspaces:
+        - name: target-kubeconfig
+          workspace: target-kubeconfig
+    - name: download-model
+      timeout: 8h
+      taskRef:
+        name: download-model
+      runAfter:
+        - platform-setup
+      when:
+        - input: $(tasks.resolve-stages.results.stage-download)
+          operator: in
+          values:
+            - 'true'
+      params:
+        - name: IMAGE
+          value: $(params.BENCHFLOW_IMAGE)
+        - name: RUN_PLAN
+          value: $(params.RUN_PLAN)
+        - name: HF_SECRET
+          value: $(params.HF_SECRET)
+      workspaces:
+        - name: bundle
+          workspace: results
+          subPath: $(context.pipelineRun.name)
+        - name: models-storage
+          workspace: models-storage
+        - name: target-kubeconfig
+          workspace: target-kubeconfig
+    - name: deploy
+      timeout: 2h
+      taskRef:
+        name: deploy
+      runAfter:
+        - download-model
+      when:
+        - input: $(tasks.resolve-stages.results.stage-deploy)
+          operator: in
+          values:
+            - 'true'
+      params:
+        - name: IMAGE
+          value: $(params.BENCHFLOW_IMAGE)
+        - name: RUN_PLAN
+          value: $(params.RUN_PLAN)
+        - name: PIPELINE_RUN_NAME
+          value: $(context.pipelineRun.name)
+      workspaces:
+        - name: bundle
+          workspace: results
+          subPath: $(context.pipelineRun.name)
+        - name: target-kubeconfig
+          workspace: target-kubeconfig
+    - name: wait
+      timeout: 2h
+      taskRef:
+        name: wait
+      runAfter:
+        - deploy
+      when:
+        - input: $(tasks.resolve-stages.results.stage-wait)
+          operator: in
+          values:
+            - 'true'
+      params:
+        - name: IMAGE
+          value: $(params.BENCHFLOW_IMAGE)
+        - name: RUN_PLAN
+          value: $(params.RUN_PLAN)
+      workspaces:
+        - name: bundle
+          workspace: results
+          subPath: $(context.pipelineRun.name)
+        - name: target-kubeconfig
+          workspace: target-kubeconfig
+    - name: benchmark
+      timeout: 2h
+      taskRef:
+        name: benchmark
+      runAfter:
+        - wait
+      when:
+        - input: $(tasks.resolve-stages.results.stage-benchmark)
+          operator: in
+          values:
+            - 'true'
+      onError: continue
+      params:
+        - name: IMAGE
+          value: $(params.BENCHFLOW_IMAGE)
+        - name: RUN_PLAN
+          value: $(params.RUN_PLAN)
+        - name: PIPELINE_RUN_NAME
+          value: $(context.pipelineRun.name)
+        - name: HF_SECRET
+          value: $(params.HF_SECRET)
+      workspaces:
+        - name: bundle
+          workspace: results
+          subPath: $(context.pipelineRun.name)
+        - name: target-kubeconfig
+          workspace: target-kubeconfig
+    - name: collect-artifacts
+      taskRef:
+        name: collect-artifacts
+      runAfter:
+        - benchmark
+      when:
+        - input: $(tasks.resolve-stages.results.stage-collect)
+          operator: in
+          values:
+            - 'true'
+      retries: 2
+      params:
+        - name: IMAGE
+          value: $(params.BENCHFLOW_IMAGE)
+        - name: RUN_PLAN
+          value: $(params.RUN_PLAN)
+        - name: PIPELINE_RUN_NAME
+          value: $(context.pipelineRun.name)
+      workspaces:
+        - name: bundle
+          workspace: results
+          subPath: $(context.pipelineRun.name)
+        - name: target-kubeconfig
+          workspace: target-kubeconfig
+    - name: collect-metrics
+      taskRef:
+        name: collect-metrics
+      runAfter:
+        - collect-artifacts
+      when:
+        - input: $(tasks.resolve-stages.results.stage-collect)
+          operator: in
+          values:
+            - 'true'
+        - input: $(tasks.resolve-stages.results.stage-benchmark)
+          operator: in
+          values:
+            - 'true'
+      retries: 2
+      params:
+        - name: IMAGE
+          value: $(params.BENCHFLOW_IMAGE)
+        - name: RUN_PLAN
+          value: $(params.RUN_PLAN)
+      workspaces:
+        - name: bundle
+          workspace: results
+          subPath: $(context.pipelineRun.name)
+        - name: target-kubeconfig
+          workspace: target-kubeconfig
+  finally:
+    - name: finalize
+      taskRef:
+        name: finalize
+      params:
+        - name: IMAGE
+          value: $(params.BENCHFLOW_IMAGE)
+        - name: RUN_PLAN
+          value: $(params.RUN_PLAN)
+        - name: PIPELINE_RUN_NAME
+          value: $(context.pipelineRun.name)
+        - name: TASKS_STATUS
+          value: $(tasks.status)
+        - name: BENCHMARK_STATUS
+          value: $(tasks.benchmark.status)
+        - name: ARTIFACTS_STATUS
+          value: $(tasks.collect-artifacts.status)
+        - name: METRICS_STATUS
+          value: $(tasks.collect-metrics.status)
+        - name: MATRIX_RESULTS_CONFIGMAP
+          value: $(params.MATRIX_RESULTS_CONFIGMAP)
+        - name: MLFLOW_SECRET
+          value: $(params.MLFLOW_SECRET)
+        - name: MLFLOW_S3_SECRET
+          value: $(params.MLFLOW_S3_SECRET)
+      workspaces:
+        - name: bundle
+          workspace: results
+          subPath: $(context.pipelineRun.name)
+        - name: target-kubeconfig
+          workspace: target-kubeconfig

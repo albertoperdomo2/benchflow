@@ -7,7 +7,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
 
 from .llmd_layout import validate_repo_ref
 from .platforms.options import platform_options
@@ -934,8 +933,14 @@ def load_experiment_data(raw: dict, path: Path | str = "experiment") -> Experime
     metadata = parse_metadata(raw)
     spec = raw.get("spec") or {}
 
-    if set(spec.get("target_cluster") or {}) & {"name", "coordination_namespace", "grafana_url"}:
-        raise ValidationError("Target registration controls the target name and coordination namespace")
+    if set(spec.get("target_cluster") or {}) & {
+        "name",
+        "coordination_namespace",
+        "grafana_url",
+    }:
+        raise ValidationError(
+            "Target registration controls the target name and coordination namespace"
+        )
     experiment_spec = ExperimentSpec(
         model=parse_model_spec(spec.get("model") or {}),
         deployment_profile=normalize_profile_refs(
@@ -1370,7 +1375,9 @@ def _platform_id(value: object) -> str:
     return "vllm" if value == "rhaiis" else str(value)
 
 
-def load_deployment_profile(path: Path, *, raw: dict | None = None) -> DeploymentProfile:
+def load_deployment_profile(
+    path: Path, *, raw: dict | None = None
+) -> DeploymentProfile:
     raw = file_document(path) if raw is None else raw
     if raw.get("kind") != "DeploymentProfile":
         raise ValidationError(f"{path} is not a DeploymentProfile")
@@ -1394,7 +1401,9 @@ def load_deployment_profile(path: Path, *, raw: dict | None = None) -> Deploymen
         ),
         scheduler_profile=str(spec.get("scheduler_profile", "")),
         scheduler_image=str(spec.get("scheduler_image", "")),
-        options=platform_options(_platform_id(spec.get("platform", "")), spec.get("options")),
+        options=platform_options(
+            _platform_id(spec.get("platform", "")), spec.get("options")
+        ),
     )
     if profile_spec.platform == "llm-d":
         validate_repo_ref(profile_spec.repo_ref)
@@ -1547,7 +1556,9 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
     deployment_raw = raw.get("deployment") or {}
     target_raw = deployment_raw.get("target") or {}
     deployment = ResolvedDeployment(
-        platform=_platform_id(_require(deployment_raw.get("platform"), "deployment.platform")),
+        platform=_platform_id(
+            _require(deployment_raw.get("platform"), "deployment.platform")
+        ),
         mode=str(_require(deployment_raw.get("mode"), "deployment.mode")),
         namespace=str(
             _require(deployment_raw.get("namespace"), "deployment.namespace")
@@ -1566,7 +1577,10 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
         gateway=str(deployment_raw.get("gateway", "istio")),
         scheduler_profile=str(deployment_raw.get("scheduler_profile", "")),
         scheduler_image=str(deployment_raw.get("scheduler_image", "")),
-        options=platform_options(_platform_id(deployment_raw.get("platform", "")), deployment_raw.get("options")),
+        options=platform_options(
+            _platform_id(deployment_raw.get("platform", "")),
+            deployment_raw.get("options"),
+        ),
         target=TargetSpec(
             discovery=str(
                 _require(target_raw.get("discovery"), "deployment.target.discovery")
@@ -1584,7 +1598,12 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
 
     from .lmcache import configure_lmcache
 
-    deployment = configure_lmcache(deployment, model_name=model.name, namespace=(raw.get("target_cluster") or {}).get("coordination_namespace") or deployment.namespace)
+    deployment = configure_lmcache(
+        deployment,
+        model_name=model.name,
+        namespace=(raw.get("target_cluster") or {}).get("coordination_namespace")
+        or deployment.namespace,
+    )
     benchmark_raw = raw.get("benchmark") or {}
     benchmark = _resolved_benchmark_profile_spec_from_dict(benchmark_raw)
 
@@ -1609,12 +1628,20 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
     from .contracts.models import NamespaceResources
 
     plan = ResolvedRunPlan(
-        resources=NamespaceResources.from_dict(raw.get("resources")),        api_version=str(raw.get("apiVersion", "benchflow.io/v1alpha1")),
+        resources=NamespaceResources.from_dict(raw.get("resources")),
+        api_version=str(raw.get("apiVersion", "benchflow.io/v1alpha1")),
         kind="RunPlan",
         metadata=metadata,
         profiles=profiles,
-        execution=ExecutionSpec.from_dict({"namespace": deployment.namespace, **(raw.get("execution") or {})}),
-        target_cluster=_target_cluster_from_dict({"coordination_namespace": deployment.namespace, **(raw.get("target_cluster") or {})}),
+        execution=ExecutionSpec.from_dict(
+            {"namespace": deployment.namespace, **(raw.get("execution") or {})}
+        ),
+        target_cluster=_target_cluster_from_dict(
+            {
+                "coordination_namespace": deployment.namespace,
+                **(raw.get("target_cluster") or {}),
+            }
+        ),
         model=model,
         deployment=deployment,
         benchmark=benchmark,
@@ -1626,6 +1653,7 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
     )
 
     from .platforms.options import validate_features
+
     return validate_features(plan)
 
 
@@ -1651,7 +1679,14 @@ def list_profile_entries(profiles_dir: Path | None = None) -> list[ProfileIndexE
         spec = document.data["spec"]
         relative_path = str(document.path.relative_to(document.root))
         if kind == "ReportMetricsProfile":
-            entries.append(ProfileIndexEntry(name, "report-metrics", relative_path, {"metric_count": len(spec.get("metrics", []))}))
+            entries.append(
+                ProfileIndexEntry(
+                    name,
+                    "report-metrics",
+                    relative_path,
+                    {"metric_count": len(spec.get("metrics", []))},
+                )
+            )
         if kind == "DeploymentProfile":
             details = {
                 "platform": str(spec.get("platform", "")),

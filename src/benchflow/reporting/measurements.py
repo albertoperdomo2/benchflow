@@ -1,4 +1,5 @@
 """Plot a recorded metric at its original steps and timestamps."""
+
 from html import escape
 
 import plotly.graph_objects as go
@@ -75,5 +76,3 @@ def metric_figure(
         showlegend=True,
     )
     return figure
-
-

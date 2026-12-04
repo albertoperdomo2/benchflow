@@ -193,9 +193,7 @@ def _resolved_scheduler_pod_regex(
     metrics_release_name: str,
     kubectl_cmd: str,
 ) -> str:
-    if str(
-        plan.deployment.platform or ""
-    ).strip().lower() != "llm-d":
+    if str(plan.deployment.platform or "").strip().lower() != "llm-d":
         return ""
     identity = resolve_llmd_epp_identity(
         plan.deployment.namespace,

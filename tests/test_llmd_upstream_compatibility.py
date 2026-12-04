@@ -70,6 +70,7 @@ def test_legacy_dedicated_render_overlay_is_rejected(tmp_path: Path) -> None:
         (render_dir / filename).touch()
 
     from benchflow.cluster import CommandError
+
     with pytest.raises(CommandError, match="model pods"):
         _llmd_recipe_render_dir(tmp_path, plan)
 

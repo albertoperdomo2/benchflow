@@ -453,7 +453,10 @@ def _collect_platform_state(
                 "wide",
             ],
         ),
-        *((kind, ["get", kind, "-n", namespace, "-o", "wide"]) for kind in snapshot_resources),
+        *(
+            (kind, ["get", kind, "-n", namespace, "-o", "wide"])
+            for kind in snapshot_resources
+        ),
         (
             "events",
             [
@@ -923,8 +926,11 @@ def collect_artifacts(
     detail(f"Collected {platform_state_count} platform state snapshot(s)")
 
     execution_pod_count = (
-        collect_execution_logs(plan, artifacts_dir=artifacts_dir, execution_name=execution_name)
-        if include_execution_logs and execution_name else 0
+        collect_execution_logs(
+            plan, artifacts_dir=artifacts_dir, execution_name=execution_name
+        )
+        if include_execution_logs and execution_name
+        else 0
     )
     model_count = 0
     gaie_count = 0
@@ -936,15 +942,33 @@ def collect_artifacts(
     cephfs_diagnostics: dict[str, object] = {"enabled": False}
     storage_offloading = storage_offloading_config(plan)
     if include_workload:
-        items = [(namespace, item) for item in run_json_command(
-            [kubectl_cmd, "get", "pods", "-n", namespace, "-o", "json"]
-        ).get("items", [])]
+        items = [
+            (namespace, item)
+            for item in run_json_command(
+                [kubectl_cmd, "get", "pods", "-n", namespace, "-o", "json"]
+            ).get("items", [])
+        ]
         coordination = plan.target_cluster.coordination_namespace
         if coordination != namespace and lmcache_spec(plan.deployment) is not None:
-            selector = ",".join(f"{key}={value}" for key,value in LMCACHE_LABELS.items())
-            items.extend((coordination, item) for item in run_json_command(
-                [kubectl_cmd, "get", "pods", "-n", coordination, "-l", selector, "-o", "json"]
-            ).get("items", []))
+            selector = ",".join(
+                f"{key}={value}" for key, value in LMCACHE_LABELS.items()
+            )
+            items.extend(
+                (coordination, item)
+                for item in run_json_command(
+                    [
+                        kubectl_cmd,
+                        "get",
+                        "pods",
+                        "-n",
+                        coordination,
+                        "-l",
+                        selector,
+                        "-o",
+                        "json",
+                    ]
+                ).get("items", [])
+            )
         for pod_namespace, item in items:
             metadata = item.get("metadata", {})
             if not isinstance(metadata, dict) or not (
@@ -953,7 +977,11 @@ def collect_artifacts(
             ):
                 continue
             pod_name = metadata.get("name", "")
-            if not pod_name or pod_name.endswith("-pod") or metadata.get("labels", {}).get("tekton.dev/pipelineRun"):
+            if (
+                not pod_name
+                or pod_name.endswith("-pod")
+                or metadata.get("labels", {}).get("tekton.dev/pipelineRun")
+            ):
                 continue
             pod_type = _pod_type(pod_name)
             if pod_type == "model":
@@ -1029,9 +1057,14 @@ def collect_artifacts(
             workload_nodes=model_pod_nodes,
         )
 
-    platform_evidence = adapter.collect(plan, kubectl_cmd, artifacts_dir, {
-        pod: model_pod_containers.get(pod, "") for pod in model_pod_names
-    } if include_workload else {})
+    platform_evidence = adapter.collect(
+        plan,
+        kubectl_cmd,
+        artifacts_dir,
+        {pod: model_pod_containers.get(pod, "") for pod in model_pod_names}
+        if include_workload
+        else {},
+    )
 
     manifest_root = artifacts_dir / "manifests"
     manifest_count = 0
@@ -1051,11 +1084,28 @@ def collect_artifacts(
         scopes = [(namespace, kind) for kind in kinds]
         coordination = plan.target_cluster.coordination_namespace
         if coordination != namespace and lmcache_spec(plan.deployment) is not None:
-            scopes.extend((coordination, kind) for kind in ("daemonsets","networkpolicies","pods","services","servicemonitors"))
+            scopes.extend(
+                (coordination, kind)
+                for kind in (
+                    "daemonsets",
+                    "networkpolicies",
+                    "pods",
+                    "services",
+                    "servicemonitors",
+                )
+            )
         scopes.extend(adapter.extra_manifest_scopes(plan))
         for resource_namespace, resource_type in dict.fromkeys(scopes):
             get_result = run_command(
-                [kubectl_cmd, "get", resource_type, "-n", resource_namespace, "-o", "json"],
+                [
+                    kubectl_cmd,
+                    "get",
+                    resource_type,
+                    "-n",
+                    resource_namespace,
+                    "-o",
+                    "json",
+                ],
                 capture_output=True,
                 check=False,
             )

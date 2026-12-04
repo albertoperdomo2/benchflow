@@ -39,9 +39,16 @@ def resolve_stages(run_plan_json, **paths):
 @click.option("--configmap-name", required=True)
 @click.option("--child-pipeline-name", default="benchflow-e2e")
 @click.option("--parent-execution-name", required=True)
-def matrix_supervisor(namespace, configmap_name, child_pipeline_name, parent_execution_name):
+def matrix_supervisor(
+    namespace, configmap_name, child_pipeline_name, parent_execution_name
+):
     data = read_matrix_run_plans(namespace=namespace, configmap_name=configmap_name)
-    run_matrix_supervisor([load_run_plan_data(item) for item in json.loads(data)], child_execution_name=child_pipeline_name, parent_execution_name=parent_execution_name, benchflow_image=os.environ.get("BENCHFLOW_IMAGE"))
+    run_matrix_supervisor(
+        [load_run_plan_data(item) for item in json.loads(data)],
+        child_execution_name=child_pipeline_name,
+        parent_execution_name=parent_execution_name,
+        benchflow_image=os.environ.get("BENCHFLOW_IMAGE"),
+    )
 
 
 @internal_group.command("cancel-matrix-children")
@@ -57,4 +64,6 @@ def cancel_children(namespace, parent):
 @click.option("--namespace", default="benchflow", envvar="BENCHFLOW_NAMESPACE")
 @click.option("--poll-interval-seconds", type=click.IntRange(min=1), default=10)
 def capacity_controller(namespace, poll_interval_seconds):
-    run_remote_capacity_controller(namespace=namespace, poll_interval_seconds=poll_interval_seconds)
+    run_remote_capacity_controller(
+        namespace=namespace, poll_interval_seconds=poll_interval_seconds
+    )

@@ -643,6 +643,7 @@ def onboard(
             "runner": runner,
             "resources": json.dumps(asdict(resources)),
             "models-pvc": models_pvc,
+            "control-namespace": control,
             "default-target": previous.get("default-target") or target,
             f"target.{target}": json.dumps(
                 {

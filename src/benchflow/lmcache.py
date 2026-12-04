@@ -109,7 +109,9 @@ def lmcache_spec(deployment: ResolvedDeployment) -> LMCacheSpec | None:
     )
 
 
-def connector_config(deployment: ResolvedDeployment, namespace: str | None = None) -> dict[str, Any]:
+def connector_config(
+    deployment: ResolvedDeployment, namespace: str | None = None
+) -> dict[str, Any]:
     return {
         "kv_connector": "LMCacheMPConnector",
         "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
@@ -123,7 +125,11 @@ def connector_config(deployment: ResolvedDeployment, namespace: str | None = Non
 
 
 def configure_lmcache(
-    deployment: ResolvedDeployment, *, model_name: str = "", namespace: str | None = None, previous_namespace: str | None = None
+    deployment: ResolvedDeployment,
+    *,
+    model_name: str = "",
+    namespace: str | None = None,
+    previous_namespace: str | None = None,
 ) -> ResolvedDeployment:
     """Resolve once into the RunPlan; also validate deserialized RunPlans."""
     if lmcache_spec(deployment) is None:
@@ -164,7 +170,9 @@ def configure_lmcache(
             raise ValidationError(
                 "LMCache manages --kv-transfer-config; remove the profile's connector argument"
             ) from exc
-        if previous_namespace and actual == connector_config(deployment, previous_namespace):
+        if previous_namespace and actual == connector_config(
+            deployment, previous_namespace
+        ):
             encoded = json.dumps(expected, separators=(",", ":"), sort_keys=True)
             if "=" in arg:
                 args[index] = "--kv-transfer-config=" + encoded
@@ -209,7 +217,11 @@ def lmcache_identity(plan: ResolvedRunPlan) -> str:
 
 
 def lmcache_documents(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
-    deployment = configure_lmcache(plan.deployment, model_name=plan.model.name, namespace=plan.target_cluster.coordination_namespace)
+    deployment = configure_lmcache(
+        plan.deployment,
+        model_name=plan.model.name,
+        namespace=plan.target_cluster.coordination_namespace,
+    )
     spec = lmcache_spec(deployment)
     if spec is None:
         return []
@@ -302,7 +314,16 @@ def lmcache_documents(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
                 "policyTypes": ["Ingress"],
                 "ingress": [
                     {
-                        "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": deployment.namespace}}, "podSelector": {}}],
+                        "from": [
+                            {
+                                "namespaceSelector": {
+                                    "matchLabels": {
+                                        "kubernetes.io/metadata.name": deployment.namespace
+                                    }
+                                },
+                                "podSelector": {},
+                            }
+                        ],
                         "ports": [{"port": 5555}, {"port": 8080}],
                     },
                     {
@@ -396,9 +417,13 @@ def ensure_lmcache(plan: ResolvedRunPlan, kubectl_cmd: str) -> None:
     spec = lmcache_spec(plan.deployment)
     if spec is None:
         remove_lmcache(kubectl_cmd, plan.target_cluster.coordination_namespace)
-        release_lmcache_gpu_access(kubectl_cmd, plan.target_cluster.coordination_namespace)
+        release_lmcache_gpu_access(
+            kubectl_cmd, plan.target_cluster.coordination_namespace
+        )
         return
-    gpu_access = ensure_lmcache_gpu_access(kubectl_cmd, plan.target_cluster.coordination_namespace)
+    gpu_access = ensure_lmcache_gpu_access(
+        kubectl_cmd, plan.target_cluster.coordination_namespace
+    )
     selector = {
         **plan.deployment.runtime.node_selector,
         "nvidia.com/gpu.present": "true",
@@ -476,7 +501,9 @@ def require_lmcache(plan: ResolvedRunPlan, kubectl_cmd: str) -> None:
         return
     from .platform_state import load_cluster_platform_state, setup_key_for_plan
 
-    state = load_cluster_platform_state(kubectl_cmd, plan.target_cluster.coordination_namespace)
+    state = load_cluster_platform_state(
+        kubectl_cmd, plan.target_cluster.coordination_namespace
+    )
     if state.get("installed_key") != setup_key_for_plan(plan):
         raise ValidationError(
             "LMCache platform state does not match this RunPlan; run platform setup before deploying"

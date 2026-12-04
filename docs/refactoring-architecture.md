@@ -1,6 +1,6 @@
 # BenchFlow Refactoring Architecture
 
-> **Status:** Implementation in progress on `refactor/modular-pipeline`. The branch includes the offline compatibility suite and standalone bundle, report and MLflow commands.
+> Implemented on `refactor/modular-pipeline`. The [delivery record](#implemented-on-the-refactor-branch) summarizes local qualification and identifies the checks that need a real cluster.
 > **Where:** all refactoring work happens on a dedicated branch in its own git worktree. Breaking CLI changes are allowed.
 
 This version replaces the earlier draft and its appended architecture review. Where the two disagreed, the review's position was kept; its evidence and acceptance checks are carried into [the delivery plan](#13-delivery-plan) and [Appendix A](#appendix-a-compatibility-baseline).
@@ -48,58 +48,55 @@ This version replaces the earlier draft and its appended architecture review. Wh
 
 ## 3. Couplings identified before implementation
 
-These couplings, more than missing base classes, are what stop steps from running on their own.
+These observations describe BenchFlow before the refactor. The source links in this section point to that revision.
 
-1. **Remote targets work by having the CLI re-run itself.** A Tekton step runs `bflow benchmark run`. On a remote target, that command starts a Job on the target which runs `bflow benchmark run` again with the target removed. The same pattern repeats for artifacts, metrics and model download: 8 `target_cluster.enabled()` branches across 6 files. [Example](../src/benchflow/toolbox/benchmark.py#L149)
-2. **Results are fetched lazily.** On remote targets, collected files stay on the target's results volume. `upload_to_mlflow` fetches them, generates reports, publishes and then empties the local directory. [Upload lifecycle](../src/benchflow/mlflow_upload.py#L708)
-3. **MLflow is built into the benchmark runners.** There are separate `run_benchmark_with_mlflow` and `run_benchmark_without_mlflow` paths, with about 130 MLflow references across `runtime.py` and `aiperf.py`. [Runner](../src/benchflow/benchmark/runtime.py#L1385)
-4. **The MLflow artifact tree differs from the local layout.** Upload re-roots benchmark files by type into `results/`, `logs/`, `reports/` and `benchmark/`. [Re-rooting](../src/benchflow/mlflow_upload.py#L441)
+1. **Remote targets work by having the CLI re-run itself.** A Tekton step runs `bflow benchmark run`. On a remote target, that command starts a Job on the target which runs `bflow benchmark run` again with the target removed. The same pattern repeats for artifacts, metrics and model download: 8 `target_cluster.enabled()` branches across 6 files. [Example](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/toolbox/benchmark.py#L149)
+2. **Results are fetched lazily.** On remote targets, collected files stay on the target's results volume. `upload_to_mlflow` fetches them, generates reports, publishes and then empties the local directory. [Upload lifecycle](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/mlflow_upload.py#L708)
+3. **MLflow is built into the benchmark runners.** There are separate `run_benchmark_with_mlflow` and `run_benchmark_without_mlflow` paths, with about 130 MLflow references across `runtime.py` and `aiperf.py`. [Runner](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/benchmark/runtime.py#L1385)
+4. **The MLflow artifact tree differs from the local layout.** Upload re-roots benchmark files by type into `results/`, `logs/`, `reports/` and `benchmark/`. [Re-rooting](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/mlflow_upload.py#L441)
 5. **State is passed implicitly:**
    - environment variables: `EXECUTION_NAME`, `BENCHFLOW_TARGET_KUBECONFIG_WORKSPACE`, `BENCHFLOW_REMOTE_IMAGE`
    - marker files: `.benchflow-artifacts-ready`, `remote-target-artifacts.json`, `.mlflow-run-id`
-   - `use_kubeconfig`, which changes `KUBECONFIG` for the whole process ([source](../src/benchflow/cluster.py#L128))
+   - `use_kubeconfig`, which changes `KUBECONFIG` for the whole process ([source](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/cluster.py#L128))
 6. **One namespace field decides six locations.** `plan.deployment.namespace` is used for:
    - the PipelineRun
    - the Kueue LocalQueue and Workload
    - the submission ConfigMap
-   - the platform-state record and setup lock ([lock](../src/benchflow/platform_state.py#L220))
-   - the whole-node leases ([leases](../src/benchflow/node_exclusive.py#L165))
+   - the platform-state record and setup lock ([lock](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/platform_state.py#L220))
+   - the whole-node leases ([leases](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/node_exclusive.py#L165))
    - the workload on the target
 
-   PVC, ServiceAccount and Secret names are also hardcoded ([PVC](../src/benchflow/orchestration/tekton.py#L140)). The controller watches a single namespace.
-7. **Reservations follow PipelineRuns only.** The controller releases a reservation when its PipelineRun finishes, or when both the PipelineRun and its submission ConfigMap are gone. It derives the active setup key only from admitted reservations. A deployment without a reservation is invisible to setup-key ordering. [Release](../src/benchflow/kueue.py#L1301) · [Active key](../src/benchflow/kueue.py#L1356)
-8. **The matrix supervisor bypasses admission.** It runs platform setup before its children are admitted. [Supervisor](../src/benchflow/orchestration/service.py#L474)
-9. **llm-d deploys can't be previewed.** `deploy_llmd` clones the guide, edits files in place and runs `helm install` in one function. RHOAI and vLLM already have renderers. [deploy_llmd](../src/benchflow/deploy/llmd.py#L2865)
-10. **Deployment `options` is an untyped dict.** About 16 keys, including `lmcache`, `storage_offloading`, `distributed`, `mooncake_store`, `epp_config` and `startup_probe`. [DeploymentProfileSpec](../src/benchflow/contracts/models.py)
+   PVC, ServiceAccount and Secret names are also hardcoded ([PVC](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/orchestration/tekton.py#L140)). The controller watches a single namespace.
+7. **Reservations follow PipelineRuns only.** The controller releases a reservation when its PipelineRun finishes, or when both the PipelineRun and its submission ConfigMap are gone. It derives the active setup key only from admitted reservations. A deployment without a reservation is invisible to setup-key ordering. [Release](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/kueue.py#L1301) · [Active key](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/kueue.py#L1356)
+8. **The matrix supervisor bypasses admission.** It runs platform setup before its children are admitted. [Supervisor](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/orchestration/service.py#L474)
+9. **llm-d deploys can't be previewed.** `deploy_llmd` clones the guide, edits files in place and runs `helm install` in one function. RHOAI and vLLM already have renderers. [deploy_llmd](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/deploy/llmd.py#L2865)
+10. **Deployment `options` is an untyped dict.** About 16 keys, including `lmcache`, `storage_offloading`, `distributed`, `mooncake_store`, `epp_config` and `startup_probe`. [DeploymentProfileSpec](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/models.py)
 11. **Platform branching is scattered.** There are 31 `platform ==` / `platform in` branches across 10 files.
-12. **The installed package can't find its profiles.** `profiles/` and `tekton/` live at the repo root and are found by searching upward for `pyproject.toml`. [Discovery](../src/benchflow/cluster.py#L86)
-13. **The CLI has two layers and 21 top-level groups.** Click commands are converted to `argparse.Namespace` ([adapter](../src/benchflow/commands/shared.py#L57)). Each experiment command carries 34 options ([options](../src/benchflow/commands/shared.py#L538)). The Tekton tasks mix `bflow task …`, public commands, and inline shell that coordinates through marker files.
-14. **A pipeline binding is broken.** `benchflow-e2e` passes `ENABLED` to `wait-for-endpoint` but not to `verify-completions-endpoint`, so `execution.verify_completions: false` is ignored. [Binding](../tekton/pipelines/e2e.yaml#L141) · [Task](../tekton/tasks/common/verify-completions-endpoint.yaml#L19)
-15. **The run report needs more than benchmark output.** It requires a `metrics/` directory and integer `replicas` and `tp` in `metadata.json` before it draws any benchmark plot. [Inputs](../src/benchflow/benchmark/run_report.py#L124) · [Metadata](../src/benchflow/benchmark/run_report.py#L545)
+12. **The installed package can't find its profiles.** `profiles/` and `tekton/` live at the repo root and are found by searching upward for `pyproject.toml`. [Discovery](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/cluster.py#L86)
+13. **The CLI has two layers and 21 top-level groups.** Click commands are converted to `argparse.Namespace` ([adapter](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/commands/shared.py#L57)). Each experiment command carries 34 options ([options](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/commands/shared.py#L538)). The Tekton tasks mix `bflow task …`, public commands, and inline shell that coordinates through marker files.
+14. **A pipeline binding is broken.** `benchflow-e2e` passes `ENABLED` to `wait-for-endpoint` but not to `verify-completions-endpoint`, so `execution.verify_completions: false` is ignored. [Binding](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/tekton/pipelines/e2e.yaml#L141) · [Task](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/tekton/tasks/common/verify-completions-endpoint.yaml#L19)
+15. **The run report needs more than benchmark output.** It requires a `metrics/` directory and integer `replicas` and `tp` in `metadata.json` before it draws any benchmark plot. [Inputs](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/benchmark/run_report.py#L124) · [Metadata](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/benchmark/run_report.py#L545)
 16. **Profiles are duplicated.** There are 241 profiles. Many differ by one value: `rhoai-cpu-kv-offload-{32,64,96,160,256,512}g`, and 38 seed variants (`-s42`, `-s123`, `-s456`).
 17. **Scripts drive the CLI as an API.** Repo-root launchers run matrices serially by polling `bflow experiment list --format json`.
 
 ---
 
-## 4. Target package layout
+## 4. Package layout
 
-```text
-src/benchflow/
-  contracts/     Experiment, profile kinds, RunPlan, BundleManifest, DeploymentRef (data only)
-  config/        profile catalog (built-in + user dirs, extends), resolver, matrix expansion, --set
-  kube/          KubeContext (explicit kubeconfig + namespace), client helpers, executors
-  platforms/     Platform base class; llmd/, rhoai/, vllm/
-  features/      lmcache, tracing, storage_offloading, mooncake, host_paths, ... (typed options + hooks)
-  benchmarks/    BenchmarkRunner and ResultReader base classes; guidellm/, aiperf/ (+agentx), inference_perf/, forge/ (reader only)
-  captures/      nsys, epp_pprof, serving_diagnostics, lmcache_readback
-  bundle/        read, write, validate, import external tool output
-  mlflow/        publish (idempotent, resumable) and download (MLflow run -> bundle)
-  reporting/     bundles -> HTML: run report, comparison, metrics viewer, tracing report
-  cluster/       bootstrap roles, Kueue controller, coordination (platform state, setup lock, node leases)
-  orchestration/ Tekton render/submit/watch/cancel, matrix supervisor
-  cli/           thin Click commands, one module per group
-  assets/        bootstrap manifests, Tekton tasks and pipelines, built-in profiles, images, skill
-```
+| Location under `src/benchflow/` | Responsibility |
+|---|---|
+| `contracts/` | Portable Experiments, profiles, RunPlans, bundle manifests and deployment references |
+| `config/`, `loaders.py`, `plans.py`, `matrix.py` | Catalogs, inheritance, selection, overrides and resolution |
+| `kube/`, `remote_jobs.py` | Kubernetes contexts, namespace configuration, executors, target Jobs and evidence recovery |
+| `platforms/`, `renderers/`, `deployment_lifecycle.py` | Serving platforms, manifests, deployment ownership, readiness and reservation handoff |
+| `features/`, `captures/` | Shared services, pod configuration, benchmark-window capture and artifact collection |
+| `benchmarks/`, `benchmark/` | Runner and reader interfaces, tool adapters and benchmark runtime |
+| `bundle/`, `mlflow/`, `reporting/` | File bundles, tracking-store transfers, metrics, comparisons and HTML reports |
+| `toolbox/` | Operational actions shared by standalone and pipeline callers |
+| `bootstrap_roles.py`, `kueue.py`, `platform_state.py`, `node_exclusive.py` | Installation roles, admission and shared target state |
+| `orchestration/` | PipelineRun rendering, submission, cancellation, matrix supervision and finalization |
+| `cli.py`, `commands/` | Click entry point and thin command adapters |
+| `assets/` | Installed profiles, Tekton definitions, bootstrap resources, images and skill |
 
 **Import rules**, enforced by a test:
 
@@ -113,7 +110,7 @@ src/benchflow/
 
 ## 5. Interfaces
 
-Base classes exist only where two or more implementations do. Single-implementation concerns (MLflow, Tekton) stay plain modules.
+The interface sketches below describe responsibilities. The [extension guide](site/guides/extending.rst) points to the implemented interfaces. MLflow and Tekton each have one implementation.
 
 ### 5.1 `Platform`
 
@@ -139,7 +136,7 @@ class Platform(ABC):
 - Probing the endpoint (`/v1/models`, then a test completion) needs the cluster network, especially with `endpoint_scope: internal`. So `deploy wait` runs the probe through the executor ([5.4](#54-executor)).
 - Nothing in `apply` assumes the caller can reach a Service on the target.
 
-`render` produces everything `apply` needs and writes it to the bundle. For llm-d, it clones the guide, applies the patches to the guide's values and overlays, and runs `helm template`/`kustomize build` for a reviewable manifest set. `apply` installs from that same patched guide.
+`render` produces everything `apply` needs and writes it to the bundle. For llm-d, render uses the selected guide, patches its values and overlays, and runs Helm and Kustomize. Apply verifies the preview digest and submits the recorded manifests.
 
 ### 5.2 Features
 
@@ -186,7 +183,7 @@ BenchFlow selects an executor for each step from the resolved target, the caller
 
 Kubeconfig and namespace travel in an explicit `KubeContext`; nothing changes process-wide environment variables.
 
-**Results volume:** target Jobs write to a results PVC in the deployment namespace on the target. It outlives the Job pod so the executor can copy the output back, as the current remote Jobs do with `benchmark-results` ([source](../src/benchflow/remote_jobs.py#L29)).
+**Results volume:** target Jobs write to a results PVC in the deployment namespace on the target. The claim outlives the Job pod. The executor records the Job identity before submission so finalization can recover partial evidence. [Target executor](../src/benchflow/kube/executors.py)
 
 ### 5.5 Bootstrap components
 
@@ -252,7 +249,7 @@ The run bundle is the on-disk contract between producers (pipeline steps, standa
 
 **`bflow mlflow download <run-id> -o <dir>`** recovers the parameters, tags, metric steps and artifacts into a bundle.
 
-On a laptop, `bundle init` and `report run` use local files. Publishing and downloading need only the MLflow tracking URI and credentials. This moves the current uploader's Grafana Route lookup into collection, where cluster access is available. [Current Grafana lookup](../src/benchflow/mlflow_upload.py#L751)
+On a laptop, `bundle init` and `report run` use local files. Publishing and downloading need only the MLflow tracking URI and credentials. Collection records Grafana metadata while cluster access is available. [Artifact collection](../src/benchflow/toolbox/artifacts.py)
 
 **What goes away:**
 
@@ -384,11 +381,11 @@ One finalize task replaces the marker files shared by today's parallel `finally`
 
 Deletion or handoff happens before reporting and publication, so an MLflow outage cannot strand the deployment. If deletion or transfer itself fails, the controller keeps the reservation until it confirms the recorded action. A failed publication leaves the bundle and `publish.json` on the execution results PVC for a later `bflow mlflow publish` retry.
 
-For a running PipelineRun, `bflow experiment cancel` requests Tekton's `CancelledRunFinally` status. This schedules the finalizer and gives a cancelled run the same cleanup or handoff as an ordinary completion. The current `oc` fallback sends `Cancelled`, which skips pending `finally` tasks. [Current cancellation path](../src/benchflow/orchestration/tekton.py#L693) · [Tekton cancellation semantics](https://tekton.dev/docs/pipelines/pipelineruns/#gracefully-cancelling-a-pipelinerun)
+For a running PipelineRun, `bflow experiment cancel` requests Tekton's `CancelledRunFinally` status. This schedules the finalizer and gives a cancelled run the same cleanup or handoff as an ordinary completion. An interrupted matrix supervisor also cancels its unfinished children. The controller handles a queued child’s cancellation if it races admission. [Cancellation](../src/benchflow/orchestration/service.py) · [Tekton cancellation semantics](https://tekton.dev/docs/pipelines/pipelineruns/#gracefully-cancelling-a-pipelinerun)
 
-The PipelineRun sets `timeouts.tasks` below `timeouts.pipeline` to reserve time for finalization after a task deadline. Today only `timeouts.pipeline` is set.
+The PipelineRun sets `timeouts.tasks` below `timeouts.pipeline` to reserve time for finalization after a task deadline.
 
-**No teardown inside pipelines:** the `TEARDOWN` pipeline parameter goes away (no CLI command sets it today). Teardown is exclusive across the target and is only `bflow platform teardown`.
+Use `bflow platform teardown` for exclusive teardown across a target.
 
 On any cluster, steps that need network access or volumes unavailable to the calling pod dispatch through `TargetJobExecutor`. Each task returns its evidence to the bundle before it finishes. [Executor selection](#54-executor)
 
@@ -413,7 +410,7 @@ A test checks every pipeline parameter binding against the task's declared param
 | `bundle` | `init`, `validate`, `compare-replays` |
 | `profiles` | `list`, `show` |
 | `image`, `skill` | `build`, `install` (unchanged) |
-| `internal` (hidden) | `resolve-stages`, `finalize`, `matrix-supervisor`, `capacity-controller`, `probe` |
+| `internal` (hidden) | `resolve-stages`, `finalize`, `matrix-supervisor`, `cancel-matrix-children`, `capacity-controller`, `probe` |
 
 **Rules:**
 
@@ -491,7 +488,9 @@ Build the site with Sphinx and the Read the Docs theme. Use accessible navigatio
 - The wheel carries the base profile and Tekton catalogs. Single-parent inheritance and an opt-in study catalog replace duplicate definitions. The missing 24 GiB RHOAI offload profile now resolves. LMCache examples require a supplied runtime image. [Study catalog](../studies/README.md)
 - The searchable GitHub Pages site has working quickstarts, an extension guide, troubleshooting and a CLI reference generated from Click. [Site source](site/index.rst) · [Build and deployment workflow](../.github/workflows/docs.yaml)
 
-Local qualification covers the shipped catalogs, rendered PipelineRuns, fake cluster APIs, actual llm-d Helm and Kustomize inputs, and a local MLflow tracking store. The real-cluster checks in the delivery table still require a separately authorized run. This section records current behavior; the original problem statements and compatibility baseline below describe the starting point.
+The clean-checkout compatibility suite covers 119 experiments. With the default inputs, 116 resolve to 766 child or single PipelineRuns and 85 matrix supervisors. Three LMCache examples require a supplied runtime image. The suite also exercises two local experimental inputs when present. [Compatibility snapshot](../tests/fixtures/pipelinerun-compatibility.json)
+
+Local qualification covers the shipped catalogs, rendered PipelineRuns, fake cluster APIs, actual llm-d Helm and Kustomize inputs, and a local MLflow tracking store. The delivery table identifies the live cluster checks that remain pending. The problem statements and Appendix A record the pre-refactor baseline.
 
 ### Sequence
 
@@ -532,8 +531,8 @@ Starting at v0.9.0 removes BenchFlow's dedicated render-service path along with 
 **What changes:**
 
 - **Kept:** the router-chart recipe layout only, minimum v0.9.0. The loader rejects `repo_ref` versions below v0.9.0; named refs such as `main` stay allowed.
-- **Deleted:** the pre-recipe guide layout, the scheduler-recipe layout, the dedicated render-service path for precise-prefix, and the version parsing in [`llmd_layout.py`](../src/benchflow/llmd_layout.py#L6).
-- **Profiles:** the 12 pinned to v0.6.0–v0.8.0 are moved to v0.9.0 or retired. That includes three that experiments depend on: `llm-d-optimized-baseline-gateway` (v0.8.0, used by the quickstart smoke experiment), and `llm-d-inference-scheduling` and `llm-d-precise-prefix-cache` (both v0.6.0). The quickstart smoke profile is migrated and run on a cluster in this slice. The affected experiments are listed in [Appendix A](#appendix-a-compatibility-baseline).
+- **Deleted:** the pre-recipe guide layout, the scheduler-recipe layout, the dedicated render-service path for precise-prefix, and the [old layout detection](https://github.com/albertoperdomo2/benchflow/blob/509b28eaa165547ab62b8f5a4b6f3abbffc2f182/src/benchflow/llmd_layout.py#L6).
+- **Profiles:** the 12 pinned to v0.6.0–v0.8.0 are moved to v0.9.0 or retired. That includes three that experiments depend on: `llm-d-optimized-baseline-gateway` (v0.8.0, used by the quickstart smoke experiment), and `llm-d-inference-scheduling` and `llm-d-precise-prefix-cache` (both v0.6.0). The migrated quickstart and precise-prefix guide render offline. Their live deployment check is still pending. The affected experiments are listed in [Appendix A](#appendix-a-compatibility-baseline).
 
 ---
 

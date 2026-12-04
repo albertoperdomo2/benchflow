@@ -1,4 +1,5 @@
 """Shared Plotly document, typography and panels for offline HTML reports."""
+
 from __future__ import annotations
 
 import html

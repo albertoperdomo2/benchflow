@@ -28,10 +28,24 @@ def command_reference(app, docname, source):
             command = group.get_command(parent, name)
             if command.hidden:
                 continue
-            with click.Context(command, info_name=name, parent=parent, terminal_width=88) as ctx:
+            with click.Context(
+                command, info_name=name, parent=parent, terminal_width=88
+            ) as ctx:
                 heading = ctx.command_path
-                lines.extend([heading, "=" * len(heading) if parent.parent is None else "-" * len(heading), "", ".. code-block:: text", ""])
-                lines.extend("   " + line for line in command.get_help(ctx).splitlines())
+                lines.extend(
+                    [
+                        heading,
+                        "=" * len(heading)
+                        if parent.parent is None
+                        else "-" * len(heading),
+                        "",
+                        ".. code-block:: text",
+                        "",
+                    ]
+                )
+                lines.extend(
+                    "   " + line for line in command.get_help(ctx).splitlines()
+                )
                 lines.append("")
                 if isinstance(command, click.Group):
                     lines.extend(pages(command, ctx))

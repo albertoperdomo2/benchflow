@@ -40,4 +40,4 @@ python -m pip install '.[docs]'
 python -m sphinx -W --keep-going -b html docs/site /tmp/benchflow-docs
 ```
 
-Open `/tmp/benchflow-docs/index.html`. Pull requests build the site and exercise the examples. The workflow deploys from `main` when the repository's Pages publishing source is GitHub Actions. [Documentation index](docs/site/index.rst) · [Contributor and operator notes](docs/ADVANCED.md) · [Architecture](docs/refactoring-architecture.md)
+Open `/tmp/benchflow-docs/index.html`. Pull requests build the site and exercise the examples. The workflow deploys from `main` when the repository's Pages publishing source is GitHub Actions. [GitHub Pages site](https://albertoperdomo2.github.io/benchflow/) · [Documentation source](docs/site/index.rst) · [Contributor and operator notes](docs/ADVANCED.md) · [Architecture](docs/refactoring-architecture.md)

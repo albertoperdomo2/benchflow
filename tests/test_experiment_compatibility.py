@@ -77,7 +77,10 @@ def _snapshot(path: Path, catalog: ProfileCatalog) -> dict[str, str | int]:
 
 @pytest.fixture(scope="module")
 def catalog():
-    return {"experiments": ProfileCatalog.load(), "studies": ProfileCatalog.load(ROOT / "studies/profiles")}
+    return {
+        "experiments": ProfileCatalog.load(),
+        "studies": ProfileCatalog.load(ROOT / "studies/profiles"),
+    }
 
 
 def test_snapshot_covers_catalog():
@@ -95,7 +98,10 @@ def test_experiment_renders_and_reloads(name, catalog):
 if __name__ == "__main__":
     if sys.argv[1:] != ["--update"]:
         raise SystemExit("Pass --update to regenerate the compatibility snapshot")
-    profiles = {"experiments": ProfileCatalog.load(), "studies": ProfileCatalog.load(ROOT / "studies/profiles")}
+    profiles = {
+        "experiments": ProfileCatalog.load(),
+        "studies": ProfileCatalog.load(ROOT / "studies/profiles"),
+    }
     snapshot = {}
     for name in sorted(_examples() | OPTIONAL_EXAMPLES):
         path = ROOT / name

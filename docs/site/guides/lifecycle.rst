@@ -32,12 +32,6 @@ reference for a benchmark and both kinds of evidence collection.
    bflow collect metrics --deployment-ref ./release/deployment-ref.json --bundle ./run
    bflow report run ./run
 
-To benchmark an existing external endpoint from a laptop, install the chosen
-benchmark tool locally, set ``spec.target.base_url`` to its root URL and
-``spec.target.endpoint_scope`` to ``external``. Use the saved RunPlan with
-``bflow benchmark run runplan.json --bundle ./run``. Target-side captures
-or mounts can still require a target Job.
-
 Use the reference again to release the GPUs. From a new shell, list releases
 and pass a release name and its execution namespace to ``deploy wait`` or
 ``deploy delete``.
@@ -50,3 +44,40 @@ and pass a release name and its execution namespace to ``deploy wait`` or
 
 Use ``bflow platform teardown smoke.yaml`` when removing the shared platform.
 Other serving reservations on the same target must drain first.
+
+
+Benchmark an existing endpoint
+------------------------------
+
+This example runs GuideLLM on your laptop against an OpenAI-compatible server
+at ``http://127.0.0.1:8000``. Install GuideLLM 0.7.3 in the environment where
+you run ``bflow``. Use the server's root URL and its served model name in
+``external.yaml``. The smoke profile runs one concurrent request stream for
+up to a minute and uses the model's Hugging Face tokenizer.
+
+.. code-block:: yaml
+   :caption: external.yaml
+
+   apiVersion: benchflow.io/v1alpha1
+   kind: Experiment
+   metadata:
+     name: external-smoke
+   spec:
+     model:
+       name: Qwen/Qwen3-0.6B
+     deployment_profile: vllm
+     benchmark_profile: guidellm-smoke
+     metrics_profile: default
+     target:
+       base_url: http://127.0.0.1:8000
+       endpoint_scope: external
+
+.. code-block:: bash
+
+   bflow experiment resolve external.yaml --format json > external-plan.json
+   bflow benchmark run external-plan.json --bundle ./external-run
+   bflow report run ./external-run
+
+Open ``external-run/reports/run.html`` to see the measurements. The target
+and smoke profile in this example use the local executor and need no cluster
+credentials.

@@ -66,9 +66,7 @@ def test_smoke_cli_preserves_nsys_backend_and_capture_duration(tmp_path):
 @pytest.fixture
 def plan():
     plan = resolve_experiment_matrix(
-        load_experiment(
-            ROOT / "experiments/vllm/inkling2-kv-offload-regression.yaml"
-        ),
+        load_experiment(ROOT / "experiments/vllm/inkling2-kv-offload-regression.yaml"),
         ProfileCatalog.load(ROOT / "profiles"),
     )[0]
     plan.execution.profiling = ProfilingSpec(
@@ -374,11 +372,14 @@ def test_toolbox_connects_capture_lifecycle(plan, tmp_path, monkeypatch):
         return "run-id", "start", "end"
 
     monkeypatch.setattr(toolbox, "run_benchmark", run)
-    toolbox.run_plan_benchmark(
-        plan, target_url="http://example", bundle=tmp_path
-    )
+    toolbox.run_plan_benchmark(plan, target_url="http://example", bundle=tmp_path)
     assert calls == ["prepare", "start", "finish"]
-    assert json.loads((tmp_path / "bundle.json").read_text())["tags"]["profiling_diagnostic"] == "true"
+    assert (
+        json.loads((tmp_path / "bundle.json").read_text())["tags"][
+            "profiling_diagnostic"
+        ]
+        == "true"
+    )
 
 
 def _session(plan, tmp_path, monkeypatch):

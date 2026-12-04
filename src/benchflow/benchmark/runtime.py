@@ -16,6 +16,7 @@ log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
 configure_logging(log_level)
 logger = logging.getLogger(__name__)
 
+
 class BenchmarkExecutionError(RuntimeError):
     """The native process, preflight or replay auditor failed."""
 
@@ -292,10 +293,6 @@ def build_guidellm_v07_command(
     for key, value in args.items():
         _append_guidellm_cli_arg(cmd, key, value)
     return cmd
-
-
-
-
 
 
 def parse_multiturn_expression(expression: str, concurrency: int) -> str:
@@ -608,8 +605,6 @@ def _run_guidellm_pre_warmup(
         output_path=output_json,
         environment=environment,
     )
-
-
 
 
 def _run_and_process_benchmark(

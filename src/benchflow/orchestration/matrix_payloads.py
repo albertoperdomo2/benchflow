@@ -195,8 +195,12 @@ def read_matrix_run_plans(*, namespace: str, configmap_name: str) -> str:
     return decode_matrix_run_plans_configmap(payload)
 
 
-def write_matrix_run_plans_file(*, namespace: str, configmap_name: str, output_file: Path) -> None:
-    raw_payload = read_matrix_run_plans(namespace=namespace, configmap_name=configmap_name)
+def write_matrix_run_plans_file(
+    *, namespace: str, configmap_name: str, output_file: Path
+) -> None:
+    raw_payload = read_matrix_run_plans(
+        namespace=namespace, configmap_name=configmap_name
+    )
     output_file.parent.mkdir(parents=True, exist_ok=True)
     output_file.write_text(raw_payload, encoding="utf-8")
 

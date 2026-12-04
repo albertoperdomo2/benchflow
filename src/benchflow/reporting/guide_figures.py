@@ -36,8 +36,6 @@ FIGURE_WIDTH = 640
 SUBTITLE_WRAP = 52
 
 
-
-
 def title_text(title: str, subtitle: str) -> str:
     wrapped = "<br>".join(fill(subtitle, width=SUBTITLE_WRAP).splitlines())
     return (
@@ -70,10 +68,6 @@ def target_load_axis_title(rows: list[dict], *, per_gpu: bool = False) -> str:
 def load_hover_label(rows: list[dict]) -> str:
     axis_label = load_axis_label(rows)
     return "Load point" if axis_label == "Load" else axis_label
-
-
-
-
 
 
 def apply_layout(
@@ -145,8 +139,6 @@ def apply_log_concurrency_axis(
         fig.update_xaxes(**kwargs)
     else:
         fig.update_yaxes(**kwargs)
-
-
 
 
 def discrete_colorscale(colors: list[str]) -> list[list[float | str]]:

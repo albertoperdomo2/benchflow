@@ -55,16 +55,33 @@ def report_run(
         measurements = defaultdict(list)
         for sample in read_metric_history(bundle, manifest):
             measurements[sample.key].append(sample)
-        if not measurements and manifest.outcome not in {"failed", "cancelled", "killed"}:
-            raise ValidationError("No Inference Perf lifecycle measurements in the bundle")
+        if not measurements and manifest.outcome not in {
+            "failed",
+            "cancelled",
+            "killed",
+        }:
+            raise ValidationError(
+                "No Inference Perf lifecycle measurements in the bundle"
+            )
         label = manifest.version_label or bundle.name
         archived = (bundle / METRIC_HISTORY_PATH).is_file()
-        figures = [metric_figure(key, [(label, REPORT_COLOR_PALETTE[0], archived, samples)])
-                   for key, samples in sorted(measurements.items())]
-        details = [escape(str(value)) for value in (manifest.model, manifest.outcome, manifest.error_summary) if value]
+        figures = [
+            metric_figure(key, [(label, REPORT_COLOR_PALETTE[0], archived, samples)])
+            for key, samples in sorted(measurements.items())
+        ]
+        details = [
+            escape(str(value))
+            for value in (manifest.model, manifest.outcome, manifest.error_summary)
+            if value
+        ]
         if not figures:
             details.append("No lifecycle measurements were recorded.")
-        render_report_html(title=title or "Inference Perf run report", subtitle_lines=details, figures=figures, output_path=output)
+        render_report_html(
+            title=title or "Inference Perf run report",
+            subtitle_lines=details,
+            figures=figures,
+            output_path=output,
+        )
         result = output
     else:
         if manifest.tool not in {

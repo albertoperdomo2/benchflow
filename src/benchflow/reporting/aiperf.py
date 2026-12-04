@@ -3,9 +3,6 @@ from __future__ import annotations
 import json
 
 
-
-
-
 import html
 
 import re
@@ -20,7 +17,14 @@ from urllib.parse import urlparse
 import plotly.graph_objects as go
 
 
-from ..reporting.html import (_COLORS, _HEADER_WIDTH, _REPORT_FONT, _apply_axis_style, render_metric_panel as _render_comparison_metric_panel_section, render_report_html as _render_report_html)
+from ..reporting.html import (
+    _COLORS,
+    _HEADER_WIDTH,
+    _REPORT_FONT,
+    _apply_axis_style,
+    render_metric_panel as _render_comparison_metric_panel_section,
+    render_report_html as _render_report_html,
+)
 
 from ..resources import builtin_profiles
 
@@ -32,13 +36,12 @@ from ..benchmarks.readers import AIPERF_READER
 from ..contracts.models import ValidationError
 
 
-
-
-
-from ..reporting.metric_profiles import (build_run_metric_panels, find_metrics_artifacts_dir)
+from ..reporting.metric_profiles import (
+    build_run_metric_panels,
+    find_metrics_artifacts_dir,
+)
 
 if TYPE_CHECKING:
-
     from ..contracts import BundleManifest
 
 _PUBLIC_DATASET_LABELS = {
@@ -59,6 +62,7 @@ _AIPERF_BRANCH_STATS_RE = re.compile(
     r"BranchOrchestrator stats: .*?\bspawned=(?P<spawned>[\d,]+)\b.*?\bcompleted=(?P<completed>[\d,]+)\b.*?\berrored=(?P<errored>[\d,]+)\b"
 )
 
+
 def _as_float(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
@@ -66,6 +70,7 @@ def _as_float(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
 
 def _parse_int(raw: str) -> float | None:
     cleaned = str(raw or "").replace(",", "").strip()
@@ -75,6 +80,7 @@ def _parse_int(raw: str) -> float | None:
         return float(int(cleaned))
     except ValueError:
         return None
+
 
 def _load_aiperf_log_session_metrics(path: Path) -> dict[str, Any]:
     if not path.exists():
@@ -153,6 +159,7 @@ def _load_aiperf_log_session_metrics(path: Path) -> dict[str, Any]:
         }
     return session_metrics
 
+
 def _load_jsonl_analysis(path: Path, *, partial: bool = False) -> dict[str, Any]:
     distributions: dict[str, list[float]] = {
         "request_latency": [],
@@ -185,6 +192,7 @@ def _load_jsonl_analysis(path: Path, *, partial: bool = False) -> dict[str, Any]
                     distributions[name].append(float(value))
     return {"distributions": distributions, "skipped": skipped}
 
+
 def _load_aiperf_session_analysis(
     *,
     jsonl_path: Path | None = None,
@@ -205,6 +213,7 @@ def _load_aiperf_session_analysis(
         "skipped": jsonl_analysis.get("skipped", 0),
     }
 
+
 def _resolve_output_path(
     *,
     default_filename: str,
@@ -223,6 +232,7 @@ def _resolve_output_path(
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
 
+
 def _full_label_for_run(run_payload: dict[str, Any]) -> str:
     version = str(run_payload.get("version") or "unknown").strip()
     accelerator = str(run_payload.get("accelerator") or "unknown").strip()
@@ -230,6 +240,7 @@ def _full_label_for_run(run_payload: dict[str, Any]) -> str:
     pp = run_payload.get("pp")
     replicas = run_payload.get("replicas")
     return f"{version} | {accelerator} | tp={tp} | pp={pp} | r={replicas}"
+
 
 def _comparison_model_name(runs_data: list[dict[str, Any]]) -> str:
     if not runs_data:
@@ -249,6 +260,7 @@ def _comparison_model_name(runs_data: list[dict[str, Any]]) -> str:
     if isinstance(model_names, list) and model_names:
         return str(model_names[0]).strip() or "unknown"
     return str(runs_data[0].get("model") or "unknown").strip() or "unknown"
+
 
 def _comparison_dataset_label(runs_data: list[dict[str, Any]]) -> str:
     if not runs_data:
@@ -295,6 +307,7 @@ def _comparison_dataset_label(runs_data: list[dict[str, Any]]) -> str:
         return Path(urlparse(dataset_url).path).name or dataset_url
     return "unknown"
 
+
 def _session_metric_value(
     session_metrics: dict[str, Any], metric_name: str, stat_name: str = "avg"
 ) -> float | None:
@@ -302,6 +315,7 @@ def _session_metric_value(
     if not isinstance(metric, dict):
         return None
     return _as_float(metric.get(stat_name))
+
 
 def _has_session_metrics(run_data: dict[str, Any]) -> bool:
     session_metrics = run_data.get("session_metrics")
@@ -313,12 +327,14 @@ def _has_session_metrics(run_data: dict[str, Any]) -> bool:
         )
     )
 
+
 def _format_number(value: float | None, *, precision: int = 0) -> str:
     if value is None:
         return "—"
     if precision <= 0:
         return f"{value:,.0f}"
     return f"{value:,.{precision}f}"
+
 
 def _render_session_profile_table(runs_data: list[dict[str, Any]]) -> str:
     available_runs = [
@@ -417,6 +433,7 @@ def _render_session_profile_table(runs_data: list[dict[str, Any]]) -> str:
 </section>
 """
 
+
 def _summary_table_figure(summary: dict[str, Any]) -> go.Figure:
     rows = [
         ("Request throughput", _nested_metric_value(summary, "request_throughput")),
@@ -472,8 +489,10 @@ def _summary_table_figure(summary: dict[str, Any]) -> go.Figure:
     )
     return figure
 
+
 def _default_report_metrics_yaml_path() -> Path | None:
     return builtin_profiles() / "report-metrics/cpu-kv-offload.yaml"
+
 
 def _resolved_run_report_metrics_yaml_path(
     metrics_yaml_path: Path | None,
@@ -481,6 +500,7 @@ def _resolved_run_report_metrics_yaml_path(
     if metrics_yaml_path is not None:
         return metrics_yaml_path
     return _default_report_metrics_yaml_path()
+
 
 def generate_run_report(
     *,

@@ -151,9 +151,7 @@ def test_epp_scope_preserves_uninstrumented_model_and_proxy(tracing_plan, tmp_pa
     assert tracing.tracing_environment(tracing_plan, "vllm-decode") == {}
     values_path = tmp_path / "router.yaml"
     values_path.write_text("router: {}\n")
-    _patch_scheduler_values(
-        tracing_plan, values_path
-    )
+    _patch_scheduler_values(tracing_plan, values_path)
     values = yaml.safe_load(values_path.read_text())
     assert values["router"]["tracing"]["enabled"] is True
     assert values["router"]["tracing"]["sampling"]["samplerArg"] == "0.1"
@@ -187,9 +185,7 @@ def test_router_tracing_values_enable_epp(tracing_plan, tmp_path: Path) -> None:
     values_path = tmp_path / "values.yaml"
     values_path.write_text("router: {}\n", encoding="utf-8")
 
-    _patch_scheduler_values(
-        tracing_plan, values_path
-    )
+    _patch_scheduler_values(tracing_plan, values_path)
 
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
     router = values["router"]
@@ -212,9 +208,7 @@ def test_router_values_allow_experimental_plugins(tracing_plan, tmp_path: Path) 
     values_path = tmp_path / "values.yaml"
     values_path.write_text("router: {}\n", encoding="utf-8")
 
-    _patch_scheduler_values(
-        tracing_plan, values_path
-    )
+    _patch_scheduler_values(tracing_plan, values_path)
 
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
     assert values["router"]["epp"]["flags"]["allow-experimental-plugins"] is True
@@ -228,9 +222,7 @@ def test_router_rejects_non_boolean_experimental_plugins_option(
     values_path.write_text("router: {}\n", encoding="utf-8")
 
     with pytest.raises(CommandError, match="must be a boolean"):
-        _patch_scheduler_values(
-            tracing_plan, values_path
-        )
+        _patch_scheduler_values(tracing_plan, values_path)
 
 
 def test_pd_proxy_requires_flag_and_otlp_exporter(tracing_plan) -> None:

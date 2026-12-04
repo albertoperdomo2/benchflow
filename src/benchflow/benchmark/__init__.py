@@ -6,8 +6,14 @@ from ..contracts.models import ResolvedRunPlan
 from .common import BenchmarkRunFailed, benchmark_version_from_plan
 
 
-def run_benchmark(*, plan: ResolvedRunPlan, target: str, output_dir: Path,
-                  on_load_generator_launch=None, on_measurement_start=None) -> None:
+def run_benchmark(
+    *,
+    plan: ResolvedRunPlan,
+    target: str,
+    output_dir: Path,
+    on_load_generator_launch=None,
+    on_measurement_start=None,
+) -> None:
     from ..benchmarks.runners import benchmark_runner
 
     benchmark_runner(plan.benchmark.tool).run(

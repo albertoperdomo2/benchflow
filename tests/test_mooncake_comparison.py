@@ -158,6 +158,10 @@ def test_kv_lease_rejects_invalid_values_before_rendering(mooncake_lease_plan, v
         ValidationError, match="kv_lease_ttl_ms must be a positive integer"
     ):
         render_rhoai_mooncake_manifests(plan)
+    with pytest.raises(
+        ValidationError, match="kv_lease_ttl_ms must be a positive integer"
+    ):
+        load_run_plan_data(asdict(plan))
 
 
 @pytest.fixture(params=[("qwen36", 2, 64), ("nemotron253", 8, 256)])
@@ -292,9 +296,7 @@ def test_cli_can_launch_only_the_missing_hbm_arm(slug):
     )
 
 
-def test_master_placement_and_metrics_are_in_the_release_manifests(
-    cohort, tmp_path
-):
+def test_master_placement_and_metrics_are_in_the_release_manifests(cohort, tmp_path):
     plans, tp, _ = cohort
     mooncake = plans[2]
     config, service, master, monitor = render_rhoai_mooncake_manifests(mooncake)

@@ -59,6 +59,18 @@ def mooncake_config_path() -> str:
     return f"{MOONCAKE_CONFIG_MOUNT_PATH}/{MOONCAKE_CONFIG_FILENAME}"
 
 
+def kv_lease_ttl_ms(options: dict) -> int | None:
+    if "kv_lease_ttl_ms" not in options:
+        return None
+    value = options["kv_lease_ttl_ms"]
+    if type(value) is not int or not 0 < value < 2**64:
+        raise ValidationError(
+            "options.mooncake_store.kv_lease_ttl_ms must be a positive integer "
+            "in the uint64 range (milliseconds)"
+        )
+    return value
+
+
 def mooncake_nvme_release_directory(plan: ResolvedRunPlan) -> str | None:
     spec = rhoai_mooncake_spec(plan)
     if spec is None or not spec.is_nvme:
@@ -92,14 +104,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
     if not local_buffer_size:
         raise ValidationError("options.mooncake_store.local_buffer_size is required")
     device_name = str(raw.get("device_name") or "").strip()
-    kv_lease_ttl_ms = raw.get("kv_lease_ttl_ms")
-    if "kv_lease_ttl_ms" in raw and (
-        type(kv_lease_ttl_ms) is not int or not 0 < kv_lease_ttl_ms < 2**64
-    ):
-        raise ValidationError(
-            "options.mooncake_store.kv_lease_ttl_ms must be a positive integer "
-            "in the uint64 range (milliseconds)"
-        )
+    lease_ttl = kv_lease_ttl_ms(raw)
 
     if mode == "embedded":
         global_segment_size = str(raw.get("global_segment_size") or "").strip()
@@ -114,7 +119,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
             local_buffer_size=local_buffer_size,
             protocol=protocol,
             device_name=device_name,
-            kv_lease_ttl_ms=kv_lease_ttl_ms,
+            kv_lease_ttl_ms=lease_ttl,
         )
 
     store_global_segment_size = str(raw.get("store_global_segment_size") or "").strip()
@@ -181,7 +186,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
         offload_path=offload_path,
         offload_size_limit_bytes=offload_size_limit_bytes,
         store_resources=deepcopy(resources),
-        kv_lease_ttl_ms=kv_lease_ttl_ms,
+        kv_lease_ttl_ms=lease_ttl,
     )
 
 

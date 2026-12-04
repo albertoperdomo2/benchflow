@@ -184,6 +184,7 @@ def _create_remote_job(
                 "app.kubernetes.io/name": "benchflow",
                 "benchflow.io/experiment": plan.metadata.name,
                 "benchflow.io/remote-job-kind": safe_kind,
+                "benchflow.io/release": plan.deployment.release_name,
             },
         },
         "spec": {
@@ -195,6 +196,7 @@ def _create_remote_job(
                         "app.kubernetes.io/name": "benchflow",
                         "benchflow.io/experiment": plan.metadata.name,
                         "benchflow.io/remote-job-kind": safe_kind,
+                        "benchflow.io/release": plan.deployment.release_name,
                     }
                 },
                 "spec": pod_spec,
@@ -214,7 +216,9 @@ def _create_remote_job(
 def remote_job_prefix(plan: ResolvedRunPlan, job_kind: str) -> str:
     safe_kind = sanitize_name(job_kind, max_length=20)
     # Leave twelve hex digits for identity and keep the Job-name label <= 63.
-    safe_name = sanitize_name(plan.metadata.name, max_length=min(20, 39 - len(safe_kind)))
+    safe_name = sanitize_name(
+        plan.metadata.name, max_length=min(20, 39 - len(safe_kind))
+    )
     return f"benchflow-{safe_kind}-{safe_name}-"
 
 
@@ -308,9 +312,13 @@ def stop_target_job(
         if not job:
             return  # The Job may have expired; evidence on the PVC survives its TTL.
         labels = job.get("metadata", {}).get("labels", {})
-        if labels.get("benchflow.io/experiment") != plan.metadata.name or labels.get(
-            "benchflow.io/remote-job-kind"
-        ) != sanitize_name(job_kind, max_length=20):
+        release = labels.get("benchflow.io/release")
+        if (
+            labels.get("benchflow.io/experiment") != plan.metadata.name
+            or labels.get("benchflow.io/remote-job-kind")
+            != sanitize_name(job_kind, max_length=20)
+            or (release is not None and release != plan.deployment.release_name)
+        ):
             raise CommandError(
                 f"Job {namespace}/{job_name} does not belong to this operation"
             )

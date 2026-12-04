@@ -240,6 +240,207 @@ def test_cancel_requests_finally_and_task_deadline_leaves_a_final_window(monkeyp
     }
 
 
+def test_interrupted_matrix_requests_cancellation_for_only_its_active_children(
+    monkeypatch,
+):
+    from benchflow.orchestration import service
+    from benchflow.kueue import EXECUTION_NAME_LABEL
+
+    parent_label = service.MATRIX_PARENT_EXECUTION_LABEL
+
+    def item(name, parent, *, finished=False):
+        return {
+            "metadata": {
+                "name": name,
+                "labels": {parent_label: parent, EXECUTION_NAME_LABEL: name},
+            },
+            "status": {
+                "completionTime": "2025-01-02T03:04:05Z",
+                "conditions": [
+                    {"type": "Succeeded", "status": "True", "reason": "Succeeded"}
+                ],
+            }
+            if finished
+            else {},
+        }
+
+    def children(_, *, label_selector):
+        assert label_selector == f"{parent_label}=matrix-a"
+        return [item("running", "matrix-a"), item("done", "matrix-a", finished=True)]
+
+    monkeypatch.setattr(service._TEKTON, "list", children)
+    monkeypatch.setattr(
+        service,
+        "list_reservation_workloads",
+        lambda _: [
+            item("queued", "matrix-a"),
+            item("running", "matrix-a"),
+            item("done", "matrix-a"),
+            item("elsewhere", "matrix-b"),
+        ],
+    )
+    cancelled = []
+    monkeypatch.setattr(
+        service, "cancel_execution", lambda ns, name: cancelled.append((ns, name))
+    )
+    service.cancel_matrix_children("control", "matrix-a")
+    assert sorted(cancelled) == [("control", "queued"), ("control", "running")]
+
+
+def test_cancel_requests_survive_queue_to_pipelinerun_handoff(monkeypatch):
+    from benchflow import kueue
+    from benchflow.orchestration import matrix_payloads, service
+
+    work = {
+        "metadata": {
+            "name": "quota",
+            "labels": {
+                kueue.EXECUTION_NAME_LABEL: "child",
+                kueue.SUBMISSION_CONFIGMAP_LABEL: "inputs",
+            },
+        }
+    }
+    commands = []
+    monkeypatch.setattr(service._TEKTON, "get", lambda *_: None)
+    monkeypatch.setattr(
+        service, "reservation_workload_by_execution_name", lambda *_: work
+    )
+    monkeypatch.setattr(kueue, "require_any_command", lambda *_: "oc")
+    monkeypatch.setattr(kueue, "run_command", commands.append)
+    service.cancel_execution("control", "child")
+    assert commands == [
+        [
+            "oc",
+            "annotate",
+            "workload",
+            "quota",
+            "-n",
+            "control",
+            "benchflow.io/cancel-requested=true",
+            "--overwrite",
+        ]
+    ]
+    work["metadata"]["annotations"] = {"benchflow.io/cancel-requested": "true"}
+
+    monkeypatch.setattr(kueue, "_pipeline_run_payload", lambda *_: {"spec": {}})
+    commands.clear()
+    monkeypatch.setattr(
+        TektonOrchestrator, "cancel", lambda _, ns, name: commands.append((ns, name))
+    )
+    assert not kueue._cancel_started_execution("control", work)
+    assert commands == [
+        ("control", "child")
+    ]  # Quota stays held until the child finalizes.
+
+    monkeypatch.setattr(kueue, "_pipeline_run_payload", lambda *_: None)
+    assert kueue._cancel_started_execution("control", work)
+    commands.clear()
+    monkeypatch.setattr(
+        kueue,
+        "delete_submission_configmap",
+        lambda ns, name: commands.append(("inputs", name)),
+    )
+    monkeypatch.setattr(
+        matrix_payloads, "delete_matrix_run_plans_configmap", lambda *_: None
+    )
+    monkeypatch.setattr(
+        kueue,
+        "_release_and_unfinalize_workload",
+        lambda ns, w: commands.append(("release", w["metadata"]["name"])),
+    )
+    monkeypatch.setattr(
+        kueue,
+        "delete_reservation_workload",
+        lambda ns, name: commands.append(("delete", name)),
+    )
+    kueue._remove_cancelled_submission("control", work)
+    assert commands == [("inputs", "inputs"), ("release", "quota"), ("delete", "quota")]
+
+
+def test_cancellation_during_creation_reaches_the_new_pipelinerun(monkeypatch):
+    from benchflow import kueue
+
+    work = {
+        "metadata": {
+            "name": "quota",
+            "labels": {
+                kueue.EXECUTION_NAME_LABEL: "child",
+                kueue.SUBMISSION_CONFIGMAP_LABEL: "inputs",
+            },
+        }
+    }
+    calls = []
+
+    def create(manifest, namespace):
+        assert json.loads(manifest)["metadata"]["name"] == "child"
+        work["metadata"]["annotations"] = {"benchflow.io/cancel-requested": "true"}
+        calls.append("create")
+        return {"metadata": {"name": "child"}}
+
+    monkeypatch.setattr(kueue, "_pipeline_run_payload", lambda *_: None)
+    monkeypatch.setattr(kueue, "_workload_status", lambda *_: work)
+    monkeypatch.setattr(
+        kueue,
+        "_submission_configmap_payload",
+        lambda *_: {"data": {kueue.SUBMISSION_MANIFEST_KEY: '{"kind":"PipelineRun"}'}},
+    )
+    monkeypatch.setattr(kueue, "create_manifest", create)
+    monkeypatch.setattr(
+        TektonOrchestrator,
+        "cancel",
+        lambda _, ns, name: calls.append(("cancel", ns, name)),
+    )
+    monkeypatch.setattr(
+        kueue, "delete_submission_configmap", lambda *_: calls.append("consumed")
+    )
+    kueue._create_execution_from_workload("control", work)
+    assert calls == ["create", ("cancel", "control", "child"), "consumed"]
+
+
+def test_recovery_continues_after_one_unavailable_job_and_skips_foreign_records(
+    plan, tmp_path, monkeypatch
+):
+    from benchflow.kube import executors
+
+    jobs = {
+        k: executors.generate_remote_job_name(plan, k)
+        for k in ("benchmark", "model-download", "metrics")
+    }
+    records = {
+        j: {
+            "job_kind": k,
+            "evidence": ["benchmark"] if k == "benchmark" else [],
+            "remote_path": str(Path(executors.remote_job_results_dir(j)) / "bundle")
+            if k == "benchmark"
+            else None,
+            "materialized": False,
+        }
+        for k, j in jobs.items()
+    }
+    records[jobs["metrics"]]["remote_path"] = "/wrong-path"
+    executors._job_journal(tmp_path, update=records)
+    seen = []
+
+    def stop(_, *, job_kind, **kwargs):
+        seen.append(job_kind)
+        if job_kind == "benchmark":
+            raise CommandError("target unreachable")
+
+    monkeypatch.setattr(executors, "stop_target_job", stop)
+    monkeypatch.setattr(
+        executors,
+        "copy_remote_results_directory",
+        lambda *_, **kw: pytest.fail("No transferable evidence"),
+    )
+    with pytest.raises(CommandError, match="target unreachable") as caught:
+        executors.recover_target_jobs(plan, tmp_path)
+    assert "Invalid result directory" in str(caught.value)
+    assert sorted(seen) == ["benchmark", "model-download"]
+    ledger = executors._job_journal(tmp_path)
+    assert ledger[jobs["model-download"]]["materialized"]
+    assert not ledger[jobs["benchmark"]]["materialized"]
+
+
 def test_fractional_task_and_final_deadlines_fit_inside_the_pipeline():
     from benchflow.orchestration.tekton import _duration_ns
 

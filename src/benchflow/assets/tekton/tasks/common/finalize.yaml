@@ -7,109 +7,109 @@ metadata:
 spec:
   description: Recover available evidence, close the deployment, then report and publish once.
   params:
-  - name: IMAGE
-    type: string
-    default: ghcr.io/albertoperdomo2/benchflow:latest
-  - name: RUN_PLAN
-    type: string
-  - name: PIPELINE_RUN_NAME
-    type: string
-  - name: MATRIX_RESULTS_CONFIGMAP
-    type: string
-    default: ''
-  - name: MLFLOW_SECRET
-    type: string
-    default: mlflow-ui-auth
-  - name: MLFLOW_S3_SECRET
-    type: string
-    default: mlflow-s3-secret
-  - name: TASKS_STATUS
-    type: string
-  - name: BENCHMARK_STATUS
-    type: string
-  - name: ARTIFACTS_STATUS
-    type: string
-  - name: METRICS_STATUS
-    type: string
+    - name: IMAGE
+      type: string
+      default: ghcr.io/albertoperdomo2/benchflow:latest
+    - name: RUN_PLAN
+      type: string
+    - name: PIPELINE_RUN_NAME
+      type: string
+    - name: MATRIX_RESULTS_CONFIGMAP
+      type: string
+      default: ''
+    - name: MLFLOW_SECRET
+      type: string
+      default: mlflow-ui-auth
+    - name: MLFLOW_S3_SECRET
+      type: string
+      default: mlflow-s3-secret
+    - name: TASKS_STATUS
+      type: string
+    - name: BENCHMARK_STATUS
+      type: string
+    - name: ARTIFACTS_STATUS
+      type: string
+    - name: METRICS_STATUS
+      type: string
   workspaces:
-  - name: bundle
-  - name: target-kubeconfig
-    optional: true
+    - name: bundle
+    - name: target-kubeconfig
+      optional: true
   steps:
-  - name: finalize
-    image: $(params.IMAGE)
-    imagePullPolicy: Always
-    command:
-    - bflow
-    args:
-    - internal
-    - finalize
-    - --run-plan-json
-    - $(params.RUN_PLAN)
-    - --bundle
-    - $(workspaces.bundle.path)
-    - --execution-name
-    - $(params.PIPELINE_RUN_NAME)
-    - --matrix-configmap
-    - $(params.MATRIX_RESULTS_CONFIGMAP)
-    - --tasks-status
-    - $(params.TASKS_STATUS)
-    - --benchmark-status
-    - $(params.BENCHMARK_STATUS)
-    - --artifacts-status
-    - $(params.ARTIFACTS_STATUS)
-    - --metrics-status
-    - $(params.METRICS_STATUS)
-    env:
-    - name: BENCHFLOW_REMOTE_IMAGE
-      value: $(params.IMAGE)
-    - name: MLFLOW_TRACKING_URI
-      valueFrom:
-        secretKeyRef:
-          name: $(params.MLFLOW_SECRET)
-          key: tracking-uri
-          optional: true
-    - name: MLFLOW_TRACKING_USERNAME
-      valueFrom:
-        secretKeyRef:
-          name: $(params.MLFLOW_SECRET)
-          key: username
-          optional: true
-    - name: MLFLOW_TRACKING_PASSWORD
-      valueFrom:
-        secretKeyRef:
-          name: $(params.MLFLOW_SECRET)
-          key: password
-          optional: true
-    - name: MLFLOW_WORKSPACE
-      valueFrom:
-        secretKeyRef:
-          name: $(params.MLFLOW_SECRET)
-          key: workspace
-          optional: true
-    - name: AWS_ACCESS_KEY_ID
-      valueFrom:
-        secretKeyRef:
-          name: $(params.MLFLOW_S3_SECRET)
-          key: access-key
-          optional: true
-    - name: AWS_SECRET_ACCESS_KEY
-      valueFrom:
-        secretKeyRef:
-          name: $(params.MLFLOW_S3_SECRET)
-          key: secret-key
-          optional: true
-    - name: AWS_DEFAULT_REGION
-      valueFrom:
-        secretKeyRef:
-          name: $(params.MLFLOW_S3_SECRET)
-          key: region
-          optional: true
-    - name: MLFLOW_S3_BUCKET_NAME
-      valueFrom:
-        secretKeyRef:
-          name: $(params.MLFLOW_S3_SECRET)
-          key: bucket-name
-          optional: true
-    - name: MLFLOW_TRACKING_INSECURE_TLS
-      value: 'true'
+    - name: finalize
+      image: $(params.IMAGE)
+      imagePullPolicy: Always
+      command:
+        - bflow
+      args:
+        - internal
+        - finalize
+        - --run-plan-json
+        - $(params.RUN_PLAN)
+        - --bundle
+        - $(workspaces.bundle.path)
+        - --execution-name
+        - $(params.PIPELINE_RUN_NAME)
+        - --matrix-configmap
+        - $(params.MATRIX_RESULTS_CONFIGMAP)
+        - --tasks-status
+        - $(params.TASKS_STATUS)
+        - --benchmark-status
+        - $(params.BENCHMARK_STATUS)
+        - --artifacts-status
+        - $(params.ARTIFACTS_STATUS)
+        - --metrics-status
+        - $(params.METRICS_STATUS)
+      env:
+        - name: BENCHFLOW_REMOTE_IMAGE
+          value: $(params.IMAGE)
+        - name: MLFLOW_TRACKING_URI
+          valueFrom:
+            secretKeyRef:
+              name: $(params.MLFLOW_SECRET)
+              key: tracking-uri
+              optional: true
+        - name: MLFLOW_TRACKING_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: $(params.MLFLOW_SECRET)
+              key: username
+              optional: true
+        - name: MLFLOW_TRACKING_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: $(params.MLFLOW_SECRET)
+              key: password
+              optional: true
+        - name: MLFLOW_WORKSPACE
+          valueFrom:
+            secretKeyRef:
+              name: $(params.MLFLOW_SECRET)
+              key: workspace
+              optional: true
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: $(params.MLFLOW_S3_SECRET)
+              key: access-key
+              optional: true
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: $(params.MLFLOW_S3_SECRET)
+              key: secret-key
+              optional: true
+        - name: AWS_DEFAULT_REGION
+          valueFrom:
+            secretKeyRef:
+              name: $(params.MLFLOW_S3_SECRET)
+              key: region
+              optional: true
+        - name: MLFLOW_S3_BUCKET_NAME
+          valueFrom:
+            secretKeyRef:
+              name: $(params.MLFLOW_S3_SECRET)
+              key: bucket-name
+              optional: true
+        - name: MLFLOW_TRACKING_INSECURE_TLS
+          value: 'true'

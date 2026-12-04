@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import fcntl
-import json
 import os
 import re
 import shutil
@@ -12,7 +11,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
 from typing import TypeVar
 from urllib.parse import urlparse
 
@@ -20,6 +19,7 @@ from ..bundle import load_bundle, write_manifest
 from ..bundle.manifest import EVIDENCE_ROOTS, locked_bundle
 from ..cluster import CommandError, resolve_target_base_url
 from ..contracts import ResolvedRunPlan, ValidationError
+from ..json_io import read_object, write_object
 from ..remote_jobs import (
     RemoteJobFailed,
     copy_remote_results_directory,
@@ -123,7 +123,7 @@ class TargetJobExecutor(Executor):
                     volume_mounts=[mount] if command.models_pvc else [],
                     volumes=[volume] if command.models_pvc else [],
                 )
-            except CommandError as exc:
+            except (CommandError, KeyboardInterrupt) as exc:
                 if not isinstance(exc, RemoteJobFailed):
                     try:
                         stop_target_job(scoped, job_name=job, job_kind=command.kind)
@@ -166,7 +166,7 @@ class TargetJobExecutor(Executor):
                     mount_results_pvc=True,
                     timeout_seconds=None,
                 )
-            except CommandError as exc:
+            except (CommandError, KeyboardInterrupt) as exc:
                 failure = exc
             try:
                 if failure is not None and not isinstance(failure, RemoteJobFailed):
@@ -186,21 +186,13 @@ class TargetJobExecutor(Executor):
 def _job_journal(bundle: Path, *, update: dict | None = None) -> dict:
     journal = bundle / "metadata" / "target-jobs.json"
     if update is None:
-        return json.loads(journal.read_text()) if journal.is_file() else {}
+        return read_object(journal) if journal.is_file() else {}
     journal.parent.mkdir(parents=True, exist_ok=True)
     with (bundle / ".target-jobs.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         entries = _job_journal(bundle)
         entries.update(update)
-        with NamedTemporaryFile(dir=journal.parent, mode="w", delete=False) as handle:
-            tmp = Path(handle.name)
-            try:
-                json.dump(entries, handle, sort_keys=True, indent=2)
-                handle.flush()
-                os.fsync(handle.fileno())
-                tmp.replace(journal)
-            finally:
-                tmp.unlink(missing_ok=True)
+        write_object(journal, entries)
     return entries
 
 
@@ -225,6 +217,8 @@ def _materialize_job(
 
 
 def _validate_job_record(plan, job, record):
+    if not isinstance(record, dict):
+        raise ValidationError(f"Invalid target Job record for {job!r}")
     kind, evidence = record.get("job_kind"), record.get("evidence")
     if not isinstance(kind, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", kind):
         raise ValidationError(f"Invalid target Job kind for {job!r}")
@@ -245,16 +239,22 @@ def recover_target_jobs(
     plan: ResolvedRunPlan, bundle: Path, *, cancel_running: bool = True
 ) -> None:
     """Recover partial evidence left by a terminated caller, repeatably."""
-    outstanding = {j: r for j, r in _job_journal(bundle).items() if not isinstance(r, dict) or r.get("materialized") is not True}
+    outstanding = {
+        j: r
+        for j, r in _job_journal(bundle).items()
+        if not isinstance(r, dict) or r.get("materialized") is not True
+    }
     if not outstanding:
         return
     errors = []
     with target_plan(plan) as scoped:
-        for job, record in outstanding.items():
+        for job, record in sorted(outstanding.items()):
             try:
                 _validate_job_record(plan, job, record)
                 stop_target_job(
-                    scoped, job_name=job, job_kind=record["job_kind"],
+                    scoped,
+                    job_name=job,
+                    job_kind=record["job_kind"],
                     cancel_running=cancel_running,
                 )
                 if record["evidence"]:

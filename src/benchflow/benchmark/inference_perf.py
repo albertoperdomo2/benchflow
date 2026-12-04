@@ -10,7 +10,11 @@ from typing import Any, Callable
 import yaml
 
 from ..cluster import CommandError, require_command
-from ..contracts.models import InferencePerfBenchmarkSpec, ResolvedRunPlan, ValidationError
+from ..contracts.models import (
+    InferencePerfBenchmarkSpec,
+    ResolvedRunPlan,
+    ValidationError,
+)
 from ..ui import detail, step
 from .common import (
     BenchmarkRunFailed,

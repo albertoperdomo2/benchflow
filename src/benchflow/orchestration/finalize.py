@@ -15,7 +15,7 @@ from ..toolbox.metrics import collect_plan_metrics
 from ..toolbox.run_bundle import now, prepare_bundle, record_step
 from ..ui import detail, warning
 from .matrix_results import publish_matrix_result
-from .tekton import TektonOrchestrator, _taskruns_for_step
+from .tekton import TektonOrchestrator, _taskruns_for_step, cancellation_requested
 
 
 def finish_deployment(plan, *, reference, execution_name):
@@ -51,11 +51,7 @@ def finalize(
         "read PipelineRun",
         lambda: TektonOrchestrator().get(plan.execution.namespace, execution_name),
     )
-    cancelled = bool(
-        run
-        and (run.get("spec") or {}).get("status")
-        in {"Cancelled", "CancelledRunFinally", "StoppedRunFinally"}
-    )
+    cancelled = cancellation_requested(run)
     failed_tasks = tasks_status == "Failed" or (
         plan.stages.benchmark and benchmark_status != "Succeeded"
     )

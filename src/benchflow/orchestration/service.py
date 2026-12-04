@@ -37,7 +37,7 @@ from .matrix_payloads import (
 )
 from .matrix_results import print_matrix_results_summary
 from ..ui import detail, step, success, warning
-from .tekton import TektonOrchestrator
+from .tekton import TektonOrchestrator, cancellation_requested
 
 DEFAULT_EXECUTION_NAME = "benchflow-e2e"
 DEFAULT_MATRIX_EXECUTION_NAME = "benchflow-matrix"
@@ -96,7 +96,9 @@ def _scope_manifest_run_plan(manifest: dict[str, Any], execution_name: str) -> N
         if scoped_plan.deployment.runtime.placement.mode == "node-exclusive":
             labels = manifest.setdefault("metadata", {}).setdefault("labels", {})
             labels[NODE_EXCLUSIVE_RELEASE_LABEL] = lease_owner(scoped_plan)
-            labels["benchflow.io/coordination-namespace"] = scoped_plan.target_cluster.coordination_namespace
+            labels["benchflow.io/coordination-namespace"] = (
+                scoped_plan.target_cluster.coordination_namespace
+            )
         return
 
 
@@ -230,7 +232,9 @@ def summarize_execution(namespace: str, name: str) -> dict[str, Any]:
 def cancel_execution(namespace: str, name: str) -> None:
     payload = _TEKTON.get(namespace, name)
     if payload is not None:
-        if not _TEKTON.summarize(payload).finished and not payload.get("spec", {}).get("status"):
+        if not _TEKTON.summarize(payload).finished and not cancellation_requested(
+            payload
+        ):
             _TEKTON.cancel(namespace, name)
         return
     workload = reservation_workload_by_execution_name(namespace, name)
@@ -261,7 +265,9 @@ def cancel_matrix_children(namespace: str, parent: str) -> None:
             except CommandError as exc:
                 failures.append(f"{name}: {exc}")
     if failures:
-        raise CommandError("Could not cancel all matrix children: " + "; ".join(failures))
+        raise CommandError(
+            "Could not cancel all matrix children: " + "; ".join(failures)
+        )
 
 
 def follow_execution(

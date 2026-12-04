@@ -21,7 +21,6 @@ from .common import (
 from .cli_args import render_cli_args
 
 if TYPE_CHECKING:
-
     pass
 
 
@@ -297,7 +296,8 @@ def run_benchmark(
     if on_measurement_start is not None:
         on_measurement_start()
     _run_subprocess(
-        command, env=benchmark_env,
+        command,
+        env=benchmark_env,
         **({"timeout": aiperf.max_seconds} if tool == "agentx" else {}),
     )
     summary = _summary_path(artifact_dir)

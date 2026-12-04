@@ -17,11 +17,15 @@ class PostRunReports:
     errors: tuple[str, ...]
 
 
-def generate_post_run_reports(*, artifacts_dir: Path, output: Path | None = None, title: str | None = None) -> PostRunReports:
+def generate_post_run_reports(
+    *, artifacts_dir: Path, output: Path | None = None, title: str | None = None
+) -> PostRunReports:
     errors = []
     benchmark = tracing = None
     try:
-        benchmark = report_run(artifacts_dir, output or artifacts_dir / "reports/run.html", title=title)
+        benchmark = report_run(
+            artifacts_dir, output or artifacts_dir / "reports/run.html", title=title
+        )
     except Exception as exc:
         errors.append(str(exc))
     try:

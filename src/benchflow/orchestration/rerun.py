@@ -1,10 +1,18 @@
 """Reconstruct an execution using its recorded plans and selected child outcomes."""
+
 import json
 
 from ..cluster import CommandError
 from ..loaders import load_run_plan_data
 from ..plans import reset_matrix_child_release_for_rerun
-from .service import (MATRIX_PARENT_EXECUTION_LABEL, get_execution, list_execution_payloads, render_execution_manifest, render_matrix_execution_manifest, summarize_execution)
+from .service import (
+    MATRIX_PARENT_EXECUTION_LABEL,
+    get_execution,
+    list_execution_payloads,
+    render_execution_manifest,
+    render_matrix_execution_manifest,
+    summarize_execution,
+)
 
 
 def _pipeline_param_value(payload: dict[str, object], param_name: str) -> str:

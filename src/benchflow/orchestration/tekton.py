@@ -77,7 +77,15 @@ def _duration_ns(value: str) -> int:
     parts = list(_DURATION_PART_RE.finditer(cleaned))
     if not parts or "".join(part.group() for part in parts) != cleaned:
         raise ValidationError(f"Invalid execution timeout: {value!r}")
-    scales = {"h": 3_600_000_000_000, "m":60_000_000_000, "s":1_000_000_000, "ms":1_000_000, "us":1000, "µs":1000, "ns":1}
+    scales = {
+        "h": 3_600_000_000_000,
+        "m": 60_000_000_000,
+        "s": 1_000_000_000,
+        "ms": 1_000_000,
+        "us": 1000,
+        "µs": 1000,
+        "ns": 1,
+    }
     return int(sum(Decimal(part["value"]) * scales[part["unit"]] for part in parts))
 
 
@@ -95,12 +103,26 @@ def _format_duration(seconds: int) -> str:
     return "".join(parts)
 
 
+def cancellation_requested(run: dict | None) -> bool:
+    return bool(
+        run
+        and (run.get("spec") or {}).get("status")
+        in {
+            "Cancelled",
+            "CancelledRunFinally",
+            "StoppedRunFinally",
+        }
+    )
+
+
 def _execution_timeouts(duration: str) -> dict[str, str]:
     total = _duration_ns(duration)
     if total == 0:
         return {"pipeline": duration, "tasks": "0s", "finally": "0s"}
     if total < 2:
-        raise ValidationError("Execution timeout must reserve time for tasks and finalization")
+        raise ValidationError(
+            "Execution timeout must reserve time for tasks and finalization"
+        )
     # Leave up to 30 minutes for collection, cleanup/handoff and publication.
     final = min(1_800_000_000_000, max(1, total // 4))
 
@@ -108,7 +130,11 @@ def _execution_timeouts(duration: str) -> dict[str, str]:
         seconds, fraction = divmod(ns, 1_000_000_000)
         return f"{ns}ns" if fraction else _format_duration(seconds)
 
-    return {"pipeline": duration, "tasks": render(total - final), "finally": render(final)}
+    return {
+        "pipeline": duration,
+        "tasks": render(total - final),
+        "finally": render(final),
+    }
 
 
 def _matrix_timeout(plans: list[ResolvedRunPlan]) -> str:
@@ -134,7 +160,10 @@ def render_pipelinerun(
             "Register the target with bflow cluster register and onboard its execution namespace."
         )
     run_plan_json = _serialized_run_plan(plan)
-    models_remote = plan.target_cluster.enabled() or plan.execution.namespace != plan.deployment.namespace
+    models_remote = (
+        plan.target_cluster.enabled()
+        or plan.execution.namespace != plan.deployment.namespace
+    )
     workspaces: list[dict[str, Any]] = [
         {
             "name": "results",
@@ -142,9 +171,7 @@ def render_pipelinerun(
         },
         {
             "name": "models-storage",
-            (
-                "emptyDir" if models_remote else "persistentVolumeClaim"
-            ): (
+            ("emptyDir" if models_remote else "persistentVolumeClaim"): (
                 {}
                 if models_remote
                 else {"claimName": plan.deployment.model_storage.pvc_name}
@@ -607,7 +634,7 @@ class TektonOrchestrator:
         plan: ResolvedRunPlan,
         *,
         execution_name: str,
-            skip_kueue_reservation: bool = False,
+        skip_kueue_reservation: bool = False,
         benchflow_image: str | None = None,
     ) -> dict[str, Any]:
         return render_pipelinerun(
