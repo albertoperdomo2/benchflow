@@ -100,5 +100,41 @@ paths at runtime instead of assuming a Python version. Prepared NVMe mounts and
 working RDMA remain infrastructure prerequisites for the corresponding profiles.
 There is no managed Mooncake deployment path for `rhaiis` or llm-d yet.
 
+## Configure the KV read lease
+
+RHOAI Mooncake deployment profiles can set an optional master lease duration for
+both `embedded` CPU stores and `standalone-store` NVMe deployments:
+
+```yaml
+spec:
+  options:
+    mooncake_store:
+      # Add to the profile's existing Mooncake settings; milliseconds.
+      kv_lease_ttl_ms: 60000
+```
+
+The value must be a positive integer within the unsigned 64-bit range. BenchFlow
+passes it to the Mooncake master as `--default_kv_lease_ttl=60000`. Omit the field
+to retain the image's upstream default (10000 ms in Mooncake 0.3.14). This is a
+master setting; it does not change vLLM arguments, HTTP timeouts, or benchmark
+duration. It stays in the saved RunPlan and rendered master manifest.
+
+Use this field when investigating `LEASE_EXPIRED` or
+`lease_expired_before_data_transfer_completed` during KV reads. A 60000 ms trial
+can test whether a longer lease prevents those failures; it is not a verified
+fix for every empty-response error. Longer leases also keep cache objects
+protected from eviction for longer. Compare errors and transfer latency after
+the change.
+
+This requires a BenchFlow control image containing the field support and a new
+deployment of the master. An existing vLLM + Mooncake 0.3.14 serving image can be
+reused. The Qwen and Nemotron CPU/NVMe comparison profiles explicitly use 60000 ms
+for the lease diagnostic. Other profiles retain the image default. Running
+experiment snapshots retain their submitted values; submit a fresh experiment
+to use an updated profile.
+
+The flag and its units are defined in the
+[Mooncake 0.3.14 master](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master.cpp).
+
 CPU-only image checks do not prove GPU transfers, RDMA connectivity, cache reuse,
 or disk offloading. Those require a successful cluster run and readback evidence.
