@@ -1,0 +1,52 @@
+# Reserve all 8 physical GPUs; TP2 uses the selected UUID pair.
+# Requires the BenchFlow replay resource-accounting implementation.
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: llm-d-kv-blocks-qwen32-cpu-k16-off-v5-fixed-gpu
+spec:
+  platform: llm-d
+  mode: inference-scheduling
+  repo_url: https://github.com/llm-d/llm-d.git
+  repo_ref: v0.9.0
+  gateway: istio
+  endpoint_path: /v1/models
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+    mount_path: /model-cache
+  runtime:
+    image: quay.io/rh-ee-aperdomo/vllm@sha256:b17bd213d0dedb3c530bfddbc29eebd12aacfb21810f3bb15e07aed1bb2c2894
+    replicas: 1
+    tensor_parallelism: 2
+    node_selector:
+      kubernetes.io/arch: amd64
+      benchflow.io/placement-pool: h200-benchflow
+    env:
+      USER: benchflow
+      PYTHONHASHSEED: '0'
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
+      HF_HOME: /tmp/.cache/huggingface
+      VLLM_CACHE_ROOT: /tmp/.cache/vllm
+      TRITON_CACHE_DIR: /tmp/.cache/triton
+      CUDA_VISIBLE_DEVICES: GPU-2ab869af-4c36-0db9-fca7-108448f5cea9,GPU-38ee9959-3be1-3cc1-33c6-50cac2fbd9d5
+    shared_memory_size: 300Gi
+    resources:
+      requests:
+        memory: 300Gi
+        nvidia.com/gpu: '8'
+      limits:
+        memory: 400Gi
+        nvidia.com/gpu: '8'
+    vllm_args:
+    - --gpu-memory-utilization=0.55
+    - --max-model-len=32768
+    - --max-num-seqs=256
+    - --block-size=64
+    - --seed=0
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-prompt-tokens-details
+    - --kv-transfer-config={"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec","cpu_bytes_to_use":274877906944,"blocks_per_chunk":16,"secondary_tiers":[],"block_fallback_mode":"off"}}

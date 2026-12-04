@@ -1,0 +1,52 @@
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: qwen32-kv-block-fallback-candidate-pilot
+spec:
+  model:
+    name: Qwen/Qwen3-32B
+  deployment_profile: llm-d-kv-blocks-qwen32-cpu-k4-enabled
+  benchmark_profile: kv-block-fallback-qwen32k-guidellm-pilot-s42
+  overrides:
+    runtime:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchFields:
+                  - key: metadata.name
+                    operator: In
+                    values:
+                      - psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+  metrics_profile: kv-block-fallback
+  namespace: benchflow
+  target:
+    endpoint_scope: external
+  stages:
+    download: true
+    deploy: true
+    benchmark: true
+    collect: true
+    cleanup: true
+  mlflow:
+    experiment: kv-block-fallback-qwen32
+    tags:
+      study: kv-block-fallback
+      stage: candidate-pilot
+      vllm_release: v0.32.0
+      llm_d_release: v0.9.0
+      logical_block_tokens: '64'
+      calibration_status: baseline-settings-retained
+      workload_family: guidellm-repeat-prefix
+      placement_policy: sequential-pinned-h200-node
+      target_node: psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+      vllm_base_commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+      variant: D
+      block_fallback_mode: enabled
+      candidate_kind: python-overlay
+      candidate_source_branch: feat/kv-offload-block-fallback-v0.32.0
+      blocks_per_chunk: '4'
+  execution:
+    mode: sequential
+    timeout: 8h
+    verify_completions: true

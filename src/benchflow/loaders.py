@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -23,6 +24,7 @@ from .models import (
     ExperimentTargetSpec,
     GuidellmBenchmarkSpec,
     GuidellmPreWarmupSpec,
+    GuidellmReplaySpec,
     MetricsProfile,
     MetricsProfileSpec,
     MlflowSpec,
@@ -58,7 +60,7 @@ from .models import (
 
 _AIPERF_REQUIRED_FIELDS = {"endpoint_type"}
 _AIPERF_RESERVED_FIELDS = {"dataset_url", "dataset_name", "dataset_cap", "max_seconds"}
-_GUIDELLM_RESERVED_FIELDS = {"pre_warmup"}
+_GUIDELLM_RESERVED_FIELDS = {"pre_warmup", "replay"}
 _HOST_PATH_TYPES = {
     "",
     "DirectoryOrCreate",
@@ -970,7 +972,46 @@ def _guidellm_benchmark_from_dict(raw: dict[str, Any]) -> GuidellmBenchmarkSpec:
     return GuidellmBenchmarkSpec(
         args=args,
         pre_warmup=_guidellm_pre_warmup_from_dict(raw.get("pre_warmup")),
+        replay=_guidellm_replay_from_dict(raw.get("replay")),
     )
+
+
+def _guidellm_replay_from_dict(raw: Any) -> GuidellmReplaySpec | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValidationError("guidellm.replay must be a mapping")
+    allowed = {
+        "rate",
+        "duration_seconds",
+        "tokenizer_revision",
+        "drain_seconds",
+        "max_start_lag_seconds",
+    }
+    unknown = set(raw) - allowed
+    if unknown:
+        raise ValidationError(f"unknown guidellm.replay fields: {sorted(unknown)}")
+    values: dict[str, float] = {}
+    for key, default in (
+        ("rate", None),
+        ("duration_seconds", None),
+        ("drain_seconds", 120.0),
+        ("max_start_lag_seconds", 0.1),
+    ):
+        value = raw.get(key, default)
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValidationError(f"guidellm.replay.{key} must be positive") from None
+        if isinstance(value, bool) or not math.isfinite(number) or number <= 0:
+            raise ValidationError(f"guidellm.replay.{key} must be finite and positive")
+        values[key] = number
+    revision = str(raw.get("tokenizer_revision", "") or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+        raise ValidationError(
+            "guidellm.replay.tokenizer_revision must be a full commit SHA"
+        )
+    return GuidellmReplaySpec(tokenizer_revision=revision, **values)
 
 
 def _guidellm_pre_warmup_from_dict(raw: Any) -> GuidellmPreWarmupSpec:
@@ -1230,6 +1271,7 @@ def _resolved_guidellm_benchmark_from_dict(
     return GuidellmBenchmarkSpec(
         args={k: v for k, v in args.items() if v is not None},
         pre_warmup=_resolved_guidellm_pre_warmup_from_dict(raw.get("pre_warmup")),
+        replay=_guidellm_replay_from_dict(raw.get("replay")),
     )
 
 

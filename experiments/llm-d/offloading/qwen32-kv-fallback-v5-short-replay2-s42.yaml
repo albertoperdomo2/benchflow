@@ -1,0 +1,83 @@
+# Three serial arms, including cleanup. Repeated profile entries are intentional.
+# Submit only one parent matrix at a time. Peak reservation: 8 H200 GPUs; model TP2.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: qwen32-kv-fallback-v5-short-replay2-s42
+spec:
+  model:
+    name: Qwen/Qwen3-32B
+  deployment_profile:
+  - llm-d-kv-blocks-qwen32-cpu-k16-off-v5-fixed-gpu
+  - llm-d-kv-blocks-qwen32-cpu-k16-enabled-v5-fixed-gpu
+  - llm-d-kv-blocks-qwen32-cpu-k16-off-v5-fixed-gpu
+  benchmark_profile:
+  - kv-fallback-v5-qwen-p960-t2048-replay2-s42
+  overrides:
+    runtime:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchFields:
+              - key: metadata.name
+                operator: In
+                values:
+                - psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+    images:
+      runtime: quay.io/rh-ee-aperdomo/vllm@sha256:b17bd213d0dedb3c530bfddbc29eebd12aacfb21810f3bb15e07aed1bb2c2894
+  metrics_profile: kv-block-fallback-v4
+  namespace: benchflow
+  target:
+    endpoint_scope: external
+  stages:
+    download: true
+    deploy: true
+    benchmark: true
+    collect: true
+    cleanup: true
+  mlflow:
+    experiment: kv-block-fallback-qwen32
+    tags:
+      study: kv-block-fallback
+      stage: v5-frozen-replay
+      workload_family: guidellm-short
+      vllm_release: v0.32.0
+      llm_d_release: v0.9.0
+      vllm_base_commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+      comparison_baseline: same-image-v5-off-cpu-offload-retained
+      runtime_revisions: v5
+      runtime_image: quay.io/rh-ee-aperdomo/vllm@sha256:b17bd213d0dedb3c530bfddbc29eebd12aacfb21810f3bb15e07aed1bb2c2894
+      arm_order: v5-off,v5-enabled,v5-off
+      pairing: adjacent-counterbalanced-bracket-all-arms-same-seed
+      seed_set: '42'
+      arrival_process: precomputed-iid-exponential-frozen-replay
+      offered_requests_per_second: '2.0'
+      client_max_concurrency: '512'
+      measurement_seconds: '1800'
+      logical_block_tokens: '64'
+      blocks_per_chunk: '16'
+      prefix_tokens: '960'
+      nominal_input_tokens: '2048'
+      output_tokens: '128'
+      prefix_count: '512'
+      geometry_tokenizer_revision: 9216db5781bf21249d130ec9da846c4624c16137
+      warmup_policy: fresh-deployment-c32-2048-requests-same-prefixes-fresh-suffix1024
+      warmup_required_successes: '2048'
+      placement_policy: sequential-pinned-h200-node-all-eight-GPUs-reserved
+      target_node: psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+      gpu_pair_policy: fixed-UUIDs-with-prewarmup-physical-device-preflight
+      input_schedule_policy: frozen-request-bodies-and-arrival-offsets-same-trace-hash-required
+      validity_requirement: full-warmup-all-trace-requests-complete-dispatch-lag-at-most-100ms-fixed-GPU-preflight-and-cross-arm-audit
+      primary_metrics: successful-mean-itl-p95-p99-ttft-e2e-local-compute-per-completion
+      performance_target: supplements-c32-under-5-percent-gate-does-not-waive-regressions
+      client_max_worker_processes: '1'
+      replay_max_start_lag_seconds: '0.1'
+      replay_start_delay_seconds: '5'
+      replay_drain_seconds: '120'
+      reserved_gpu_devices: '8'
+      model_gpu_devices: '2'
+  execution:
+    mode: sequential
+    timeout: 3h
+    verify_completions: true

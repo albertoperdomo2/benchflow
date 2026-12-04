@@ -469,6 +469,8 @@ def experiment_from_args(args: argparse.Namespace) -> Experiment:
                     enabled=base_experiment.spec.execution.profiling.enabled,
                     call_ranges=base_experiment.spec.execution.profiling.call_ranges,
                     idle_seconds=base_experiment.spec.execution.profiling.idle_seconds,
+                    backend=base_experiment.spec.execution.profiling.backend,
+                    duration_seconds=base_experiment.spec.execution.profiling.duration_seconds,
                 ),
             ),
             target=resolved_target,

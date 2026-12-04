@@ -517,6 +517,16 @@ class GuidellmBenchmarkSpec:
     pre_warmup: "GuidellmPreWarmupSpec" = field(
         default_factory=lambda: GuidellmPreWarmupSpec()
     )
+    replay: "GuidellmReplaySpec | None" = None
+
+
+@dataclass(slots=True)
+class GuidellmReplaySpec:
+    rate: float
+    duration_seconds: float
+    tokenizer_revision: str
+    drain_seconds: float = 120.0
+    max_start_lag_seconds: float = 0.1
 
 
 @dataclass(slots=True)

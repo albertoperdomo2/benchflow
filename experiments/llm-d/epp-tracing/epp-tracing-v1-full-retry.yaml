@@ -1,0 +1,48 @@
+# One plain 100% run; retain the clean Off, 1%, 10%, and pprof results.
+# Keep the failed attempt in the registry; do not retry automatically.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: epp-tracing-v1-full-retry
+spec:
+  model:
+    name: Qwen/Qwen3-0.6B
+  deployment_profile: llm-d-epp-tracing-v1-live-recovery
+  benchmark_profile: guidellm-epp-tracing-rate-400-200-100
+  metrics_profile:
+  - epp-tracing-full
+  namespace: benchflow
+  overrides:
+    runtime:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values:
+                - diadochos-hqxzk-gpu-h100-mt46x
+  execution:
+    mode: sequential
+    timeout: 1h
+  mlflow:
+    experiment: epp-tracing-overhead-v1
+    tags:
+      issue: llm-d-router#2665
+      llm_d_version: v1.0.0
+      router_app_version: v1.0.0
+      study_phase: live-recovery-full-retry
+      rerun_reason: single-http-503-in-plain-full-tracing
+      rerun_batch: live-fixed-epp-full-retry-20261201
+      comparison_cohort: live-fixed-epp-503-diagnostics-v1
+      epp_node: diadochos-hqxzk-gpu-h100-gjfjh
+      request_diagnostics: full-window
+      previous_completed_parent: epp-tracing-v1-final-three-matrix-6178e5
+      previous_cancelled_parent: epp-tracing-v1-errors-live-matrix-a7de68
+      reference_parent: epp-tracing-v1-remaining-matrix-3ae09e
+      reference_off_run_id: a6adc07ec4044381b725739674b6b984
+      reference_one_percent_run_id: 765e1c4128554736940f70e8ef2d9cf1
+      replaces_run_id: c1bb6a3b60844afba0ef3a81676e7feb
+      reference_ten_percent_run_id: d9f0951383f640cb9769fe486089f0b8
+      reference_profiling_run_id: d06ef96b0aa644d1a7b402b7dce354e3

@@ -29,6 +29,7 @@ from ..serving_diagnostics import (
     epp_node_name,
     gateway_access_log_manifest,
 )
+from ..gpu_resources import gpu_count_per_replica
 from ..models import ResolvedRunPlan, model_storage_relative_path, sanitize_name
 from ..placement import runtime_node_selector, runtime_topology_spread_constraints
 from ..renderers.deployment import render_runtime_pvc_manifests
@@ -658,10 +659,7 @@ def _apply_runtime_resources(
     if runtime_resources.limits:
         resources.setdefault("limits", {}).update(runtime_resources.limits)
     if include_nvidia_gpu:
-        gpu_count = str(
-            plan.deployment.runtime.tensor_parallelism
-            * plan.deployment.runtime.pipeline_parallelism
-        )
+        gpu_count = str(gpu_count_per_replica(plan.deployment.runtime))
         resources.setdefault("requests", {})["nvidia.com/gpu"] = gpu_count
         resources.setdefault("limits", {})["nvidia.com/gpu"] = gpu_count
 
@@ -1084,13 +1082,11 @@ def _patch_values(plan: ResolvedRunPlan, values_file: Path) -> dict[str, Any]:
     env = container.setdefault("env", [])
     managed_env_names = {"CUDA_VISIBLE_DEVICES", *runtime.env.keys()}
     env = [entry for entry in env if entry.get("name") not in managed_env_names]
-    env.append(
-        {
-            "name": "CUDA_VISIBLE_DEVICES",
-            "value": _cuda_visible_devices(runtime.tensor_parallelism),
-        }
-    )
-    for key, value in sorted(runtime.env.items()):
+    effective_env = {
+        "CUDA_VISIBLE_DEVICES": _cuda_visible_devices(runtime.tensor_parallelism),
+        **runtime.env,
+    }
+    for key, value in sorted(effective_env.items()):
         env.append({"name": key, "value": value})
     container["env"] = env
 
@@ -1895,14 +1891,12 @@ def _patch_recipe_modelserver_overlay(
             continue
         secret_ref["name"] = "huggingface-token"
         hf_token_rewritten = True
-    existing_env.append(
-        {
-            "name": "CUDA_VISIBLE_DEVICES",
-            "value": _cuda_visible_devices(runtime.tensor_parallelism),
-        }
-    )
+    effective_env = {
+        "CUDA_VISIBLE_DEVICES": _cuda_visible_devices(runtime.tensor_parallelism),
+        **runtime.env,
+    }
     existing_env.extend(
-        {"name": key, "value": value} for key, value in sorted(runtime.env.items())
+        {"name": key, "value": value} for key, value in sorted(effective_env.items())
     )
     if not hf_token_rewritten:
         existing_env.append(

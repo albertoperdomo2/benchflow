@@ -1,0 +1,47 @@
+apiVersion: benchflow.io/v1alpha1
+kind: BenchmarkProfile
+metadata:
+  name: kv-block-fallback-qwen32k-guidellm-pilot-s42
+spec:
+  guidellm:
+    backend:
+      kind: openai_http
+      request_format: /v1/chat/completions
+      stream: true
+      extras:
+        body:
+          temperature: 0
+          seed: 42
+    profile:
+      kind: concurrent
+    override:
+      profile.streams: [32]
+    seed:
+      kind: static
+      value: 42
+    data:
+      kind: synthetic_text
+      # Long suffixes let warmup store a complete chunk after the shared prefix.
+      prompt_tokens: 1536
+      # GuideLLM enforces the requested generation length with ignore_eos.
+      output_tokens: 128
+      turns: 1
+      prefix_buckets:
+        - bucket_weight: 100
+          # Aim just past a 1024-token chunk boundary; verify actual tokenization.
+          prefix_tokens: 8256
+          # Keep the prefix working set fixed across all chunk factors and seeds.
+          # Validate GPU eviction and CPU residency in the pilot.
+          prefix_count: 64
+    constraint:
+      - kind: max_duration
+        seconds: 900
+    pre_warmup:
+      rate: 32
+      constraint:
+        - kind: max_requests
+          count: 256
+  requirements:
+    min_max_model_len: 32768
+  env:
+    GUIDELLM__LOGGING__CONSOLE_LOG_LEVEL: "INFO"

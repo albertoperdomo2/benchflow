@@ -1,0 +1,75 @@
+# Run workload matrices one at a time; duplicate profiles are intentional repetitions.
+# Six serial arms: off/off repeat, off-on pair, pinned v3, on-off pair.
+# Keep per-profile images; do not apply a global --runtime-image override.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: qwen32-kv-fallback-v4-boundary64
+spec:
+  model:
+    name: Qwen/Qwen3-32B
+  deployment_profile:
+  - llm-d-kv-blocks-qwen32-cpu-k16-off-v4
+  - llm-d-kv-blocks-qwen32-cpu-k16-off-v4
+  - llm-d-kv-blocks-qwen32-cpu-k16-enabled-v4
+  - llm-d-kv-blocks-qwen32-cpu-k16-enabled-v3-reference
+  - llm-d-kv-blocks-qwen32-cpu-k16-enabled-v4
+  - llm-d-kv-blocks-qwen32-cpu-k16-off-v4
+  benchmark_profile:
+  - kv-fallback-v2-qwen-p8256-t12288-c32-s123
+  overrides:
+    runtime:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchFields:
+              - key: metadata.name
+                operator: In
+                values:
+                - psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+  metrics_profile: kv-block-fallback-v4
+  namespace: benchflow
+  target:
+    endpoint_scope: external
+  stages:
+    download: true
+    deploy: true
+    benchmark: true
+    collect: true
+    cleanup: true
+  mlflow:
+    experiment: kv-block-fallback-qwen32
+    tags:
+      study: kv-block-fallback
+      stage: v4-reservation-validation
+      vllm_release: v0.32.0
+      llm_d_release: v0.9.0
+      logical_block_tokens: '64'
+      calibration_status: requires-runtime-reuse-validation
+      workload_family: guidellm-boundary64
+      placement_policy: sequential-pinned-h200-node
+      target_node: psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+      vllm_base_commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+      comparison_baseline: same-image-v4-off
+      nominal_geometry: tokenizer-and-template-must-match-geometry-check
+      pairing: m2-off-vs-m3-on-and-m6-off-vs-m5-on
+      geometry_tokenizer_revision: 9216db5781bf21249d130ec9da846c4624c16137
+      warmup_policy: same-prefix-pool-fresh-suffix-1024
+      patch_reference: v3-enabled-pinned
+      runtime_revisions: v3,v4
+      arm_order: v4-off,v4-off,v4-enabled,v3-enabled,v4-enabled,v4-off
+      seed_set: '123'
+      measurement_seconds: '1800'
+      repeatability_control: m1-vs-m2-off-off-same-seed
+      candidate_repetitions: '2'
+      baseline_repetitions: '3'
+      patch_reference_repetitions: '1'
+      patch_comparison: m3-and-m5-v4-enabled-bracket-m4-v3-enabled
+      gpu_pair_policy: node-affinity-only-verify-physical-UUIDs
+      candidate_image_status: v4-build-and-push-required
+      performance_target: under-5-percent-regression-per-metric-not-yet-validated
+  execution:
+    mode: sequential
+    timeout: 3h
+    verify_completions: true

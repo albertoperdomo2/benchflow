@@ -1152,6 +1152,106 @@ def _run_and_process_benchmark(
     return json_path, console_log_path, benchmarks
 
 
+def _initialize_replay_output(replay, output_dir):
+    if replay is None:
+        return
+    output_path = Path(output_dir)
+    replay_path = output_path / "replay"
+    owned_paths = [
+        replay_path,
+        *(
+            output_path / name
+            for name in (
+                "benchmark_output.json",
+                "benchmark_output_console.log",
+                "pre_warmup_output.json",
+                "pre_warmup_output_console.log",
+            )
+        ),
+    ]
+    if any(path.exists() or path.is_symlink() for path in owned_paths):
+        raise BenchmarkExecutionError(
+            "deterministic replay requires fresh output: replay/ and benchmark "
+            "or warmup result files must not already exist"
+        )
+    output_path.mkdir(parents=True, exist_ok=True)
+    try:
+        replay_path.mkdir()
+    except FileExistsError as exc:
+        raise BenchmarkExecutionError(
+            "deterministic replay requires a fresh replay artifact directory"
+        ) from exc
+
+
+def _prepare_replay_run(
+    *, replay, target_model, benchmark_args, pre_warmup, output_dir
+):
+    if replay is None:
+        return None
+    from .replay import prepare_replay
+
+    if _multiturn_mode_enabled(benchmark_args):
+        raise BenchmarkExecutionError("deterministic replay requires a single-turn run")
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    return prepare_replay(
+        model=target_model,
+        benchmark_args=benchmark_args,
+        pre_warmup=pre_warmup,
+        config=replay,
+        output_dir=Path(output_dir),
+    )
+
+
+def _audit_replay_run(prepared, json_path, warmup_artifacts):
+    if prepared is None:
+        return None
+    from .replay import audit_replay
+
+    audit = audit_replay(
+        prepared=prepared,
+        benchmark_json_path=Path(json_path),
+        warmup_json_path=Path(warmup_artifacts[0]) if warmup_artifacts else None,
+    )
+    if not audit.get("valid", False):
+        reasons = audit.get("reasons") or audit.get("errors") or ["audit failed"]
+        raise BenchmarkExecutionError(
+            "deterministic replay validation failed: " + "; ".join(map(str, reasons))
+        )
+    return audit
+
+
+def _audit_replay_warmup(prepared, warmup_artifacts):
+    if prepared is None:
+        return
+    from .replay import audit_replay_warmup
+
+    audit = audit_replay_warmup(
+        prepared=prepared,
+        warmup_json_path=Path(warmup_artifacts[0]) if warmup_artifacts else None,
+    )
+    if not audit.get("valid", False):
+        reasons = audit.get("reasons") or ["warmup audit failed"]
+        raise BenchmarkExecutionError(
+            "deterministic replay warmup failed: " + "; ".join(map(str, reasons))
+        )
+
+
+def _log_replay_artifacts(output_dir):
+    output_path = Path(output_dir)
+    artifact_dir = output_path / "replay"
+    if artifact_dir.is_dir():
+        mlflow.log_artifacts(str(artifact_dir), artifact_path="replay")
+    for name, destination in (
+        ("benchmark_output.json", "results"),
+        ("benchmark_output_console.log", "logs"),
+        ("pre_warmup_output.json", "warmup"),
+        ("pre_warmup_output_console.log", "warmup"),
+    ):
+        path = output_path / name
+        if path.is_file():
+            mlflow.log_artifact(str(path), destination)
+
+
 def run_benchmark_without_mlflow(
     target: str,
     model: str,
@@ -1163,9 +1263,23 @@ def run_benchmark_without_mlflow(
     tp_size: int = 1,
     runtime_args: str = "",
     replicas: int = 1,
+    replay: Any = None,
+    before_replay_warmup: Any = None,
     on_measurement_start: Any = None,
 ) -> str:
     """Run benchmark without MLflow tracking, saving results to specified directory."""
+    _initialize_replay_output(replay, output_dir)
+    prepared = _prepare_replay_run(
+        replay=replay,
+        target_model=model,
+        benchmark_args=benchmark_args,
+        pre_warmup=pre_warmup,
+        output_dir=output_dir,
+    )
+    if prepared is not None:
+        benchmark_args, pre_warmup = prepared.args, prepared.pre_warmup
+        if before_replay_warmup is not None:
+            before_replay_warmup()
     load_values = _guidellm_load_values(benchmark_args)
     load_values_text = _rates_to_string(load_values)
     logger.info("Running benchmark without MLflow tracking")
@@ -1185,7 +1299,7 @@ def run_benchmark_without_mlflow(
             "Multiturn mode enabled - running separate commands per concurrency"
         )
         Path(output_dir).mkdir(parents=True, exist_ok=True)
-        _run_guidellm_pre_warmup(
+        warmup_artifacts = _run_guidellm_pre_warmup(
             target=target,
             model=model,
             benchmark_args=benchmark_args,
@@ -1237,13 +1351,14 @@ def run_benchmark_without_mlflow(
         )
         return output_dir
 
-    _run_guidellm_pre_warmup(
+    warmup_artifacts = _run_guidellm_pre_warmup(
         target=target,
         model=model,
         benchmark_args=benchmark_args,
         output_dir=output_dir,
         pre_warmup=pre_warmup,
     )
+    _audit_replay_warmup(prepared, warmup_artifacts)
 
     if on_measurement_start is not None:
         on_measurement_start()
@@ -1253,6 +1368,8 @@ def run_benchmark_without_mlflow(
         benchmark_args=benchmark_args,
         output_dir=output_dir,
     )
+
+    _audit_replay_run(prepared, json_path, warmup_artifacts)
 
     for i, benchmark in enumerate(benchmarks):
         metrics = extract_metrics_from_benchmark(benchmark)
@@ -1282,8 +1399,11 @@ def run_benchmark_with_mlflow(
     prefill_replicas: str = "N/A",
     decode_replicas: str = "N/A",
     output_dir: str | None = None,
+    replay: Any = None,
+    before_replay_warmup: Any = None,
     on_measurement_start: Any = None,
 ) -> str:
+    _initialize_replay_output(replay, output_dir or "/tmp")
     configure_mlflow_tracking(mlflow_tracking_uri)
 
     mlflow.set_experiment(experiment_name)
@@ -1317,6 +1437,17 @@ def run_benchmark_with_mlflow(
     )
     with mlflow.start_run(**start_run_kwargs) as run:
         try:
+            prepared = _prepare_replay_run(
+                replay=replay,
+                target_model=model,
+                benchmark_args=benchmark_args,
+                pre_warmup=pre_warmup,
+                output_dir=output_dir or "/tmp",
+            )
+            if prepared is not None:
+                benchmark_args, pre_warmup = prepared.args, prepared.pre_warmup
+                if before_replay_warmup is not None:
+                    before_replay_warmup()
             # Common params for the whole sweep
             params = {
                 "target": target,
@@ -1380,6 +1511,15 @@ def run_benchmark_with_mlflow(
             if version:
                 params["version"] = version
 
+            if replay is not None:
+                params.update(
+                    {
+                        "replay_rate": replay.rate,
+                        "replay_duration_seconds": replay.duration_seconds,
+                        "replay_tokenizer_revision": replay.tokenizer_revision,
+                        "replay_max_start_lag_seconds": replay.max_start_lag_seconds,
+                    }
+                )
             mlflow.log_params(params)
 
             guidellm_version = os.environ.get("GUIDELLM_VERSION", "unknown")
@@ -1415,6 +1555,7 @@ def run_benchmark_with_mlflow(
                 if Path(warmup_console_log).exists():
                     mlflow.log_artifact(warmup_console_log, "warmup")
                     logger.info("Logged pre-warmup console output")
+            _audit_replay_warmup(prepared, warmup_artifacts)
 
             if on_measurement_start is not None:
                 on_measurement_start()
@@ -1551,6 +1692,8 @@ def run_benchmark_with_mlflow(
                     output_dir=output_dir or "/tmp",
                 )
 
+                _audit_replay_run(prepared, json_path, warmup_artifacts)
+
                 if not benchmarks:
                     logger.warning("No benchmarks found in JSON output")
 
@@ -1596,6 +1739,21 @@ def run_benchmark_with_mlflow(
             raise BenchmarkExecutionError(
                 f"Benchmark sweep failed: {e}", run_id=run.info.run_id
             ) from e
+
+        finally:
+            if replay is not None:
+                pending_error = sys.exc_info()[1]
+                try:
+                    _log_replay_artifacts(output_dir or "/tmp")
+                except Exception as artifact_error:
+                    if pending_error is None:
+                        raise BenchmarkExecutionError(
+                            f"replay evidence upload failed: {artifact_error}",
+                            run_id=run.info.run_id,
+                        ) from artifact_error
+                    logger.exception(
+                        "Replay evidence upload also failed; preserving benchmark error"
+                    )
 
 
 def fetch_mlflow_runs(run_ids: list, mlflow_tracking_uri: str = None) -> list:

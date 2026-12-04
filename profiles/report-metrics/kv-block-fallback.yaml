@@ -1,0 +1,198 @@
+title: 'KV block fallback: baseline and candidate'
+description: Outcome and mechanism metrics for matched baseline and candidate workloads. Raw observations are archived
+  every 15s; derived rates and ratios use rolling 5m windows. Candidate-only series may be absent for the released
+  baseline, disabled modes, or inactive paths; missing observations are not zeros. Entry counts do not measure index
+  bytes, and instrumented lookup/maintenance wall time does not measure total CPU overhead.
+metrics:
+- title: Time to first token P50
+  metric: ttft_p50_seconds
+  yaxis: seconds
+- title: Time to first token P99
+  metric: ttft_p99_seconds
+  yaxis: seconds
+- title: End-to-end latency P99
+  metric: e2e_request_latency_p99_seconds
+  yaxis: seconds
+- title: Output token rate
+  metric: generation_token_rate_sum_per_second
+  yaxis: tokens/s
+- title: Successful request rate
+  metric: request_success_rate_by_pod
+  yaxis: requests/s
+  series: '{{pod}}'
+- title: Prompt tokens by source
+  metric: prompt_tokens_rate_by_source
+  yaxis: tokens/s
+  series: '{{pod}} {{source}}'
+- title: Requests running
+  metric: num_requests_running
+  yaxis: requests
+  series: '{{pod}}'
+- title: Requests waiting
+  metric: num_requests_waiting
+  yaxis: requests
+  series: '{{pod}}'
+- title: GPU KV occupancy
+  metric: kv_cache_usage_percent
+  yaxis: fraction
+  series: '{{pod}}'
+- title: Model server container RSS
+  metric: model_memory_rss_bytes_by_pod
+  yaxis: bytes
+  series: '{{pod}} {{container}}'
+  description: Container RSS includes model-server processes and other anonymous memory; it does not isolate member-index
+    allocation. Compare matched modes and retain the container label.
+- title: GPU utilization
+  metric: avg_gpu_utilization
+  yaxis: percent
+- title: KV offload transfer throughput
+  description: GPU_to_CPU and CPU_to_GPU KV transfer rate attributed to the vLLM KV offload connector.
+  metric: kv_offload_bytes_rate_by_pod
+  series: '{{pod}} {{transfer_type}}'
+  scale: 1.0e-09
+  yaxis: GB/s
+- title: KV offload transfer duration
+  description: Mean CUDA DMA duration per CPU-to-GPU load and GPU-to-CPU store; this excludes retrieval queueing
+    and scheduler-step delay.
+  metric: kv_offload_transfer_mean_seconds_by_engine
+  series: '{{pod}} {{engine}} {{transfer_type}}'
+  yaxis: seconds/op
+- title: KV offload DMA bandwidth
+  description: Effective CPU-to-GPU load and GPU-to-CPU store bandwidth measured from CUDA transfer time. This excludes
+    scheduler and retrieval wait time.
+  metric: kv_offload_transfer_bandwidth_by_engine
+  series: '{{pod}} {{engine}} {{transfer_type}}'
+  scale: 1.0e-09
+  yaxis: GB/s
+- title: KV load-to-store byte ratio
+  description: Rolling CPU-to-GPU load bytes divided by GPU-to-CPU store bytes. A low ratio indicates the CPU tier
+    is receiving far more data than it returns.
+  metric: kv_offload_load_to_store_byte_ratio_by_engine
+  series: '{{pod}} {{engine}}'
+  yaxis: ratio
+- title: KV connector lookup blocking P99
+  description: P99 synchronous connector lookup time on the scheduler thread. Compare matched workloads and inspect
+    raw histogram counts before interpreting low-sample intervals.
+  metric: kv_offload_lookup_sync_p99_seconds_by_engine
+  series: '{{pod}} {{engine}}'
+  yaxis: seconds
+- title: CPU KV tier occupancy
+  description: CPU-tier occupancy and portions pinned by in-flight reads or writes. Relate occupancy and pins to
+    allocation pressure and observed reuse.
+  metric: kv_offload_cpu_cache_usage_by_engine
+  series: '{{pod}} {{engine}} {{state}}'
+  scale: 100
+  yaxis: percent
+- title: CPU KV tier allocation failures
+  description: Failed CPU-tier store allocations under capacity or pinning pressure. Interpret alongside request
+    errors, cache churn and comparability; nonzero counts alone do not invalidate a run.
+  metric: kv_offload_allocation_failures_rate_by_engine
+  series: '{{pod}} {{engine}}'
+  yaxis: failures/s
+- title: External prefix-cache hit rate
+  description: External KV connector hit rate. This is distinct from the local GPU prefix-cache hit rate.
+  metric: external_prefix_cache_hit_rate_by_engine
+  series: '{{pod}} {{engine}}'
+  scale: 100
+  yaxis: percent
+- title: External KV prompt-token share
+  description: Share of prompt tokens supplied by external KV transfer rather than local compute or local prefix-cache
+    hits.
+  metric: external_kv_transfer_prompt_token_share_by_engine
+  series: '{{pod}} {{engine}}'
+  scale: 100
+  yaxis: percent
+- title: Indexed CPU chunks
+  description: Chunks retaining ordered member metadata, including pending stores. This is a count, not an allocated-byte
+    measurement.
+  metric: raw_kv_offload_member_index_chunks
+  yaxis: chunks
+  series: '{{pod}} {{engine}}'
+- title: Indexed interior block keys
+  description: Unique interior block keys across ready CPU chunks. k1 has no interior keys even though per-chunk
+    metadata can exist.
+  metric: raw_kv_offload_member_index_members
+  yaxis: keys
+  series: '{{pod}} {{engine}}'
+- title: Member-to-chunk references
+  description: Live interior-key references to ready backing chunks. Shared prefixes can have more than one backing
+    reference.
+  metric: raw_kv_offload_member_index_references
+  yaxis: references
+  series: '{{pod}} {{engine}}'
+- title: Member-index reference turnover
+  description: References published after completed stores and removed during eviction, failure cleanup, or reset.
+  metric: kv_offload_member_index_reference_changes_per_second_by_engine
+  yaxis: references/s
+  series: '{{pod}} {{engine}} {{operation}}'
+- title: Member-index maintenance wall time
+  description: Instrumented manager time registering, publishing, and removing metadata. Excludes scheduler member-key
+    construction and other process work; compare container CPU separately.
+  metric: kv_offload_member_index_maintenance_seconds_per_second_by_engine
+  yaxis: milliseconds/s
+  series: '{{pod}} {{engine}}'
+  scale: 1000
+- title: Interior fallback attempts
+  description: Interior-prefix lookup attempts after chunk lookup, including shadow mode and repeated scheduling
+    lookups. k1 can have no attempts.
+  metric: kv_offload_block_fallback_attempts_per_second_by_engine
+  yaxis: attempts/s
+  series: '{{pod}} {{engine}}'
+- title: Interior fallback hit rate
+  description: Member-index hits divided by interior lookup attempts, including shadow observations. This is not
+    a request or token cache-hit ratio; zero-attempt windows are omitted.
+  metric: kv_offload_block_fallback_hit_ratio_by_engine
+  yaxis: percent
+  series: '{{pod}} {{engine}}'
+  scale: 100
+- title: Member probes per fallback attempt
+  description: Average interior-key probes per fallback attempt, including shadow. Relates lookup work to chunk
+    size; zero-attempt windows are omitted.
+  metric: kv_offload_block_fallback_probes_per_attempt_by_engine
+  yaxis: probes/attempt
+  series: '{{pod}} {{engine}}'
+- title: Interior fallback matched-token rate
+  description: Tokens matched by member lookups, including shadow and repeated probes before scheduling. These are
+    not unique tokens or proof of completed reuse.
+  metric: kv_offload_block_fallback_matched_tokens_per_second_by_engine
+  yaxis: tokens/s
+  series: '{{pod}} {{engine}}'
+- title: Completed member-resolved load-token rate
+  description: Valid tokens from completed loads using member-resolved backing chunks. Excludes ordinary exact-terminal
+    subchunk reuse; use external prompt-token share and transfer metrics for total reuse.
+  metric: kv_offload_block_fallback_loaded_tokens_per_second_by_engine
+  yaxis: tokens/s
+  series: '{{pod}} {{engine}}'
+- title: Interior fallback mean lookup duration
+  description: Instrumented wall time divided by interior lookup attempts, including shadow. This is a mean, not
+    a tail percentile; zero-attempt windows are omitted.
+  metric: kv_offload_block_fallback_mean_seconds_per_attempt_by_engine
+  yaxis: microseconds/attempt
+  series: '{{pod}} {{engine}}'
+  scale: 1000000
+- title: Interior fallback lookup wall time
+  description: Instrumented wall time in member lookup per elapsed second, including shadow. Compare with maintenance
+    timing and container CPU; this is not total CPU consumption.
+  metric: kv_offload_block_fallback_seconds_per_second_by_engine
+  yaxis: milliseconds/s
+  series: '{{pod}} {{engine}}'
+  scale: 1000
+- title: Model server container CPU usage
+  description: Cgroup CPU seconds per elapsed second by container, including all model-server processes. Compare
+    matched modes to estimate total CPU overhead.
+  metric: model_cpu_cores_by_container
+  yaxis: CPU cores
+  series: '{{pod}} {{container}}'
+- title: Model server container working set
+  description: Container working set includes allocations beyond the member index. Use alongside RSS and matched
+    controls; do not interpret the entire working set as index bytes.
+  metric: model_memory_working_set_bytes_by_pod
+  yaxis: bytes
+  series: '{{pod}} {{container}}'
+- title: Model server container CPU throttling
+  description: Fraction of CPU quota periods throttled by container, when cAdvisor exports CFS counters. Zero-period
+    windows are omitted; missing telemetry is not zero throttling.
+  metric: model_cpu_throttled_period_ratio_by_container
+  yaxis: percent
+  series: '{{pod}} {{container}}'
+  scale: 100

@@ -129,6 +129,15 @@ def run_benchmark(
     benchmark_env.update(plan.benchmark.env)
     accelerator = resolved_accelerator(plan)
     benchmark_args = dict(guidellm.args)
+    before_replay_warmup = None
+    if guidellm.replay is not None:
+        from .gpu_preflight import run_fixed_gpu_preflight
+
+        def before_replay_warmup():
+            run_fixed_gpu_preflight(
+                plan, Path(output_dir or "/tmp") / "replay" / "gpu-preflight.json"
+            )
+
     profile = runtime_module.guidellm_profile_mapping(benchmark_args)
     backend = runtime_module.guidellm_backend_mapping(benchmark_args)
     data = runtime_module.guidellm_data_mapping(benchmark_args)
@@ -164,6 +173,8 @@ def run_benchmark(
                     model=plan.model.name,
                     benchmark_args=benchmark_args,
                     pre_warmup=guidellm.pre_warmup,
+                    replay=guidellm.replay,
+                    before_replay_warmup=before_replay_warmup,
                     **(
                         {"on_measurement_start": on_measurement_start}
                         if on_measurement_start is not None
@@ -194,6 +205,8 @@ def run_benchmark(
                     model=plan.model.name,
                     benchmark_args=benchmark_args,
                     pre_warmup=guidellm.pre_warmup,
+                    replay=guidellm.replay,
+                    before_replay_warmup=before_replay_warmup,
                     **(
                         {"on_measurement_start": on_measurement_start}
                         if on_measurement_start is not None

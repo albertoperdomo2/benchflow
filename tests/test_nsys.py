@@ -10,7 +10,9 @@ from pathlib import Path
 
 import pytest
 import yaml
+from click.testing import CliRunner
 
+from benchflow.cli import cli
 from benchflow.benchmark import runtime
 from benchflow.deploy.llmd import _patch_recipe_modelserver_overlay, _patch_values
 from benchflow.loaders import ProfileCatalog, load_experiment, load_run_plan_data
@@ -26,6 +28,40 @@ from benchflow.renderers.deployment import (
 from benchflow.toolbox import benchmark as toolbox
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_smoke_cli_preserves_nsys_backend_and_capture_duration(tmp_path):
+    experiment = yaml.safe_load(
+        (ROOT / "experiments/smoke/qwen3-06b-llm-d-nsys-smoke.yaml").read_text()
+    )
+    experiment["spec"]["execution"]["profiling"]["duration_seconds"] = 17
+    path = tmp_path / "smoke.yaml"
+    path.write_text(yaml.safe_dump(experiment))
+    result = CliRunner().invoke(
+        cli,
+        [
+            "experiment",
+            "render-pipelinerun",
+            str(path),
+            "--repo-root",
+            str(ROOT),
+            "--benchflow-image",
+            "ghcr.io/albertoperdomo2/benchflow:test",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    manifest = yaml.safe_load(result.output)
+    payload = next(
+        p["value"] for p in manifest["spec"]["params"] if p["name"] == "RUN_PLAN"
+    )
+    plan = load_run_plan_data(json.loads(payload))
+    assert plan.execution.profiling.enabled
+    assert plan.execution.profiling.backend == "nsys"
+    assert plan.execution.profiling.duration_seconds == 17
+    assert plan.deployment.runtime.replicas == 1
+    assert plan.deployment.runtime.tensor_parallelism == 1
+    assert plan.benchmark.guidellm.pre_warmup.enabled
+    assert plan.stages.cleanup
 
 
 @pytest.fixture

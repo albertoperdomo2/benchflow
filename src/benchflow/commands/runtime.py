@@ -1735,6 +1735,30 @@ def benchmark_group() -> None:
 
 
 @benchmark_group.command(
+    "compare-replays",
+    help="Validate matching frozen traces and physical GPUs across same-seed replay arms.",
+)
+@click.argument(
+    "directories",
+    nargs=-1,
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+)
+def benchmark_compare_replays_command(directories: tuple[Path, ...]) -> None:
+    from ..benchmark.replay import compare_replays
+
+    try:
+        result = compare_replays(list(directories))
+    except (OSError, ValueError, KeyError) as exc:
+        raise click.ClickException(
+            f"Replay evidence is missing or malformed: {exc}"
+        ) from exc
+    click.echo(json.dumps(result, indent=2))
+    if not result["valid"]:
+        raise click.ClickException("Replay arms are not a valid controlled comparison")
+
+
+@benchmark_group.command(
     "run",
     help="Execute the configured benchmark and optionally upload results to MLflow.",
     short_help="Run the configured benchmark",

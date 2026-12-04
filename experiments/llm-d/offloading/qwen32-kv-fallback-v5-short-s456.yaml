@@ -1,0 +1,75 @@
+# Four serial arms: off bracket around adjacent v5/v4 enabled arms.
+# Run workload matrices one at a time; duplicate profiles are intentional repetitions.
+# Keep per-profile images; do not apply a global --runtime-image override.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: qwen32-kv-fallback-v5-short-s456
+spec:
+  model:
+    name: Qwen/Qwen3-32B
+  deployment_profile:
+  - llm-d-kv-blocks-qwen32-cpu-k16-off-v5
+  - llm-d-kv-blocks-qwen32-cpu-k16-enabled-v4-reference
+  - llm-d-kv-blocks-qwen32-cpu-k16-enabled-v5
+  - llm-d-kv-blocks-qwen32-cpu-k16-off-v5
+  benchmark_profile:
+  - kv-fallback-v2-qwen-p960-t2048-c32-s456
+  overrides:
+    runtime:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchFields:
+              - key: metadata.name
+                operator: In
+                values:
+                - psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+  metrics_profile: kv-block-fallback-v4
+  namespace: benchflow
+  target:
+    endpoint_scope: external
+  stages:
+    download: true
+    deploy: true
+    benchmark: true
+    collect: true
+    cleanup: true
+  mlflow:
+    experiment: kv-block-fallback-qwen32
+    tags:
+      study: kv-block-fallback
+      stage: v5-recency-validation
+      vllm_release: v0.32.0
+      llm_d_release: v0.9.0
+      logical_block_tokens: '64'
+      calibration_status: requires-runtime-reuse-validation
+      workload_family: guidellm-short
+      placement_policy: sequential-pinned-h200-node
+      target_node: psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+      vllm_base_commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+      comparison_baseline: same-image-v5-off
+      nominal_geometry: tokenizer-and-template-must-match-geometry-check
+      geometry_tokenizer_revision: 9216db5781bf21249d130ec9da846c4624c16137
+      warmup_policy: same-prefix-pool-fresh-suffix-1024
+      patch_reference: v4-enabled-pinned
+      patch_under_test: member-restore-recency
+      runtime_revisions: v4,v5
+      arm_order: v5-off,v4-enabled,v5-enabled,v5-off
+      seed_set: '456'
+      measurement_seconds: '1800'
+      pairing: feature-m3-vs-m4;fix-m3-vs-m2
+      patch_comparison: adjacent-v4-then-v5-enabled
+      repeatability_control: m1-vs-m4-off-bracket
+      candidate_repetitions: '1'
+      baseline_repetitions: '2'
+      patch_reference_repetitions: '1'
+      gpu_pair_policy: node-affinity-only-verify-physical-UUIDs
+      candidate_image_status: v5-build-and-push-required
+      primary_gate: request-rate-e2e-local-compute-tokens-per-completion
+      performance_target: under-5-percent-regression-per-metric-not-yet-validated
+  execution:
+    mode: sequential
+    timeout: 3h
+    verify_completions: true

@@ -439,6 +439,9 @@ def _list_run_artifact_paths(
 
 
 def _benchmark_workspace_artifact_root(relative_path: Path) -> str:
+    if relative_path.parts and relative_path.parts[0] == "replay":
+        # Keep the manifest, request bodies and audits together for verification.
+        return ""
     if relative_path.parts and relative_path.parts[0] in {
         "pprof",
         "diagnostics",
