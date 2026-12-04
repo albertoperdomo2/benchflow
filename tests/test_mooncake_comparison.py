@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
@@ -12,18 +13,105 @@ from click.testing import CliRunner
 from benchflow.cli import cli
 from benchflow.cleanup.rhoai import _delete_mooncake_resources
 from benchflow.loaders import ProfileCatalog, load_experiment
+from benchflow.models import ValidationError
 from benchflow.matrix import resolve_experiment_matrix
 from benchflow.renderers.deployment import (
     render_rhoai_manifest,
     write_deployment_assets,
 )
-from benchflow.rhoai_mooncake import render_rhoai_mooncake_manifests
+from benchflow.rhoai_mooncake import (
+    render_rhoai_mooncake_manifests,
+    rhoai_mooncake_spec,
+)
 from benchflow.rhoai_gateway import (
     RhoaiGatewayConfiguration,
     render_rhoai_release_gateway,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(params=[("qwen36", 2, 64), ("nemotron253", 8, 256)])
+def nvme_cohort(request):
+    slug, tp, gib = request.param
+    experiment = load_experiment(
+        ROOT / f"experiments/rhoai/offloading/{slug}-native-mooncake-nvme.yaml"
+    )
+    plans = resolve_experiment_matrix(
+        experiment, ProfileCatalog.load(ROOT / "profiles")
+    )
+    assert len(plans) == 2
+    return plans, tp, gib
+
+
+def test_nvme_arms_match_controls_and_deploy_the_storage_path(nvme_cohort):
+    (native, mooncake), tp, gib = nvme_cohort
+    assert native.model == mooncake.model
+    assert native.benchmark == mooncake.benchmark
+    assert native.metrics == mooncake.metrics
+    assert native.execution.mode == mooncake.execution.mode == "sequential"
+    left, right = asdict(native.deployment.runtime), asdict(mooncake.deployment.runtime)
+    for runtime in (left, right):
+        runtime["vllm_args"] = [
+            arg
+            for arg in runtime["vllm_args"]
+            if not arg.startswith("--kv-transfer-config=")
+        ]
+        runtime["env"].pop("VLLM_MOONCAKE_STORE_TIER_LOG", None)
+        runtime["host_paths"][0].pop("cleanup")
+    assert left == right
+    assert native.deployment.runtime.tensor_parallelism == tp
+    assert native.deployment.runtime.node_selector == {
+        "kubernetes.io/hostname": "diadochos-hqxzk-gpu-h100-lljhv"
+    }
+    assert native.deployment.runtime.host_paths[0].cleanup
+    assert not mooncake.deployment.runtime.host_paths[0].cleanup
+    assert (
+        native.deployment.runtime.service_account_name == "benchflow-hostpath-runtime"
+    )
+    config = _connector(native)["kv_connector_extra_config"]
+    assert config["cpu_bytes_to_use"] == gib * 1024**3
+    assert config["secondary_tiers"] == [
+        {
+            "type": "fs",
+            "root_dir": "/mnt/nvme-kv-cache",
+            "n_read_threads": 16,
+            "n_write_threads": 16,
+        }
+    ]
+    rendered = render_rhoai_manifest(mooncake)
+    pod = rendered["spec"]["template"]
+    store = next(c for c in pod["containers"] if c["name"] == "mooncake-store")
+    assert store["resources"] == {
+        "requests": {"cpu": "8", "memory": f"{gib + 32}Gi"},
+        "limits": {"memory": f"{gib + 64}Gi"},
+    }
+    env = {e["name"]: e.get("value") for e in store["env"]}
+    assert env["MOONCAKE_GLOBAL_SEGMENT_SIZE"] == f"{gib}GB"
+    assert env["MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES"] == str(4 * 1024**4)
+    assert "--device_names=" in store["args"][0]
+    assert mooncake.deployment.release_name in store["args"][0]
+    model = next(c for c in pod["containers"] if c["name"] != "mooncake-store")
+    assert any(e["name"] == "MOONCAKE_PREFERRED_SEGMENT" for e in model["env"])
+    support = render_rhoai_mooncake_manifests(mooncake)
+    cfg = json.loads(support[0]["data"]["mooncake_config.json"])
+    assert cfg["enable_offload"] and cfg["global_segment_size"] == "0"
+    assert cfg["mode"] == "standalone-store" and cfg["protocol"] == "tcp"
+    script = support[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    assert "--enable_offload" in script and "--offload_on_evict" in script
+    for metric in ("nvme_device_raw", "nvme_filesystem_raw", "nvme_container_io_raw"):
+        assert metric in mooncake.metrics.queries
+    assert "nvme7n1" in mooncake.metrics.queries["nvme_device_raw"]
+    assert mooncake.metrics.query_step == "15s"
+
+
+@pytest.mark.parametrize("resources", [[], {"requests": []}, {"limits": {"memory": 3}}])
+def test_nvme_store_rejects_malformed_resource_requirements(nvme_cohort, resources):
+    (_, plan), _, _ = nvme_cohort
+    plan = deepcopy(plan)
+    plan.deployment.options["mooncake_store"]["resources"] = resources
+    with pytest.raises(ValidationError, match="mooncake_store.resources"):
+        rhoai_mooncake_spec(plan)
 
 
 @pytest.fixture(params=[("qwen36", 2, 64), ("nemotron253", 8, 256)])

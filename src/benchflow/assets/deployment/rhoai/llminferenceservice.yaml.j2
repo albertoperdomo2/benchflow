@@ -316,7 +316,7 @@ spec:
         env: {{ mooncake_store_sidecar.env | tojson }}
         volumeMounts: {{ mooncake_store_sidecar.volumeMounts | tojson }}
         lifecycle: {{ mooncake_store_sidecar.lifecycle | tojson }}
-        resources: {}
+        resources: {{ mooncake_store_sidecar.resources | tojson }}
 {% endif %}
 {% if runtime_shared_memory_size or runtime_host_path_volumes or runtime_pvc_volumes or profiling_enabled or mooncake_model_volume %}
     volumes:

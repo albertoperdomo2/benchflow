@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from copy import deepcopy
 import hashlib
 import json
@@ -26,6 +26,7 @@ class RhoaiMooncakeSpec:
     host_path_name: str = ""
     offload_path: str = ""
     offload_size_limit_bytes: str = ""
+    store_resources: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @property
     def is_nvme(self) -> bool:
@@ -144,6 +145,21 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
             "options.mooncake_store.offload_path must match the referenced "
             "runtime.host_paths mount_path"
         )
+    resources = raw.get("resources", {})
+    if not isinstance(resources, dict) or set(resources) - {"requests", "limits"}:
+        raise ValidationError("mooncake_store.resources must contain requests/limits")
+    for kind, quantities in resources.items():
+        if (
+            not isinstance(quantities, dict)
+            or set(quantities) - {"cpu", "memory", "ephemeral-storage"}
+            or any(
+                not isinstance(value, str) or not value.strip()
+                for value in quantities.values()
+            )
+        ):
+            raise ValidationError(
+                f"mooncake_store.resources.{kind} must map CPU/memory/storage to quantities"
+            )
     return RhoaiMooncakeSpec(
         mode=mode,
         global_segment_size="0",
@@ -154,6 +170,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
         host_path_name=host_path_name,
         offload_path=offload_path,
         offload_size_limit_bytes=offload_size_limit_bytes,
+        store_resources=deepcopy(resources),
     )
 
 
@@ -463,5 +480,5 @@ def rhoai_mooncake_store_sidecar(plan: ResolvedRunPlan) -> dict[str, Any] | None
                 }
             }
         },
-        "resources": {},
+        "resources": deepcopy(spec.store_resources),
     }

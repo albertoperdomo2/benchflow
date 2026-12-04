@@ -75,6 +75,8 @@ describes the connector and its embedded and standalone store modes.
 
 For fresh native-vLLM versus Mooncake runs on Qwen and Nemotron, use the
 [matched CPU comparison matrices](native-mooncake-cpu-comparison.md).
+For native-versus-Mooncake CPU + NVMe spill, use the
+[NVMe comparison matrices](native-mooncake-nvme-comparison.md).
 
 Use the record's `image` digest as `--runtime-image` or in a deployment profile:
 
