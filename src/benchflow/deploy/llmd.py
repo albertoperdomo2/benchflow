@@ -264,11 +264,9 @@ def _llmd_recipe_render_dir(
         / _llmd_recipe_guide_name(plan, router_chart=router_chart)
         / "render"
     )
-    # Older precise-prefix-cache-routing guides deployed a standalone vLLM
-    # renderer directly from render/. Current guides render on the vLLM model
-    # servers and keep nested render overlays only for backends such as SGLang.
-    # BenchFlow currently deploys the vLLM overlay, so treat only a complete
-    # root-level Kustomize overlay as the legacy renderer contract.
+    # BenchFlow deploys a dedicated renderer only for the root-level render/
+    # contract. Otherwise its vLLM recipe renders on model-server endpoints,
+    # including guides whose defaults reference a separate tokenizer pool.
     required_files = ("deployment.yaml", "service.yaml", "kustomization.yaml")
     if all((render_dir / filename).is_file() for filename in required_files):
         return render_dir
@@ -1379,16 +1377,23 @@ def _patch_scheduler_values(
             if raw_plugins_config:
                 plugins_payload = yaml.safe_load(raw_plugins_config) or {}
                 for plugin in plugins_payload.get("plugins", []) or []:
-                    plugin_type = str(plugin.get("type") or "")
+                    if str(plugin.get("type") or "") != "token-producer":
+                        continue
                     parameters = plugin.setdefault("parameters", {})
-                    if plugin_type == "token-producer":
-                        parameters["modelName"] = plan.model.name
-                        if render_service_name:
-                            vllm = parameters.setdefault("vllm", {})
-                            if not isinstance(vllm, dict):
-                                vllm = {}
-                                parameters["vllm"] = vllm
-                            vllm["url"] = f"http://{render_service_name}:8000"
+                    parameters["modelName"] = plan.model.name
+                    vllm = parameters.setdefault("vllm", {})
+                    if not isinstance(vllm, dict):
+                        vllm = {}
+                        parameters["vllm"] = vllm
+                    if render_service_name:
+                        vllm.pop("endpointDiscovery", None)
+                        vllm["url"] = f"http://{render_service_name}:8000"
+                    else:
+                        # The guide may default to a tokenizer pool that
+                        # BenchFlow does not deploy. Render on the Ready pool
+                        # members instead; their args retain --enable-scale-out.
+                        vllm.pop("url", None)
+                        vllm.setdefault("endpointDiscovery", {"attemptTimeout": "2s"})
                 plugins_custom_config[plugins_config_name] = yaml.safe_dump(
                     plugins_payload, sort_keys=False
                 )

@@ -1,0 +1,152 @@
+## precise-prefix-cache-routing guide overrides for the router.
+## Layer on top of: recipes/router/base.values.yaml
+##
+## The EPP `token-producer` plugin tokenizes every prompt on the guide's
+## tokenizer pool: CPU-only `vllm launch render` servers behind a Service
+## (../tokenizer/, applied from ../modelserver/<accelerator>/<engine>/tokenizer/).
+## Each pool runs the vLLM release, the model and the rendering flags of the
+## model server beside it, so it returns that model server's token IDs.
+## Tokenization therefore has its own CPUs and scales by itself; the chart's
+## `router.tokenizer` sidecar stays off. The SGLang values
+## (precise-prefix-cache-routing.sglang.values.yaml) render on the same Service.
+##
+## Single EPP replica: the token-load-scorer's in-flight token accounting is
+## local to each EPP process, so active-active HA (replicas: 2) would halve the
+## per-endpoint load each replica sees and mis-gate the affinity filter. Keep
+## replicas: 1 while this routing config is in use. (The precise KV index is not
+## HA-safe either: a replica that starts after the pods have warmed misses the
+## prefixes cached before its replay window, so active-active HA also needs a
+## complete index at start, which today means the experimental snapshot option.)
+
+router:
+  epp:
+    replicas: 1
+    flags:
+      # The chart auto-adds `--ha-enable-leader-election` when replicas > 1,
+      # which makes only the leader's readiness probe pass — collapsing to
+      # active-passive. Embedding `=false` into the key forces the single-arg
+      # form (pflag won't parse `--key value` as a bool); pflag honors
+      # last-occurrence wins. No-op when replicas=1.
+      ha-enable-leader-election: false
+    env:
+      - name: HF_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: llm-d-hf-token
+            key: HF_TOKEN
+
+    pluginsConfigFile: "precise-prefix-cache-routing-plugins.yaml"
+    pluginsCustomConfig:
+      precise-prefix-cache-routing-plugins.yaml: |
+        apiVersion: llm-d.ai/v1
+        kind: EndpointPickerConfig
+        plugins:
+          - type: token-producer
+            parameters:
+              # The model the tokenizer pool serves. Native rendering sends the
+              # request's own model name, and the pool rejects a model it does
+              # not serve.
+              modelName: Qwen/Qwen3-32B
+              vllm:
+                # The tokenizer pool's Service: `precise-prefix-cache-routing-`
+                # namePrefix + Service name `tokenizer`.
+                url: "http://precise-prefix-cache-routing-tokenizer:8000"
+                # To render on the model servers instead, replace `url` with
+                # the block below. It sends each render to one Ready
+                # InferencePool endpoint, round-robin, and retries once on
+                # another; the vLLM model servers serve /v1/*/render on their
+                # inference port (`--enable-scale-out`). See "Optional
+                # Configuration" in the README.
+                # endpointDiscovery:
+                #   attemptTimeout: 2s
+                # How /v1/messages (Anthropic) and /v1/responses requests are
+                # tokenized. `auto` (default) probes the render endpoint once and
+                # uses vLLM's native /v1/messages/render or /v1/responses/render
+                # when it exists, else falls back to `legacy`: a translation to
+                # chat-completions rendering that is deprecated and does not
+                # guarantee token parity with the model server. `native` fails
+                # instead of falling back. vLLM 0.30 serves both endpoints;
+                # vLLM 0.29 (TPU v6e and TPU7x overlays) serves Messages only.
+                messagesRenderMode: auto
+                responsesRenderMode: auto
+          - type: endpoint-notification-source
+          - type: precise-prefix-cache-producer
+            parameters:
+              tokenProcessorConfig:
+                blockSizeTokens: 64
+                # Block keys are internal to the index and need not match
+                # vLLM's hashes. xxh64 hashes a prompt about 8x faster than the
+                # cbor-fnv default (llm-d/llm-d-router#2237). The algorithm
+                # must stay the same for the index's whole lifetime: with a
+                # persisted or shared index (e.g. the Redis backend), change it
+                # only together with an index flush and engine cache reset, or
+                # every precise lookup misses. This guide's index is in memory
+                # and rebuilt when the router restarts.
+                hashAlgorithm: xxh64
+              speculativeIndexing: true
+              indexerConfig:
+                kvBlockIndexConfig:
+                  enableMetrics: true
+              kvEventsConfig:
+                engineType: "vllm"
+                topicFilter: "kv@"
+                concurrency: 8
+                discoverPods: true
+                # OpenTelemetry spans for KV-event receive/process/decode. Off by
+                # default: events arrive at many times the request rate and would
+                # crowd request traces out of a shared sampler. Needs router
+                # tracing enabled (recipes/router/features/tracing.values.yaml).
+                # tracing: true
+                podDiscoveryConfig:
+                  socketPort: 5556
+                  # Replay buffered events on connect and after a sequence gap.
+                  # Every vLLM overlay binds this ZMQ ROUTER socket
+                  # (KV_EVENTS_REPLAY_ENDPOINT); the SGLang values drop it.
+                  replaySocketPort: 5559
+                  # Subscribe only to pool members that publish KV events, e.g.
+                  # prefill pods in a P/D pool. Empty (default) matches every pod.
+                  # podLabelSelector: "llm-d.ai/role=prefill"
+                  # EXPERIMENTAL: warm the index from a vLLM KV-event snapshot
+                  # instead of a full replay. Requires vllm-project/vllm#57789
+                  # (unreleased); upgrade the router before setting
+                  # `snapshot_endpoint` on vLLM, or the router cannot decode
+                  # the engine's event batches.
+                  # snapshotSocketPort: <port>
+          - type: inflight-load-producer
+            parameters:
+              prefixMatchInfoProducerName: precise-prefix-cache-producer
+          - type: prefix-cache-affinity-filter
+            parameters:
+              # Exact resident-block fractions from KV-cache events, not the
+              # approximate producer.
+              prefixMatchInfoProducerName: precise-prefix-cache-producer
+              # Measured with guides/recipes/router/calibration/calibrate.sh on
+              # this guide's reference setup (Qwen3-32B, H100 80 GB, TP=2,
+              # chunk 8192). Re-measure for other hardware/models — including
+              # SGLang, which has its own copy of this value in
+              # precise-prefix-cache-routing.sglang.values.yaml.
+              peakPrefillThroughput: 15926
+          - type: token-load-scorer
+        dataLayer: # metrics-data-source + core-metrics-extractor injected by default
+          sources:
+            - pluginRef: endpoint-notification-source
+              extractors:
+                - pluginRef: precise-prefix-cache-producer
+        schedulingProfiles:
+          - name: default
+            plugins:
+              - pluginRef: prefix-cache-affinity-filter
+              - pluginRef: token-load-scorer
+
+  extraServicePorts:
+    - name: http
+      port: 80
+      protocol: TCP
+      targetPort: 8081
+
+  modelServers:
+    type: vllm
+    targetPorts:
+      - number: 8000
+    matchLabels:
+      llm-d.ai/guide: "precise-prefix-cache-routing"

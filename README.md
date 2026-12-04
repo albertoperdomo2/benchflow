@@ -110,6 +110,8 @@ BenchFlow also supports matrix experiments by turning one or more profile fields
 
 For the full command surface, RunPlan PipelineRun flow, matrix execution, and lower-level runtime commands, see [docs/ADVANCED.md](docs/ADVANCED.md).
 
+The llm-d precise-prefix vLLM recipe renders prompts on ready model-server endpoints when the guide has no root-level `render/` overlay. Older guides retain their dedicated render service. Profile-owned EPP configurations keep their explicit rendering settings.
+
 ## Known Limitations
 
 - The current AIPerf support is intentionally narrow: the explicit `aiperf-mooncake-trace`, `aiperf-mooncake-toolagent-trace`, and `aiperf-weka-trace` benchmark profiles for existing chat-style endpoints. It is not generic AIPerf support.

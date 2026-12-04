@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
 from benchflow.deploy.llmd import (
@@ -15,6 +16,14 @@ from benchflow.matrix import resolve_experiment_matrix
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+# Unmodified upstream router values from llm-d commit
+# 477eab2804af2485a55fed9886537339bb6df543, at
+# guides/precise-prefix-cache-routing/router/precise-prefix-cache-routing.values.yaml.
+PRECISE_ROUTER_FIXTURE = (
+    Path(__file__).parent
+    / "fixtures"
+    / "llmd-precise-prefix-router-477eab2.values.yaml"
+)
 
 
 def _precise_plan(tmp_path: Path):
@@ -82,7 +91,7 @@ def test_current_upstream_endpoint_discovery_is_not_rewritten_to_render_service(
               modelName: Qwen/Qwen3-32B
               vllm:
                 endpointDiscovery:
-                  attemptTimeout: 2s
+                  attemptTimeout: 3s
   modelServers:
     matchLabels: {}
 """,
@@ -104,8 +113,73 @@ def test_current_upstream_endpoint_discovery_is_not_rewritten_to_render_service(
         plugin for plugin in config["plugins"] if plugin["type"] == "token-producer"
     )
     vllm = token_producer["parameters"]["vllm"]
-    assert vllm["endpointDiscovery"] == {"attemptTimeout": "2s"}
+    assert vllm["endpointDiscovery"] == {"attemptTimeout": "3s"}
     assert "url" not in vllm
+
+
+@pytest.mark.parametrize("render_service_name", [None, "release-render"])
+def test_upstream_tokenizer_pool_uses_a_deployed_render_endpoint(
+    tmp_path: Path, render_service_name: str | None
+) -> None:
+    plan = _precise_plan(tmp_path)
+    values_path = tmp_path / "precise.values.yaml"
+    values_path.write_bytes(PRECISE_ROUTER_FIXTURE.read_bytes())
+    upstream = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+    original_epp = upstream["router"]["epp"]
+    config_name = original_epp["pluginsConfigFile"]
+    original_config = yaml.safe_load(original_epp["pluginsCustomConfig"][config_name])
+    token_producer = original_config["plugins"][0]
+    assert token_producer["parameters"]["vllm"]["url"] == (
+        "http://precise-prefix-cache-routing-tokenizer:8000"
+    )
+
+    _patch_scheduler_values(
+        plan,
+        values_path,
+        recipe_layout=True,
+        router_chart=True,
+        render_service_name=render_service_name,
+    )
+
+    patched = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+    epp = patched["router"]["epp"]
+    config = yaml.safe_load(epp["pluginsCustomConfig"][config_name])
+    vllm = config["plugins"][0]["parameters"]["vllm"]
+    if render_service_name:
+        assert vllm["url"] == "http://release-render:8000"
+        assert "endpointDiscovery" not in vllm
+    else:
+        assert "url" not in vllm
+        assert vllm["endpointDiscovery"] == {"attemptTimeout": "2s"}
+    assert vllm["messagesRenderMode"] == "auto"
+    assert vllm["responsesRenderMode"] == "auto"
+    assert config["plugins"][1:] == original_config["plugins"][1:]
+    assert config["dataLayer"] == original_config["dataLayer"]
+    assert config["schedulingProfiles"] == original_config["schedulingProfiles"]
+
+
+def test_profile_owned_precise_config_keeps_its_render_endpoint(tmp_path: Path) -> None:
+    plan = _precise_plan(tmp_path)
+    custom_config = {
+        "apiVersion": "llm-d.ai/v1",
+        "kind": "EndpointPickerConfig",
+        "plugins": [
+            {
+                "type": "token-producer",
+                "parameters": {"vllm": {"url": "http://custom-render:8000"}},
+            }
+        ],
+    }
+    plan.deployment.options["epp_config"] = yaml.safe_dump(custom_config)
+    values_path = tmp_path / "precise.values.yaml"
+    values_path.write_bytes(PRECISE_ROUTER_FIXTURE.read_bytes())
+
+    _patch_scheduler_values(plan, values_path, recipe_layout=True, router_chart=True)
+
+    values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
+    epp = values["router"]["epp"]
+    config = yaml.safe_load(epp["pluginsCustomConfig"][epp["pluginsConfigFile"]])
+    assert config == custom_config
 
 
 def test_current_upstream_precise_vllm_contract_is_preserved(tmp_path: Path) -> None:
