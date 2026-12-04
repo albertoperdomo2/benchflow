@@ -455,6 +455,10 @@ def rhoai_mooncake_store_sidecar(plan: ResolvedRunPlan) -> dict[str, Any] | None
             }
         ],
         "env": [
+            # The CUDA-enabled Mooncake client links libcuda even in TCP mode.
+            # Request driver libraries through the NVIDIA runtime, without GPUs.
+            {"name": "NVIDIA_VISIBLE_DEVICES", "value": "none"},
+            {"name": "NVIDIA_DRIVER_CAPABILITIES", "value": "compute,utility"},
             {
                 "name": "POD_NAME",
                 "valueFrom": {

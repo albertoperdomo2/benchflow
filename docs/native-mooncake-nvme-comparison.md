@@ -82,6 +82,12 @@ verified. Use a control image with both sidecar resource and
 [KV lease override support](mooncake.md#configure-the-kv-read-lease). Existing
 experiment snapshots retain their submitted settings.
 
+NVMe model pods use the `nvidia-legacy` RuntimeClass, and the standalone store
+receives driver libraries with GPU visibility disabled. This fixes the
+`libcuda.so.1` startup dependency without adding a store GPU reservation. The
+cluster must provide this RuntimeClass and the control image must contain the
+[store runtime fix](mooncake.md#nvidia-runtime-for-the-nvme-store).
+
 ## Launch after publishing the control change
 
 Use a permanent released BenchFlow image containing the sidecar resource and KV
