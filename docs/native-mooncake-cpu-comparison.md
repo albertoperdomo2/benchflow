@@ -1,12 +1,16 @@
 # Native vLLM versus Mooncake CPU KV offloading
 
-Four fresh runs compare native `OffloadingConnector`/`TieringOffloadingSpec`
-with `MooncakeStoreConnector`. Two small per-model matrices preserve the
-different CPU budgets and shared-memory sizes without adding orchestration
-options. Each executes native CPU first, then Mooncake CPU. Run the two
-matrices sequentially on Diadochos.
+Six fresh runs compare HBM-only/no offloading, native
+`OffloadingConnector`/`TieringOffloadingSpec`, and `MooncakeStoreConnector`.
+Two small per-model matrices preserve the different CPU budgets and
+shared-memory sizes. Each executes HBM-only first, native CPU second, then
+Mooncake CPU. Run the two matrices sequentially on Diadochos.
 
-| Experiment file under `experiments/rhoai/offloading/` | Model | TP / PP / DP | Replicas | GMU | CPU KV | `/dev/shm` | Model CPU request | Model memory request / limit |
+The earlier two-arm matrices did not include HBM-only. To add just those two
+missing controls to the existing CPU-offload runs, use the baseline-only CLI
+below; it selects one deployment profile and does not repeat either offloader.
+
+| Experiment file under `experiments/rhoai/offloading/` | Model | TP / PP / DP | Replicas | GMU | CPU KV in offload arms | `/dev/shm` | Model CPU request | Model memory request / limit |
 |---|---|---|---:|---:|---:|---:|---:|---|
 | `qwen36-native-mooncake-cpu.yaml` | Qwen/Qwen3.6-35B-A3B | 2 / 1 / 1 | 1 | 0.55 | 64 GiB | 200 GiB | 32 cores | 104 / 200 GiB |
 | `nemotron253-native-mooncake-cpu.yaml` | nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8 | 8 / 1 / 1 | 1 | 0.80 | 256 GiB | 300 GiB | 64 cores | 328 / 776 GiB |
@@ -28,19 +32,24 @@ duration in the corresponding retained native runs:
 - [Nemotron native reference: 6e27b3db87e7456cba3e843bf7f922a1](https://mlflow.apps.psap-automation.ibm.rhperfscale.org/#/experiments/521/runs/6e27b3db87e7456cba3e843bf7f922a1?workspace=benchflow).
 
 The model memory envelopes retain that report's native budgets, which include
-the CPU cache. Mooncake contributes **32 GiB per TP rank**: 2 × 32 = 64 GiB or
+the CPU cache. The HBM-only profiles keep the same resource reservations and
+limits to isolate the serving mechanism; they allocate **zero CPU KV capacity**
+and configure no KV connector or Mooncake master. Prefix caching remains
+GPU-local. The `offload_arm_cpu_kv_gib` tag describes the configured CPU arms,
+not an allocation in the HBM-only arm. Mooncake contributes **32 GiB per TP rank**: 2 × 32 = 64 GiB or
 8 × 32 = 256 GiB. Its **4 GiB local buffer per rank is additional staging**,
 not extra cache capacity: 8 GiB for Qwen and 32 GiB for Nemotron. The native
 `cpu_bytes_to_use` value is already the total engine budget; multiplying it
-by TP again would overallocate memory. Limits cover both mechanisms; model
-CPU requests are identical within each pair and have no CPU quota limit.
+by TP again would overallocate memory. Limits cover both offload mechanisms; model
+CPU requests are identical across all three arms and have no CPU quota limit.
 Mooncake also has a coordinator request of 1 CPU/512 MiB and limit of 4 CPU/4 GiB.
 Include that coordinator in total host-cost comparisons.
 
 ## Locked controls
 
-- The same prepared **vLLM 0.32.0 + Mooncake 0.3.14 image** is used by both
-  arms. Native selects its connector and does not deploy a Mooncake master.
+- The same prepared **vLLM 0.32.0 + Mooncake 0.3.14 image** is used by all
+  three arms. HBM-only selects no connector; native selects its CPU connector.
+  Neither deploys a Mooncake master.
   Pass the same immutable image digest to both matrix commands.
 - **RHOAI 3.6 RC2**, as identified by the cluster owner. Its OLM subscription
   uses CSV `rhods-operator.3.6.0`, channel `stable-3.6`, and catalog
@@ -79,7 +88,9 @@ Include that coordinator in total host-cost comparisons.
   cache before profiling. No previous arm's KV pool survives cleanup.
 
 One seed and one run per arm are a first comparison, not repetition statistics.
-Total profiling time is **two hours**, plus deployment, warmup, drain and upload.
+The full six-cell matrix has **three hours** of profiling, plus deployment,
+warmup, drain and upload. Running only the two missing HBM controls adds
+**one hour** of profiling.
 The per-child execution timeout is four hours; it is not the profiling duration.
 
 ## Launch
@@ -110,6 +121,39 @@ do
 done
 ```
 
+## Add only the missing HBM baselines
+
+The user-reported completed parent matrices were
+`qwen36-native-mooncake-cpu-matrix-a5d7da` and
+`nemotron253-native-mooncake-cpu-matrix-974165`. They contained only the two
+CPU-offload arms per model. Their child-run validity and artifact acceptance
+have not been audited by this configuration change.
+
+Use the **same serving-image digest and control image** as those runs. With
+`VLLM_MOONCAKE_IMAGE` still set to that digest, run:
+
+```bash
+for model_case in qwen36 nemotron253
+do
+  bflow experiment run \
+    "experiments/rhoai/offloading/${model_case}-native-mooncake-cpu.yaml" \
+    --deployment-profile "rhoai-hbm-${model_case}-comparison" \
+    --name "${model_case}-hbm-baseline" \
+    --cluster-name psap-h100-diadochos \
+    --runtime-image "${VLLM_MOONCAKE_IMAGE:?Set the same serving-image digest used for the CPU runs}" \
+    --benchflow-image ghcr.io/albertoperdomo2/benchflow:main-c3ee318 \
+    --mlflow-tag comparison_arm=hbm-only \
+    --mlflow-tag cpu_kv_gib=0 \
+    --follow || break
+done
+```
+
+This selects one HBM-only run per model. These profile-only additions need no
+new control-image build or controller update. The original matrix commands
+now run all three arms per model, so use those only when a full rerun is wanted.
+Keep the retrospective HBM controls labeled as a later batch; a separate-date
+baseline does not remove temporal drift from the existing CPU-arm comparison.
+
 ## Metrics and acceptance
 
 `kv-offload-comparison` collects **15-second query** samples without a
@@ -126,14 +170,16 @@ exports, logs and manifests.
 
 Before ranking results, require:
 
-1. Both arms complete benchmark, collection/upload and serving cleanup, with
+1. All three arms complete benchmark, collection/upload and serving cleanup, with
    no unexpected request errors, OOMs or serving restarts. Report stage-end
    cancellations and incomplete sessions separately from errors.
 2. Verify identical model/image/tokenizer/corpus fingerprints, effective flags,
-   node and actual GPU KV token capacity within each pair. A GMU match alone
+   node and actual GPU KV token capacity across the three arms. A GMU match alone
    does not establish equal GPU KV capacity. Model/corpus revisions are not
    pinned by these legacy profiles; archive their resolved identities.
-3. Demonstrate native stores **and nonzero native load bytes**, and Mooncake
+3. Confirm HBM-only has no external KV connector, Mooncake resources or
+   offload readback; retain any absent offload metrics as unavailable rather
+   than inventing zero-valued samples. Demonstrate native stores **and nonzero native load bytes**, and Mooncake
    `operation="save_put"`/`"load_get"` bytes with status `ok`. Corroborate this
    with nonzero externally supplied prompt tokens and queried-token hit ratios.
    PUT traffic or memory allocation alone is not readback evidence.
@@ -144,8 +190,9 @@ Before ranking results, require:
    If readback is absent or the shelf stays underfilled, report that limitation
    and calibrate a fresh, matched pair before making performance claims.
 5. Compare throughput, output tokens/s, TTFT/ITL/E2E distributions, completed
-   sessions, cancellations and prompt sources together. Use native CPU as the
-   per-model baseline, retain operation/rank labels, and deduplicate metric
+   sessions, cancellations and prompt sources together. Use HBM-only as the
+   baseline for offload benefit, and native CPU as the reference for comparing
+   the two offload implementations. Retain operation/rank labels and deduplicate metric
    aliases before counting bytes. Inspect backend cache geometry rather than
    assuming a token-equivalent cache solely from equal byte budgets.
 

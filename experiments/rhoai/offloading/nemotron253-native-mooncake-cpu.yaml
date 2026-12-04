@@ -1,4 +1,4 @@
-# Two CPU-only arms; fresh native baseline, then Mooncake. Do not mix with historical results.
+# Three matched arms: HBM-only baseline, native CPU offload, then Mooncake CPU offload.
 apiVersion: benchflow.io/v1alpha1
 kind: Experiment
 metadata:
@@ -7,6 +7,7 @@ spec:
   model:
     name: nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
   deployment_profile:
+  - rhoai-hbm-nemotron253-comparison
   - rhoai-native-cpu-nemotron253-comparison
   - rhoai-mooncake-cpu-nemotron253-comparison
   benchmark_profile: lmcache-agentx-060826
@@ -27,7 +28,7 @@ spec:
       accelerator: H100
       vllm_version: 0.32.0
       mooncake_version: 0.3.14
-      cpu_kv_gib: '256'
+      offload_arm_cpu_kv_gib: '256'
       trace_corpus: semianalysisai/cc-traces-weka-with-subagents-060826
       repetitions: '1'
       historical_native_run: 6e27b3db87e7456cba3e843bf7f922a1

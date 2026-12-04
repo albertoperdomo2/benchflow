@@ -7,7 +7,9 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from click.testing import CliRunner
 
+from benchflow.cli import cli
 from benchflow.cleanup.rhoai import _delete_mooncake_resources
 from benchflow.loaders import ProfileCatalog, load_experiment
 from benchflow.matrix import resolve_experiment_matrix
@@ -25,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(params=[("qwen36", 2, 64), ("nemotron253", 8, 256)])
-def pair(request):
+def cohort(request):
     slug, tp, gib = request.param
     experiment = load_experiment(
         ROOT / f"experiments/rhoai/offloading/{slug}-native-mooncake-cpu.yaml"
@@ -33,7 +35,7 @@ def pair(request):
     plans = resolve_experiment_matrix(
         experiment, ProfileCatalog.load(ROOT / "profiles")
     )
-    assert len(plans) == 2
+    assert len(plans) == 3
     return plans, tp, gib
 
 
@@ -47,9 +49,9 @@ def _connector(plan):
     )
 
 
-def test_cpu_pool_budget_is_total_across_all_tp_ranks(pair):
-    plans, tp, gib = pair
-    native, mooncake = plans
+def test_cpu_pool_budget_is_total_across_all_tp_ranks(cohort):
+    plans, tp, gib = cohort
+    hbm, native, mooncake = plans
     native_bytes = _connector(native)["kv_connector_extra_config"]["cpu_bytes_to_use"]
     config = json.loads(
         render_rhoai_mooncake_manifests(mooncake)[0]["data"]["mooncake_config.json"]
@@ -65,12 +67,12 @@ def test_cpu_pool_budget_is_total_across_all_tp_ranks(pair):
     assert _connector(native)["kv_connector_extra_config"]["secondary_tiers"] == []
 
 
-def test_pairs_share_serving_and_workload_controls(pair):
-    plans, tp, _ = pair
-    native, mooncake = plans
-    assert native.model == mooncake.model
-    assert native.benchmark == mooncake.benchmark
-    assert native.metrics == mooncake.metrics
+def test_pairs_share_serving_and_workload_controls(cohort):
+    plans, tp, _ = cohort
+    hbm, native, mooncake = plans
+    assert hbm.model == native.model == mooncake.model
+    assert hbm.benchmark == native.benchmark == mooncake.benchmark
+    assert hbm.metrics == native.metrics == mooncake.metrics
     assert native.benchmark.aiperf.args["concurrency"] == 32
     assert native.benchmark.aiperf.args["benchmark_duration"] == 1800
     assert native.benchmark.aiperf.args["random_seed"] == 42
@@ -92,6 +94,7 @@ def test_pairs_share_serving_and_workload_controls(pair):
         assert plan.stages.cleanup
     # Compare dataclass fields rather than only the original YAML: this catches
     # model-default and RunPlan-resolution drift between the two profiles.
+    baseline = asdict(hbm.deployment.runtime)
     left, right = asdict(native.deployment.runtime), asdict(mooncake.deployment.runtime)
     left["vllm_args"] = [
         a for a in left["vllm_args"] if not a.startswith("--kv-transfer-config=")
@@ -99,14 +102,69 @@ def test_pairs_share_serving_and_workload_controls(pair):
     right["vllm_args"] = [
         a for a in right["vllm_args"] if not a.startswith("--kv-transfer-config=")
     ]
-    assert left == right
+    assert baseline == left == right
+
+
+def test_hbm_baseline_has_no_external_cache_in_rendered_deployment(cohort):
+    plans, _, _ = cohort
+    baseline = plans[0]
+    assert not any(
+        arg.startswith(("--kv-transfer-config", "--kv-offloading-", "--cpu-offload-gb"))
+        for arg in baseline.deployment.runtime.vllm_args
+    )
+    assert "mooncake_store" not in baseline.deployment.options
+    assert render_rhoai_mooncake_manifests(baseline) == []
+    pod = render_rhoai_manifest(baseline)["spec"]["template"]
+    assert len(pod["containers"]) == 1
+    assert not any(
+        env["name"] == "MOONCAKE_CONFIG_PATH"
+        for container in pod["containers"]
+        for env in container.get("env", [])
+    )
+    assert "cpu_kv_gib" not in baseline.mlflow.tags
+
+
+@pytest.mark.parametrize("slug", ["qwen36", "nemotron253"])
+def test_cli_can_launch_only_the_missing_hbm_arm(slug):
+    result = CliRunner().invoke(
+        cli,
+        [
+            "experiment",
+            "render-pipelinerun",
+            str(ROOT / f"experiments/rhoai/offloading/{slug}-native-mooncake-cpu.yaml"),
+            "--repo-root",
+            str(ROOT),
+            "--deployment-profile",
+            f"rhoai-hbm-{slug}-comparison",
+            "--name",
+            f"{slug}-hbm-baseline",
+            "--mlflow-tag",
+            "comparison_arm=hbm-only",
+            "--mlflow-tag",
+            "cpu_kv_gib=0",
+            "--benchflow-image",
+            "ghcr.io/albertoperdomo2/benchflow:main-c3ee318",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    manifest = yaml.safe_load(result.output)
+    params = {p["name"]: p["value"] for p in manifest["spec"]["params"]}
+    assert "RUN_PLAN" in params  # Single baseline, rather than the three-arm matrix.
+    plan = json.loads(params["RUN_PLAN"])
+    assert plan["profiles"]["deployment"] == f"rhoai-hbm-{slug}-comparison"
+    assert plan["mlflow"]["tags"]["comparison_arm"] == "hbm-only"
+    assert plan["mlflow"]["tags"]["cpu_kv_gib"] == "0"
+    assert not any(
+        arg.startswith("--kv-transfer-config")
+        for arg in plan["deployment"]["runtime"]["vllm_args"]
+    )
 
 
 def test_master_placement_and_metrics_are_scoped_and_cleanup_removes_them(
-    pair, tmp_path
+    cohort, tmp_path
 ):
-    plans, tp, _ = pair
-    mooncake = plans[1]
+    plans, tp, _ = cohort
+    mooncake = plans[2]
     config, service, master, monitor = render_rhoai_mooncake_manifests(mooncake)
     pod = master["spec"]["template"]["spec"]
     assert pod["nodeSelector"] == mooncake.deployment.runtime.node_selector
