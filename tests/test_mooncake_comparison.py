@@ -111,6 +111,8 @@ def test_nvme_arms_match_controls_and_deploy_the_storage_path(nvme_cohort):
     script = support[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
     assert "--enable_offload" in script and "--offload_on_evict" in script
     assert "--default_kv_lease_ttl=60000" in script
+    watermark = 0.9 if tp == 2 else 0.99
+    assert f"--eviction_high_watermark_ratio={watermark}" in script
     for metric in ("nvme_device_raw", "nvme_filesystem_raw", "nvme_container_io_raw"):
         assert metric in mooncake.metrics.queries
     assert "nvme7n1" in mooncake.metrics.queries["nvme_device_raw"]
@@ -227,6 +229,51 @@ def test_kv_lease_rejects_invalid_values_before_rendering(mooncake_lease_plan, v
     with pytest.raises(
         ValidationError, match="kv_lease_ttl_ms must be a positive integer"
     ):
+        render_rhoai_mooncake_manifests(plan)
+
+
+@pytest.mark.parametrize("value", [0, 0.9, 1])
+def test_eviction_watermark_changes_only_master_and_survives_run_plan(
+    mooncake_lease_plan, value
+):
+    plan = mooncake_lease_plan
+    plan.deployment.options["mooncake_store"].pop("eviction_high_watermark_ratio", None)
+    original = render_rhoai_mooncake_manifests(plan)
+    model = render_rhoai_manifest(plan)
+    assert rhoai_mooncake_spec(plan).eviction_high_watermark_ratio is None
+    script = original[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    default_flag = " --eviction_high_watermark_ratio=0.99"
+    if rhoai_mooncake_spec(plan).is_nvme:
+        assert default_flag in script
+    else:
+        assert "--eviction_high_watermark_ratio" not in script
+
+    plan.deployment.options["mooncake_store"]["eviction_high_watermark_ratio"] = value
+    roundtrip = load_run_plan_data(asdict(plan))
+    assert rhoai_mooncake_spec(roundtrip).eviction_high_watermark_ratio == value
+    assert render_rhoai_manifest(roundtrip) == model
+    rendered = render_rhoai_mooncake_manifests(roundtrip)
+    script = rendered[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    override_flag = f" --eviction_high_watermark_ratio={float(value)}"
+    assert script.count("--eviction_high_watermark_ratio=") == 1
+    assert override_flag in script
+    script = (
+        script.replace(override_flag, default_flag)
+        if rhoai_mooncake_spec(roundtrip).is_nvme
+        else script.replace(override_flag, "")
+    )
+    rendered[2]["spec"]["template"]["spec"]["containers"][0]["args"][0] = script
+    assert rendered == original
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, -0.01, 1.01, True, False, "0.9", {}, [], float("nan"), float("inf")],
+)
+def test_eviction_watermark_rejects_invalid_values(mooncake_lease_plan, value):
+    plan = mooncake_lease_plan
+    plan.deployment.options["mooncake_store"]["eviction_high_watermark_ratio"] = value
+    with pytest.raises(ValidationError, match="eviction_high_watermark_ratio must be"):
         render_rhoai_mooncake_manifests(plan)
 
 

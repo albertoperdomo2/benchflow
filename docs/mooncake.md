@@ -158,5 +158,35 @@ to use an updated profile.
 The flag and its units are defined in the
 [Mooncake 0.3.14 master](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master.cpp).
 
+## Configure the CPU cache eviction watermark
+
+RHOAI Mooncake profiles can set the master's CPU-memory eviction watermark:
+
+```yaml
+spec:
+  options:
+    mooncake_store:
+      # Add to the profile's existing Mooncake settings.
+      eviction_high_watermark_ratio: 0.90
+```
+
+The value must be a finite number between 0 and 1, inclusive. BenchFlow renders
+it as `--eviction_high_watermark_ratio` on the Mooncake master, for either embedded
+or standalone-store mode. Omission preserves existing behavior: standalone NVMe
+uses `0.99`, while embedded CPU mode retains the image's upstream default.
+The NVMe eviction ratio remains `0.05`.
+
+The Qwen NVMe comparison profile selects `0.90` as a trial for earlier spilling.
+Allocator rounding can exhaust physical CPU cache space before reported logical
+usage reaches the old watermark. This setting changes when eviction starts;
+it does not increase usable cache capacity or resize transfer/restore buffers.
+The trial still needs a benchmark rerun to verify zero allocation failures and
+successful disk readback.
+
+Use a new BenchFlow control image containing this field support and submit a
+fresh experiment to redeploy the master. The serving image can stay unchanged.
+The option is retained in the RunPlan; adding it to a profile does not modify
+an already submitted experiment.
+
 CPU-only image checks do not prove GPU transfers, RDMA connectivity, cache reuse,
 or disk offloading. Those require a successful cluster run and readback evidence.

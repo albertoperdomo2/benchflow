@@ -29,6 +29,7 @@ class RhoaiMooncakeSpec:
     store_resources: dict[str, dict[str, str]] = field(default_factory=dict)
     kv_lease_ttl_ms: int | None = None
     offload_local_buffer_size_bytes: int | None = None
+    eviction_high_watermark_ratio: float | None = None
 
     @property
     def is_nvme(self) -> bool:
@@ -93,6 +94,17 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
     if not local_buffer_size:
         raise ValidationError("options.mooncake_store.local_buffer_size is required")
     device_name = str(raw.get("device_name") or "").strip()
+    eviction_high_watermark_ratio = raw.get("eviction_high_watermark_ratio")
+    if "eviction_high_watermark_ratio" in raw:
+        if (
+            type(eviction_high_watermark_ratio) not in (int, float)
+            or not 0 <= eviction_high_watermark_ratio <= 1
+        ):
+            raise ValidationError(
+                "options.mooncake_store.eviction_high_watermark_ratio must be "
+                "a number between 0 and 1 (inclusive)"
+            )
+        eviction_high_watermark_ratio = float(eviction_high_watermark_ratio)
     kv_lease_ttl_ms = raw.get("kv_lease_ttl_ms")
     if "kv_lease_ttl_ms" in raw and (
         type(kv_lease_ttl_ms) is not int or not 0 < kv_lease_ttl_ms < 2**64
@@ -132,6 +144,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
             protocol=protocol,
             device_name=device_name,
             kv_lease_ttl_ms=kv_lease_ttl_ms,
+            eviction_high_watermark_ratio=eviction_high_watermark_ratio,
         )
 
     store_global_segment_size = str(raw.get("store_global_segment_size") or "").strip()
@@ -200,6 +213,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
         store_resources=deepcopy(resources),
         kv_lease_ttl_ms=kv_lease_ttl_ms,
         offload_local_buffer_size_bytes=offload_local_buffer_size_bytes,
+        eviction_high_watermark_ratio=eviction_high_watermark_ratio,
     )
 
 
@@ -273,16 +287,23 @@ def render_rhoai_mooncake_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any
     ]
     if spec.kv_lease_ttl_ms is not None:
         master_flags.append(f"--default_kv_lease_ttl={spec.kv_lease_ttl_ms}")
+    eviction_high_watermark_ratio = spec.eviction_high_watermark_ratio
     if spec.is_nvme:
         master_flags.extend(
             [
                 "--enable_offload",
                 "--offload_on_evict",
                 "--enable_disk_eviction",
-                "--eviction_high_watermark_ratio=0.99",
-                "--eviction_ratio=0.05",
             ]
         )
+        if eviction_high_watermark_ratio is None:
+            eviction_high_watermark_ratio = 0.99
+    if eviction_high_watermark_ratio is not None:
+        master_flags.append(
+            f"--eviction_high_watermark_ratio={eviction_high_watermark_ratio}"
+        )
+    if spec.is_nvme:
+        master_flags.append("--eviction_ratio=0.05")
     # The vLLM image packages Mooncake's shared libraries outside the default
     # loader path. Copying the binary to /tmp also avoids executing it from the
     # Python package directory under OpenShift's restricted runtime policy.
