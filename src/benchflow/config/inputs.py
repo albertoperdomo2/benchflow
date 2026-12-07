@@ -10,11 +10,14 @@ from ..loaders import (
     ProfileCatalog,
     load_benchmark_profile,
     load_experiment_data,
+    load_metrics_profile,
     load_run_plan_data,
 )
 from ..matrix import resolve_experiment_matrix
 from ..contracts.benchmark import EndpointBenchmark
 from ..contracts.models import (
+    BenchmarkProfile,
+    MetricsProfile,
     ModelSpec,
     ResolvedRunPlan,
     ValidationError,
@@ -24,14 +27,30 @@ from .profiles import named_document, read_document
 from .schema import patch_spec
 
 
+def resolve_benchmark_profile(
+    profile: str, profiles_dir: Path | None
+) -> BenchmarkProfile:
+    document = named_document(profile, "benchmark", profiles_dir)
+    return load_benchmark_profile(document.path, raw=document.data)
+
+
+def resolve_metrics_profile(
+    profile: str, profiles_dir: Path | None, prometheus_url: str | None = None
+) -> MetricsProfile:
+    document = named_document(profile, "metrics", profiles_dir)
+    raw = document.data
+    if prometheus_url is not None:
+        raw = {**raw, "spec": {**raw.get("spec", {}), "prometheus_url": prometheus_url}}
+    return load_metrics_profile(document.path, raw=raw)
+
+
 def resolve_endpoint_benchmark(
     endpoint: str, model: str, profile: str, *, profiles_dir: Path | None = None
 ) -> EndpointBenchmark:
-    document = named_document(profile, "benchmark", profiles_dir)
     return EndpointBenchmark(
         endpoint.strip(),
         ModelSpec(model.strip()),
-        load_benchmark_profile(document.path, raw=document.data),
+        resolve_benchmark_profile(profile, profiles_dir),
     )
 
 

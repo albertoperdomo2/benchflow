@@ -300,6 +300,11 @@ def test_exclusive_teardown_blocks_same_key_and_restarts_from_its_owner(
         life, "_act_on_platform", lambda action, *a, **kwargs: actions.append(action)
     )
     life.recover_platform_operations("benchflow", lambda key, func, owner: func(owner))
+    assert actions == []
+    job["status"]["admissionChecks"] = [
+        {"name": kueue.REMOTE_CAPACITY_ADMISSION_CHECK, "state": "Ready"}
+    ]
+    life.recover_platform_operations("benchflow", lambda key, func, owner: func(owner))
     assert actions == ["teardown"]
     assert cluster.object("workload", reservation) is None
     # No CLI acknowledged the completed operation. A later request, e.g.
@@ -309,7 +314,12 @@ def test_exclusive_teardown_blocks_same_key_and_restarts_from_its_owner(
     def admit_and_reconcile(_):
         hold = next(o for (k, _, _), o in cluster.objects.items() if k == "workload")
         holds.append(hold["metadata"]["name"])
-        hold["status"] = {"conditions": [{"type": "Admitted", "status": "True"}]}
+        hold["status"] = {
+            "conditions": [{"type": "Admitted", "status": "True"}],
+            "admissionChecks": [
+                {"name": kueue.REMOTE_CAPACITY_ADMISSION_CHECK, "state": "Ready"}
+            ],
+        }
         life.recover_platform_operations(
             "benchflow", lambda key, func, owner: func(owner)
         )
@@ -859,6 +869,9 @@ def test_profile_platform_recovery_uses_sealed_profile_after_disconnect(
         == {}
     )
     job["status"] = {"conditions": [{"type": "Admitted", "status": "True"}]}
+    job["status"]["admissionChecks"] = [
+        {"name": kueue.REMOTE_CAPACITY_ADMISSION_CHECK, "state": "Ready"}
+    ]
     actions = []
 
     def recovered(action, request, holder):
@@ -1035,3 +1048,404 @@ def test_registered_target_rejects_direct_mutations_and_preserves_owned_recovery
         match="get on ConfigMap kube-public/benchflow-target-registration",
     ):
         life.platform_operation(direct, "setup")
+
+
+def test_profile_deploy_review_reserves_capacity_and_recovers_without_catalog(
+    cluster, tmp_path, monkeypatch
+):
+    """Review, admit, probe inside a remote cluster, and delete one profile-only release."""
+    import yaml
+    from click.testing import CliRunner
+    from benchflow.commands.deployment import deploy_group
+    from benchflow.commands.model import probe_command
+    from benchflow.contracts.deployment import DeploymentRequest
+    from benchflow.kube import executors, namespaces
+    from benchflow.platforms import VllmPlatform
+
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    profile = profiles / "custom.yaml"
+    profile.write_text(
+        "kind: DeploymentProfile\nmetadata: {name: tenant-vllm}\nextends: vllm\n"
+        "spec: {runtime: {replicas: 2, tensor_parallelism: 3}}\n"
+    )
+    for kind in ("DeploymentProfile", "BenchmarkProfile", "MetricsProfile"):
+        (profiles / f"unused-{kind}.yaml").write_text(
+            f"kind: {kind}\nmetadata: {{name: unused}}\nextends: nonexistent\nspec: {{}}"
+        )
+    registration = {
+        "target.east": json.dumps(
+            {
+                "secret": "east-access",
+                "deployment_namespace": "gpu-models",
+                "coordination_namespace": "gpu-platform",
+            }
+        ),
+        "workload.east.gpu-models": json.dumps(
+            {
+                "models_pvc": "east-models",
+                "target_results_pvc": "east-artifacts",
+                "target_service_account": "east-runner",
+            }
+        ),
+    }
+
+    def config(namespace, name):
+        assert (namespace, name) == ("team-runs", namespaces.CONFIG_NAME)
+        return registration
+
+    monkeypatch.setenv("KUBECONFIG", str(tmp_path / "fake-management"))
+    monkeypatch.setattr(namespaces.shutil, "which", lambda binary: binary)
+    monkeypatch.setattr(namespaces, "config_data", config)
+    cluster.objects["clusterqueue", "", "east"] = {"metadata": {"name": "east"}}
+    queues = []
+    monkeypatch.setattr(
+        kueue, "ensure_queue_registration", lambda ns, name: queues.append((ns, name))
+    )
+    reservations = []
+
+    def admit(*, namespace, workload_name):
+        workload = cluster.object("workload", workload_name, namespace)
+        assert (
+            workload["metadata"]["labels"][kueue.TARGET_KUBECONFIG_SECRET_LABEL]
+            == "east-access"
+        )
+        assert workload["spec"]["queueName"] == "east"
+        assert (
+            workload["spec"]["podSets"][0]["template"]["spec"]["containers"][0][
+                "resources"
+            ]["requests"][kueue.REMOTE_GPU_RESOURCE]
+            == "6"
+        )
+        reservations.append(workload_name)
+
+    monkeypatch.setattr(kueue, "wait_for_reservation", admit)
+    runner = CliRunner()
+    bundle = tmp_path / "run"
+    options = [
+        "--deployment-profile",
+        "tenant-vllm",
+        "--model",
+        "My/Model_A",
+        "--profiles-dir",
+        str(profiles),
+        "--cluster",
+        "east",
+        "--namespace",
+        "team-runs",
+    ]
+    reviewed = runner.invoke(
+        deploy_group, ["render", *options, "-o", str(bundle)], catch_exceptions=False
+    )
+    assert reviewed.exit_code == 0
+    docs = list(
+        yaml.safe_load_all(Path(reviewed.output.strip().splitlines()[-1]).read_text())
+    )
+    assert not cluster.writes
+    assert all(
+        "benchflow.io/experiment" not in doc["metadata"]["labels"] for doc in docs
+    )
+    monkeypatch.setattr(
+        VllmPlatform,
+        "render",
+        lambda *_: pytest.fail("A reviewed deployment was rerendered"),
+    )
+    applied = runner.invoke(
+        deploy_group,
+        ["apply", *options, "--bundle", str(bundle)],
+        catch_exceptions=False,
+    )
+    assert applied.exit_code == 0
+    path = bundle / "deployment-ref.json"
+    ref = json.loads(path.read_text())
+    assert reservations == [ref["reservation"]] and queues == [("team-runs", "east")]
+    assert (
+        ref["deployment_namespace"] == "gpu-models"
+        and ref["coordination_namespace"] == "gpu-platform"
+    )
+    owner = cluster.object("configmap", life._owner_name(ref["release"]), "team-runs")
+    raw = json.loads(owner["data"]["run-plan.json"])
+    assert raw["kind"] == "DeploymentRequest"
+    assert raw["deployment_profile"] == "tenant-vllm" and raw["metrics_profile"] is None
+    assert not {"profiles", "benchmark", "metrics", "stages", "mlflow"} & raw.keys()
+    assert ref["phase"] == "Applied"
+    profile.unlink()
+    recovered = life.plan_for_reference(ref["release"], namespace="team-runs")
+    assert isinstance(recovered, DeploymentRequest) and recovered.to_dict() == raw
+    assert recovered.resources.target_service_account == "east-runner"
+    assert recovered.deployment.model_storage.pvc_name == "east-models"
+    assert (
+        recovered.deployment.target.base_url
+        == f"http://{ref['release']}.gpu-models.svc.cluster.local:8000"
+    )
+
+    monkeypatch.setattr(
+        "benchflow.commands.deployment.target_plan", lambda plan: nullcontext(plan)
+    )
+    monkeypatch.setattr(VllmPlatform, "wait_ready", lambda self, plan, timeout: None)
+    monkeypatch.setattr(executors, "target_plan", lambda plan: nullcontext(plan))
+    monkeypatch.delenv("BENCHFLOW_TARGET_JOB", raising=False)
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    probe_calls = []
+
+    def target_job(plan, *, job_kind, args, **kwargs):
+        assert (
+            job_kind == "endpoint-probe"
+            and plan.target_cluster.kubeconfig_secret == "east-access"
+        )
+        assert args[:2] == ["internal", "probe"]
+        payload = json.loads(args[args.index("--run-plan-json") + 1])
+        assert payload["kind"] == "DeploymentRequest"
+        assert (
+            not payload["target_cluster"]["kubeconfig_secret"]
+            and not payload["target_cluster"]["kubeconfig"]
+        )
+        with monkeypatch.context() as worker:
+            worker.setenv("BENCHFLOW_TARGET_JOB", "1")
+            worker.setattr(
+                executors,
+                "wait_for_endpoint",
+                lambda **kw: probe_calls.append(kw["target_url"]),
+            )
+            worker.setattr(
+                executors,
+                "wait_for_completions",
+                lambda **kw: probe_calls.append(kw["model_name"]),
+            )
+            assert (
+                runner.invoke(probe_command, args[2:], catch_exceptions=False).exit_code
+                == 0
+            )
+
+    monkeypatch.setattr(executors, "run_remote_job", target_job)
+    assert (
+        runner.invoke(
+            deploy_group,
+            ["wait", "--deployment-ref", str(path)],
+            catch_exceptions=False,
+        ).exit_code
+        == 0
+    )
+    assert probe_calls == [recovered.deployment.target.base_url, "My/Model_A"]
+    assert json.loads(path.read_text())["phase"] == "Serving"
+    assert (
+        runner.invoke(
+            deploy_group,
+            ["delete", ref["release"], "--namespace", "team-runs"],
+            catch_exceptions=False,
+        ).exit_code
+        == 0
+    )
+    assert not cluster.object("workload", ref["reservation"], "team-runs")
+    assert not cluster.object(
+        "configmap", life._owner_name(ref["release"]), "team-runs"
+    )
+
+
+def test_profile_deploy_direct_target_uses_its_owner_and_registration_marker(
+    cluster, tmp_path, monkeypatch
+):
+    from click.testing import CliRunner
+    from benchflow import cluster as commands
+    from benchflow.commands.deployment import deploy_group
+    from benchflow.kube import target_plan
+
+    credentials = tmp_path / "target"
+    credentials.write_text("test data")
+    target = str(credentials.resolve())
+
+    def direct_api(*args, **kwargs):
+        assert commands._selected_kubeconfig.get() == target
+        return cluster.api(*args, **kwargs)
+
+    monkeypatch.setattr(life, "_api", direct_api)
+    monkeypatch.setattr(life, "target_plan", target_plan)
+    flags = [
+        "--model",
+        "A/B",
+        "--deployment-profile",
+        "vllm",
+        "--target-kubeconfig",
+        target,
+        "--namespace",
+        "standalone",
+    ]
+    runner = CliRunner()
+    bundle = tmp_path / "result"
+    assert (
+        runner.invoke(
+            deploy_group,
+            ["apply", *flags, "--bundle", str(bundle)],
+            catch_exceptions=False,
+        ).exit_code
+        == 0
+    )
+    path = bundle / "deployment-ref.json"
+    ref = json.loads(path.read_text())
+    assert ref["owner_kubeconfig"] == target
+    assert (
+        not ref["reservation"]
+        and ref["namespace"] == ref["deployment_namespace"] == "standalone"
+    )
+    cluster.objects[
+        "configmap", life.TARGET_REGISTRATION_NAMESPACE, life.TARGET_REGISTRATION_NAME
+    ] = {"data": {"target": "east", "control": "management"}}
+    with pytest.raises(ValidationError, match="--cluster east"):
+        runner.invoke(
+            deploy_group,
+            ["apply", *flags, "--bundle", str(tmp_path / "blocked")],
+            catch_exceptions=False,
+        )
+    assert life.plan_for_reference(path).deployment_profile == "vllm"
+    assert (
+        runner.invoke(
+            deploy_group,
+            ["delete", "--deployment-ref", str(path)],
+            catch_exceptions=False,
+        ).exit_code
+        == 0
+    )
+    assert json.loads(path.read_text())["phase"] == "Deleted"
+
+
+def test_deployment_metrics_enable_only_serving_instrumentation(tmp_path, cluster):
+    from benchflow.config.deployment import request_for_deployment
+    from benchflow.loaders import load_deployment_source
+    from benchflow.platform_state import setup_key_for_plan
+    from benchflow.tracing import tracing_environment
+
+    profile = request_for_deployment(
+        "rhoai-distributed-default-tracing",
+        model="Org/Model",
+        metrics_profile="detailed-tracing",
+    )
+    assert (
+        profile.metrics_profile == "detailed-tracing"
+        and profile.metrics.tracing.enabled()
+    )
+    assert setup_key_for_plan(profile).endswith("|tracing:otel-jaeger")
+    assert "prometheus_url" not in profile.to_dict()["instrumentation"]
+    assert load_deployment_source(profile.to_dict()).to_dict() == profile.to_dict()
+    assert (
+        "benchflow.experiment="
+        not in tracing_environment(profile, "vllm")["OTEL_RESOURCE_ATTRIBUTES"]
+    )
+    (tmp_path / "trace-only.yaml").write_text(
+        "kind: MetricsProfile\nmetadata: {name: trace-only}\n"
+        "spec: {tracing: {mode: detailed, sample_ratio: 0.7}}\n"
+    )
+    instrumented = request_for_deployment(
+        "rhoai-distributed-default-tracing",
+        model="Org/Model",
+        profiles_dir=tmp_path,
+        metrics_profile="trace-only",
+    )
+    assert instrumented.metrics.tracing.sample_ratio == 0.7
+    assert (
+        load_deployment_source(instrumented.to_dict()).to_dict()
+        == instrumented.to_dict()
+    )
+    with pytest.raises(ValidationError, match="tracing is currently supported"):
+        request_for_deployment(
+            "vllm", model="Org/Model", metrics_profile="detailed-tracing"
+        )
+    with pytest.raises(ValidationError, match="--model"):
+        request_for_deployment("vllm", model=" ")
+    with pytest.raises(ValidationError, match="Choose either --cluster"):
+        request_for_deployment(
+            "vllm", model="Org/Model", cluster="east", target_kubeconfig=tmp_path
+        )
+    with pytest.raises(ValidationError, match="not registered"):
+        request_for_deployment("vllm", model="Org/Model", cluster="absent")
+
+
+def test_llmd_hostpath_renders_scc_ranges_only_from_the_selected_target(
+    cluster, monkeypatch, tmp_path
+):
+    """Two clusters can assign different UIDs to the same namespace."""
+    import yaml
+    from benchflow import cluster as commands
+    from benchflow.config.deployment import request_for_deployment
+    from benchflow.deploy import llmd
+    from benchflow.kube import target_plan
+    from benchflow.platforms import LlmdPlatform
+
+    credentials = [tmp_path / "east", tmp_path / "west"]
+    uid_ranges = {str(path): 100000 + i * 10000 for i, path in enumerate(credentials)}
+    calls = []
+
+    def describe(argv):
+        selected = commands._selected_kubeconfig.get()
+        assert (
+            selected in uid_ranges
+        ), "A render inspected the control cluster's namespace"
+        assert argv[1:] == ["get", "namespace", "work", "-o", "json"]
+        calls.append(selected)
+        return {
+            "metadata": {
+                "annotations": {
+                    "openshift.io/sa.scc.uid-range": f"{uid_ranges[selected]}/10000",
+                    "openshift.io/sa.scc.supplemental-groups": f"{uid_ranges[selected]}/10000",
+                    "openshift.io/sa.scc.mcs": "s0:c10,c11",
+                }
+            }
+        }
+
+    def model_docs(self, request, output):
+        container = {"name": "model"}
+        pod = {"containers": [container]}
+        llmd._apply_runtime_pod_customizations(container, pod, request)
+        return [
+            {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": request.deployment.release_name},
+                "spec": pod,
+            }
+        ]
+
+    monkeypatch.setattr(life, "target_plan", target_plan)
+    monkeypatch.setattr(llmd, "run_json_command", describe)
+    monkeypatch.setattr(llmd, "require_any_command", lambda *_: "kubectl")
+    monkeypatch.setattr(LlmdPlatform, "documents", model_docs)
+    for path in credentials:
+        path.touch()
+        request = request_for_deployment(
+            "llm-d-optimized-baseline-scalability-nvme-offload",
+            model="Org/Model",
+            namespace="work",
+            target_kubeconfig=path,
+        )
+        manifest = life.render_deployment(request, tmp_path / f"bundle-{path.name}")
+        rendered = yaml.safe_load(manifest.read_text())
+        assert rendered["spec"]["serviceAccountName"] == "benchflow-hostpath-runtime"
+        assert rendered["spec"]["securityContext"]["runAsUser"] == uid_ranges[str(path)]
+    assert calls == list(uid_ranges)
+
+
+@pytest.mark.parametrize("metrics", ["", "deployment-tracing"])
+def test_reference_benchmark_without_a_collector_has_an_explicit_empty_url(
+    plan, metrics
+):
+    from benchflow.loaders import load_run_plan_data
+
+    raw = plan.to_dict()
+    raw["profiles"]["metrics"] = metrics
+    raw["metrics"]["prometheus_url"] = ""
+    raw["stages"].update(
+        download=False, deploy=False, benchmark=True, collect=False, cleanup=False
+    )
+    assert load_run_plan_data(raw).to_dict() == raw
+    for stage in raw["stages"]:
+        raw["stages"][stage] = not raw["stages"][stage]
+        with pytest.raises(
+            ValidationError, match="profiles.metrics|metrics.prometheus_url"
+        ):
+            load_run_plan_data(raw)
+        raw["stages"][stage] = not raw["stages"][stage]
+    del raw["metrics"]["prometheus_url"]
+    with pytest.raises(ValidationError, match="metrics.prometheus_url"):
+        load_run_plan_data(raw)
+    del raw["profiles"]["metrics"]
+    with pytest.raises(ValidationError, match="profiles.metrics"):
+        load_run_plan_data(raw)

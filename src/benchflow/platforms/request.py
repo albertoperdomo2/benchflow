@@ -14,9 +14,8 @@ from ..contracts.models import (
     NamespaceResources,
     TracingSpec,
     ValidationError,
-    resource_name,
 )
-from ..kube.namespaces import configure_plan
+from ..kube.namespaces import configure_profile_target, profile_target
 from ..lmcache import configure_lmcache
 from ..loaders import ProfileCatalog, load_deployment_profile
 
@@ -96,12 +95,7 @@ def request_for_profile(
     cluster: str | None,
     target_kubeconfig: Path | None,
 ) -> PlatformRequest:
-    if cluster and target_kubeconfig:
-        raise ValidationError("Choose either --cluster or --target-kubeconfig")
-    execution = ExecutionSpec(
-        namespace=resource_name(namespace or "benchflow", "namespace"),
-        _namespace_explicit=bool(namespace),
-    )
+    execution, target = profile_target(namespace, cluster, target_kubeconfig)
     kinds = ("deployment", "metrics") if metrics_profile else ("deployment",)
     catalog = ProfileCatalog.load(profiles_dir, kinds=kinds)
     profile = catalog.require_deployment(name)
@@ -123,12 +117,7 @@ def request_for_profile(
         deployment = configure_lmcache(
             deployment, model_name=model or "", namespace=execution.namespace
         )
-    target = ClusterTargetSpec(
-        name=resource_name(cluster, "cluster") if cluster else "",
-        kubeconfig=str(target_kubeconfig.resolve()) if target_kubeconfig else "",
-        coordination_namespace=execution.namespace,
-    )
-    plan = configure_plan(
+    return configure_profile_target(
         PlatformRequest(
             metadata=profile.metadata,
             deployment=deployment,
@@ -141,8 +130,3 @@ def request_for_profile(
         ),
         configure_services=action == "setup",
     )
-    if cluster and cluster != "local" and not plan.target_cluster.kubeconfig_secret:
-        raise ValidationError(
-            f"Target {cluster!r} is not registered in {plan.execution.namespace!r}"
-        )
-    return plan

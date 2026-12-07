@@ -7,7 +7,8 @@ import click
 from .cluster import CommandError
 from .commands.bootstrap import bootstrap_command, cluster_group
 from .commands.deployment import deploy_group, platform_group
-from .commands.execution import benchmark, collect
+from .commands.collection import collect
+from .commands.execution import benchmark
 from .commands.experiment import experiment_group
 from .commands.image import image_group
 from .commands.internal import internal_group

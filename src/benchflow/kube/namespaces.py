@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 from ..cluster import require_any_command, run_command
+from ..contracts.deployment import DeploymentRequest
 from ..contracts.models import (
+    ClusterTargetSpec,
+    ExecutionSpec,
+    ResolvedDeployment,
     NamespaceResources,
     ResolvedRunPlan,
     ValidationError,
@@ -20,7 +24,7 @@ from ..contracts.models import (
 if TYPE_CHECKING:
     from ..platforms.request import PlatformRequest
 
-_Plan = TypeVar("_Plan", ResolvedRunPlan, "PlatformRequest")
+_Plan = TypeVar("_Plan", ResolvedRunPlan, DeploymentRequest, "PlatformRequest")
 
 CONFIG_NAME = "benchflow-config"
 TARGETS_NAME = "benchflow-targets"
@@ -132,7 +136,7 @@ def configure_plan(
         else None
     )
     updates = {}
-    if isinstance(plan, ResolvedRunPlan):
+    if isinstance(plan.deployment, ResolvedDeployment):
         from ..plans import deployment_target
 
         updates["target"] = deployment_target(
@@ -173,3 +177,32 @@ def configure_plan(
             host_aliases=target.get("host_aliases") or plan.target_cluster.host_aliases,
         ),
     )
+
+
+def profile_target(
+    namespace: str | None,
+    cluster: str | None,
+    target_kubeconfig: Path | None,
+) -> tuple[ExecutionSpec, ClusterTargetSpec]:
+    if cluster and target_kubeconfig:
+        raise ValidationError("Choose either --cluster or --target-kubeconfig")
+    execution = ExecutionSpec(
+        namespace=resource_name(namespace or "benchflow", "namespace"),
+        _namespace_explicit=bool(namespace),
+    )
+    target = ClusterTargetSpec(
+        name=resource_name(cluster, "cluster") if cluster else "",
+        kubeconfig=str(target_kubeconfig.resolve()) if target_kubeconfig else "",
+        coordination_namespace=execution.namespace,
+    )
+    return execution, target
+
+
+def configure_profile_target(plan: _Plan, *, configure_services: bool = True) -> _Plan:
+    cluster = plan.target_cluster.name
+    plan = configure_plan(plan, configure_services=configure_services)
+    if cluster and cluster != "local" and not plan.target_cluster.kubeconfig_secret:
+        raise ValidationError(
+            f"Target {cluster!r} is not registered in {plan.execution.namespace!r}"
+        )
+    return plan

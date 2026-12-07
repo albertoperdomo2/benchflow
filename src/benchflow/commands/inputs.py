@@ -72,3 +72,36 @@ def single_plan(
             "This operation needs one RunPlan. Choose one member of the matrix."
         )
     return plans[0]
+
+
+def step_plan(
+    source, profiles_dir, run_plan_json, deployment_ref, namespace, *, configure=True
+):
+    if deployment_ref:
+        if source or run_plan_json:
+            raise ValidationError(
+                "Choose one deployment reference, Experiment or RunPlan"
+            )
+        from ..deployment_lifecycle import plan_for_reference
+
+        return plan_for_reference(deployment_ref, namespace=namespace)
+    return single_plan(
+        source,
+        profiles_dir=profiles_dir,
+        run_plan_json=run_plan_json,
+        configure=configure,
+    )
+
+
+def step_input(func):
+    func = click.option(
+        "--bundle", required=True, type=click.Path(file_okay=False, path_type=Path)
+    )(func)
+    func = click.option(
+        "--deployment-ref", help="Saved deployment reference path or release name."
+    )(func)
+    func = click.option(
+        "--namespace",
+        help="Release owner namespace, or workload namespace for collection by selector or metrics profile.",
+    )(func)
+    return plan_source_options(func)

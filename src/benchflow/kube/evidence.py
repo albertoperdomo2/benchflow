@@ -5,13 +5,18 @@ from pathlib import Path
 from ..cluster import run_command
 
 
-def pod_container_names(pod: dict) -> list[str]:
-    containers = pod.get("spec", {}).get("containers", [])
-    if not isinstance(containers, list):
-        return []
+def pod_container_names(pod: dict, *, include_all: bool = False) -> list[str]:
+    kinds = (
+        ("containers", "initContainers", "ephemeralContainers")
+        if include_all
+        else ("containers",)
+    )
+    spec = pod.get("spec") or {}
     return [
-        str(entry.get("name") or "")
-        for entry in containers
+        str(entry["name"])
+        for kind in kinds
+        if isinstance(spec.get(kind), list)
+        for entry in spec[kind]
         if isinstance(entry, dict) and entry.get("name")
     ]
 

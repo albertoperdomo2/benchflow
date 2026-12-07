@@ -19,6 +19,7 @@ from .artifacts import (
 
 
 INDEX = "metadata/bundle-artifacts.json"
+_METADATA_FILE_ARTIFACT = "metadata/metadata"
 
 
 def json_file(path: Path, data: object) -> None:
@@ -113,6 +114,12 @@ def publish_files(
             if source is not None:
                 add_alias(alias, source)
 
+    # MLflow needs metadata/ for its path index even when the local bundle
+    # uses the literal name "metadata" for a file.
+    if "metadata" in local:
+        mapped[_METADATA_FILE_ARTIFACT] = "metadata"
+        remote[_METADATA_FILE_ARTIFACT] = remote.pop("metadata")
+
     index = scratch / "bundle-artifacts.json"
     json_file(
         index,
@@ -195,7 +202,10 @@ def download_files(client, run_id: str, root: Path, cache: Path) -> None:
                 source in {"bundle.json", INDEX}
                 or source not in sizes
                 or target == INDEX
-                or not target_path.is_relative_to(benchmark)
+                or not (
+                    target_path.is_relative_to(benchmark)
+                    or (source, target) == (_METADATA_FILE_ARTIFACT, "metadata")
+                )
             ):
                 raise ValidationError(f"Invalid MLflow bundle mapping for {source!r}")
 

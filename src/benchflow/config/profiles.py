@@ -60,7 +60,10 @@ class ProfileDocument:
 
 
 def documents(
-    extra: Path | None = None, *, kinds: tuple[str, ...] = ()
+    extra: Path | None = None,
+    *,
+    kinds: tuple[str, ...] = (),
+    selected_name: str | None = None,
 ) -> dict[tuple[str, str], ProfileDocument]:
     packaged = builtin_profiles().resolve()
     roots = [packaged]
@@ -74,6 +77,7 @@ def documents(
         )
     source: dict[tuple[str, str], ProfileDocument] = {}
     resolved: dict[tuple[str, str], ProfileDocument] = {}
+    duplicates: dict[tuple[str, str], Path] = {}
     for root in dict.fromkeys(path.expanduser().resolve() for path in roots):
         if not root.is_dir():
             raise ValidationError(f"Profiles directory does not exist: {root}")
@@ -93,18 +97,23 @@ def documents(
             metadata = raw.get("metadata")
             name = metadata.get("name") if isinstance(metadata, dict) else None
             if not isinstance(name, str) or not name.strip():
+                if selected_name is not None:
+                    continue  # An unnamed document cannot be this profile or its parent.
                 raise ValidationError(f"{path} needs a nonempty metadata.name")
             key = kind, name
             if key in source:
-                raise ValidationError(
-                    f"Duplicate {kind} {name!r} in {source[key].path} and {path}"
-                )
+                duplicates[key] = path
+                continue
             source[key] = ProfileDocument(path, root, raw)
 
     def resolve(key: tuple[str, str], trail: tuple[str, ...]) -> ProfileDocument:
         if key in resolved:
             return resolved[key]
         kind, name = key
+        if key in duplicates:
+            raise ValidationError(
+                f"Duplicate {kind} {name!r} in {source[key].path} and {duplicates[key]}"
+            )
         if name in trail:
             raise ValidationError(
                 f"{kind} inheritance cycle: {' -> '.join((*trail, name))}"
@@ -131,7 +140,8 @@ def documents(
         return result
 
     for key in source:
-        resolve(key, ())
+        if selected_name is None or key[1] == selected_name:
+            resolve(key, ())
     return resolved
 
 
@@ -172,7 +182,7 @@ def named_document(
     matches = [
         doc
         for (_, doc_name), doc in documents(
-            extra, kinds=(kind,) if kind else ()
+            extra, kinds=(kind,) if kind else (), selected_name=name if kind else None
         ).items()
         if doc_name == name
     ]

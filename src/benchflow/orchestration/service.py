@@ -93,7 +93,10 @@ def _scope_manifest_run_plan(manifest: dict[str, Any], execution_name: str) -> N
         manifest.setdefault("metadata", {}).setdefault("annotations", {})[
             "benchflow.io/setup-key"
         ] = setup_key_for_plan(scoped_plan)
-        if scoped_plan.deployment.runtime.placement.mode == "node-exclusive":
+        if (
+            scoped_plan.stages.deploy
+            and scoped_plan.deployment.runtime.placement.mode == "node-exclusive"
+        ):
             labels = manifest.setdefault("metadata", {}).setdefault("labels", {})
             labels[NODE_EXCLUSIVE_RELEASE_LABEL] = lease_owner(scoped_plan)
             labels["benchflow.io/coordination-namespace"] = (

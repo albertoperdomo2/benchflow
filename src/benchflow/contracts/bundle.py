@@ -3,6 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+
+from .models import ValidationError
+
+
+def measurement_times(start: str, end: str) -> tuple[datetime, datetime]:
+    try:
+        start_time = datetime.fromisoformat(start)
+        end_time = datetime.fromisoformat(end)
+    except (TypeError, ValueError):
+        raise ValidationError(
+            "Measurement start and end must be ISO 8601 timestamps"
+        ) from None
+    if start_time.tzinfo is None or end_time.tzinfo is None:
+        raise ValidationError(
+            "Measurement timestamps require a time zone, such as Z or +00:00"
+        )
+    if end_time < start_time:
+        raise ValidationError("Measurement end precedes start")
+    return start_time.astimezone(timezone.utc), end_time.astimezone(timezone.utc)
 
 
 @dataclass(frozen=True, slots=True)

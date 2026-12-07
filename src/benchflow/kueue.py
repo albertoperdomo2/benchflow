@@ -109,12 +109,18 @@ def target_kubeconfig_secret_from_plans(plans: list[ResolvedRunPlan]) -> str:
 
 
 def requested_gpus(plan: ResolvedRunPlan) -> int:
-    if not (plan.stages.deploy or plan.stages.benchmark):
+    # A load generator consumes the serving release's existing allocation.
+    # Its Workload still participates in setup-key ordering and exclusive teardown.
+    if not plan.stages.deploy:
         return 0
-    if is_inference_sim_image(plan.deployment.runtime.image):
+    return deployment_gpus(plan.deployment)
+
+
+def deployment_gpus(deployment) -> int:
+    if is_inference_sim_image(deployment.runtime.image):
         return 0
-    replicas = max(1, int(plan.deployment.runtime.replicas or 1))
-    return replicas * gpu_count_per_pod(plan.deployment)
+    replicas = max(1, int(deployment.runtime.replicas or 1))
+    return replicas * gpu_count_per_pod(deployment)
 
 
 def requested_gpus_for_matrix(plans: list[ResolvedRunPlan]) -> int:
@@ -434,7 +440,7 @@ def wait_for_reservation(
         if payload is None:
             raise CommandError(f"reservation workload {workload_name} disappeared")
         status = payload.get("status", {}) or {}
-        if _workload_is_admitted(payload):
+        if workload_can_start(payload):
             success(f"Kueue admitted reservation workload {workload_name}")
             return
         for check_state in status.get("admissionChecks", []) or []:
@@ -664,8 +670,15 @@ def _workload_status_summary(workload: dict[str, Any]) -> tuple[str, bool, bool,
         == "true"
     ):
         return ("Cancelling", False, False, "awaiting controller cancellation")
-    if _workload_is_admitted(workload):
+    if workload_can_start(workload):
         return ("Starting", False, False, "admitted; waiting for PipelineRun start")
+    if _workload_is_admitted(workload):
+        return (
+            "Queued",
+            False,
+            False,
+            "Waiting for the BenchFlow target admission check. Refresh the target registration if the ClusterQueue predates zero-GPU checks.",
+        )
     for check_state in status.get("admissionChecks", []) or []:
         state = str(check_state.get("state") or "")
         message = str(check_state.get("message") or "")
@@ -882,12 +895,8 @@ def ensure_cluster_queue_resources(
                     }
                 ],
                 "admissionChecksStrategy": {
-                    "admissionChecks": [
-                        {
-                            "name": REMOTE_CAPACITY_ADMISSION_CHECK,
-                            "onFlavors": [DEFAULT_RESOURCE_FLAVOR],
-                        }
-                    ]
+                    # Platform operations request zero GPUs but share the same target.
+                    "admissionChecks": [{"name": REMOTE_CAPACITY_ADMISSION_CHECK}]
                 },
             },
         },
@@ -1028,13 +1037,26 @@ def _workload_is_admitted(workload: dict[str, Any]) -> bool:
     )
 
 
-def _capacity_held(workload):
-    # A Ready admission check commits quota before Kueue sets Admitted.
-    return _workload_is_admitted(workload) or any(
+def remote_capacity_ready(workload: dict[str, Any]) -> bool:
+    return any(
         item.get("name") == REMOTE_CAPACITY_ADMISSION_CHECK
         and item.get("state") == "Ready"
         for item in (workload.get("status", {}).get("admissionChecks") or [])
     )
+
+
+def workload_can_start(workload: dict[str, Any]) -> bool:
+    if not _workload_is_admitted(workload):
+        return False
+    # Older ClusterQueues limited the check to GPU flavors and could admit a
+    # zero-GPU operation while an exclusive teardown held the same target.
+    labels = workload.get("metadata", {}).get("labels", {})
+    return labels.get(REQUESTED_GPUS_LABEL) != "0" or remote_capacity_ready(workload)
+
+
+def _capacity_held(workload):
+    # A Ready admission check commits quota before Kueue sets Admitted.
+    return _workload_is_admitted(workload) or remote_capacity_ready(workload)
 
 
 def exclusive_blocker(workload, cluster_workloads):
@@ -1275,7 +1297,10 @@ def _reserve_node_exclusive_workload(
         )
     manifest = _manifest_from_submission_configmap(configmap)
     plan = _queued_run_plan(manifest)
-    if plan.deployment.runtime.placement.mode != "node-exclusive":
+    if (
+        not plan.stages.deploy
+        or plan.deployment.runtime.placement.mode != "node-exclusive"
+    ):
         return None
     from .kube import target_plan
 
@@ -1437,7 +1462,7 @@ def run_remote_capacity_controller(
                             delete_reservation_workload(namespace, workload_name)
                             continue
 
-                if _workload_is_admitted(workload):
+                if workload_can_start(workload):
                     if execution_name and payload is None:
                         try:
                             _create_execution_from_workload(namespace, workload)

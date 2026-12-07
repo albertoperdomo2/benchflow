@@ -11,12 +11,49 @@ from ..bundle.manifest import EVIDENCE_ROOTS, locked_bundle, write_manifest
 from ..benchmarks.metrics import metric_history_path
 from ..contracts import BundleManifest, ResolvedRunPlan, ValidationError
 from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark
+from ..contracts.deployment import DeploymentSource
+from ..contracts.endpoint import TARGET_SOURCE_TAG
 from ..json_io import read_object, write_object
 from ..ui import warning
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def collection_plan_for_release(
+    owner: DeploymentSource, root: Path
+) -> ResolvedRunPlan | None:
+    """Verify the measured serving release, then select its execution collector when available."""
+    plan_path = root / "metadata/run-plan.json"
+    if not plan_path.exists():
+        if isinstance(owner, ResolvedRunPlan) and not (root / "bundle.json").exists():
+            return owner
+        return None
+    if plan_path.is_symlink() or plan_path.parent.is_symlink():
+        raise ValidationError(
+            "Expected the benchmark RunPlan inside the bundle metadata directory"
+        )
+    raw = read_object(plan_path)
+    if isinstance(owner, ResolvedRunPlan) and owner.to_dict() == raw:
+        return owner
+    from ..contracts.models import BenchmarkProfile, Metadata
+    from ..loaders import load_run_plan_data
+    from ..plans import benchmark_for_release
+
+    measured = load_run_plan_data(raw)
+    workload = BenchmarkProfile(
+        measured.api_version,
+        "BenchmarkProfile",
+        Metadata(measured.profiles.benchmark),
+        measured.benchmark,
+    )
+    candidate = benchmark_for_release(owner, workload)
+    if candidate.to_dict() != raw:
+        raise ValidationError(
+            "This benchmark bundle belongs to a different deployment or execution"
+        )
+    return candidate if isinstance(owner, ResolvedRunPlan) else None
 
 
 def _available(plan: BenchmarkSource, root: Path) -> BundleManifest:
@@ -83,7 +120,13 @@ def _prepared(plan: BenchmarkSource, root: Path) -> BundleManifest:
     return manifest
 
 
-def start_benchmark(plan: BenchmarkSource, root: Path, started: str) -> None:
+def start_benchmark(
+    plan: BenchmarkSource,
+    root: Path,
+    started: str,
+    *,
+    tags: dict[str, str] | None = None,
+) -> None:
     """Claim the bundle for one benchmark attempt, preserving existing evidence on refusal."""
     root.mkdir(parents=True, exist_ok=True)
     with locked_bundle(root):
@@ -118,6 +161,7 @@ def start_benchmark(plan: BenchmarkSource, root: Path, started: str) -> None:
             replace(
                 manifest,
                 steps={**manifest.steps, "benchmark": "running"},
+                tags={**manifest.tags, **(tags or {})},
                 outcome="running",
                 measurement_window={"start": started},
             ),
@@ -140,6 +184,9 @@ def record_step(
     with locked_bundle(root):
         previous = _prepared(plan, root)
         discovered = _available(plan, root)
+        run_tags = {**previous.tags, **discovered.tags, **(tags or {})}
+        if previous.tags.get(TARGET_SOURCE_TAG) == "external":
+            run_tags[TARGET_SOURCE_TAG] = "external"
         steps = {**previous.steps, step: status}
         if outcome is None:
             if "cancelled" in steps.values():
@@ -164,10 +211,9 @@ def record_step(
             if window is not None
             else previous.measurement_window,
             grafana=discovered.grafana or previous.grafana,
-            tags={**previous.tags, **discovered.tags, **(tags or {})},
+            tags=run_tags,
             params={**previous.params, **discovered.params, **(params or {})},
             outcome=outcome,
             error_summary=error if error is not None else previous.error_summary,
         )
-        write_manifest(root, manifest)
-        return manifest
+        return write_manifest(root, manifest)

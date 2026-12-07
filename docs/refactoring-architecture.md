@@ -275,11 +275,11 @@ A run appears in MLflow only once it's published. Queued and running executions 
 - resources BenchFlow created, including BenchFlow-created PVCs (pre-provisioned PVCs are never recorded or deleted)
 - the reservation (namespace and name), or none on unmanaged targets
 - whole-node leases held
-- the full RunPlan and its digest (the owner object stores the plan)
+- the digest of the owner's sealed inputs, which are a RunPlan for an experiment or a DeploymentRequest for an independent release
 
 `deploy wait`, `benchmark run`, `collect` and `deploy delete` take the reference, so they work across separate invocations. Two users deploying the same experiment get two independent references. A cleanup that runs in a new execution still targets the original release.
 
-**Usable from a fresh shell.** A second operator needs only the release name, or the reference file. `bflow deploy list` shows the owner objects in the onboarded namespaces. Any command given a reference loads the RunPlan from the owner object and checks its digest, so no local experiment file is required.
+**Usable from a fresh shell.** A second operator needs only the release name, or the reference file. `bflow deploy list` shows the owner objects in the onboarded namespaces. Commands that take a reference load the sealed inputs from the owner object and verify the digest. The original profiles can be on a different machine.
 
 **Written ahead of every change.** `deploy apply` creates the reference and its owner object before its first cluster change. Each reservation, lease and resource is recorded before it's created and confirmed afterwards. If apply fails partway, for example after creating a runtime PVC or taking a reservation but before the workload is ready, the partial reference lets `deploy delete` and the finalizer remove exactly what exists and release the reservation and leases. Delete tolerates entries that were recorded but never created.
 
@@ -519,7 +519,7 @@ Each slice keeps the full test suite and the compatibility test green, and ships
 | 0. Safety net | Compatibility test: every experiment resolves, renders to PipelineRuns, and matches a stored snapshot. Pipeline-binding test. Import-rule test. | Snapshot matches [Appendix A](#appendix-a-compatibility-baseline); binding test catches the `verify-completions` bug, which is then fixed. |
 | 1. Bundle, reports, MLflow | `bundle/`, `reporting/` on bundles, readers, `mlflow publish` with publication IDs, `mlflow download`, `bundle init`, `report run`/`compare`/`metrics`. | On a laptop with just the MLflow URI and credentials, run without a kubeconfig, `oc` or `kubectl`. Import raw GuideLLM output, generate a report, publish, and download into an empty directory. Regenerate the same plots and compare metric values at each step. Interrupt an upload and resume into the same run. Simulate a lost response after MLflow creates the run and verify the retry adopts the only run. Publishing again is a no-op. A historical run also downloads and reports. |
 | 2. Explicit state and executors | `KubeContext`, per-step executor selection, MLflow-free runners that record their outcome, and `internal finalize` as the only publisher. Replace process-wide environment changes and marker files. Reserve time for finalization and support graceful cancellation. | Single-cluster and remote smoke runs produce equivalent bundles. A failed benchmark records `outcome: failed` and the finalizer publishes a FAILED run with partial evidence. Reaching the task deadline still allows publication and cleanup. An internal Service on a single cluster is reachable from a laptop through a target Job. With MLflow unavailable and `stages.cleanup: true`, cancel after the model starts serving. Verify deletion and release of its quota and node leases, then publish the cancelled run from the saved bundle after MLflow recovers. |
-| 3. Platforms and deployment lifecycle | `Platform` with render/apply split (including llm-d), features with typed options, `DeploymentRef` (written ahead, full plan in the owner object), `deploy list`, reservation ownership and transfer in the controller, recoverable exclusive teardown, matrix hoisting removed, llm-d ≥ v0.9.0 only with the affected profiles migrated. | Verify standalone commands and their PipelineRun equivalents. Run the migrated llm-d quickstart smoke experiment on a cluster. [Deployment and platform checks](#deployment-and-platform-checks-slice-3) |
+| 3. Platforms and deployment lifecycle | `Platform` with render/apply split (including llm-d), features with typed options, `DeploymentRef` (written ahead, sealed inputs in the owner object), `deploy list`, reservation ownership and transfer in the controller, recoverable exclusive teardown, matrix hoisting removed, llm-d ≥ v0.9.0 only with the affected profiles migrated. | Verify standalone commands and their PipelineRun equivalents. Run the migrated llm-d quickstart smoke experiment on a cluster. [Deployment and platform checks](#deployment-and-platform-checks-slice-3) |
 | 4. Namespaces and roles | RunPlan namespace split, bootstrap roles, namespace onboarding, scoped controller, configurable names. | Exercise single-cluster and remote runs. Across two execution namespaces on one target, compatible keys share capacity, incompatible keys wait, a whole node has one owner, and failure or cancellation releases the right reservation. On one cluster, run Tekton in `team-a` with the models PVC in `team-b`. Verify `model download` runs as a Job in `team-b` and the serving pod reads the weights from that claim. |
 | 5. Profiles, packaging, cleanup | `extends:`, packaged built-ins, profile pruning, removal of remaining dead code, README/ADVANCED/skill rewrite. | An installed wheel outside the checkout runs the smoke experiment. `bflow --help` matches [section 11](#11-cli). |
 
@@ -548,12 +548,16 @@ Starting at v0.9.0 removes BenchFlow's dedicated render-service path along with 
 
 ---
 
+### Standalone operations and Tekton composition
+
+A model and deployment profile can render and create a release, prepare its weights on target storage and select serving instrumentation. The owner seals a `DeploymentRequest`; its reference is sufficient to wait, inspect and delete. Select a workload to benchmark the retained release. Experiment owners continue to carry their resolved RunPlan. Both kinds of owner use the same platform lifecycle and workers.
+
+Pod snapshots accept a namespace and label selector on an accessible cluster. Metrics collection takes a named query profile, a reachable Prometheus service and either the bundle's measurement window or explicit timestamps. Both can add evidence to an existing benchmark or create a collection-only bundle. The CLI, target workers and experiment tasks share collectors and archive formats. The operational entry-point table describes credentials and inputs for each stage, including file-only reporting and MLflow exchange. [Execution guide](site/concepts/execution.rst) · [Standalone examples](site/guides/lifecycle.rst)
+
 ## 14. Open items
 
 Study-specific assets live in the repository under `studies/`.
 
-- **Creating a serving release.** `deploy render` and `deploy apply` currently take an Experiment or RunPlan. Creating a release from scratch therefore also selects a benchmark and metrics profile. A narrower request should describe the model, deployment profile, target and any features that affect the release. Waiting and deletion already use a saved deployment reference.
-- **Collecting target evidence.** `collect artifacts` and `collect metrics` currently need an Experiment, RunPlan or deployment reference and a bundle. Target pod diagnostics need a workload identity and Kubernetes access. Prometheus collection also needs selected queries and a measurement window. A laptop endpoint benchmark alone records neither a workload owner nor the target's monitoring configuration. Define a direct collection input for operators who already have the relevant target and query information. Reports over saved archives already work offline.
 - **Reservation lifetime.** Decide whether held reservations need a maximum lifetime. They start without one. `bflow cluster status` and `bflow deploy list` make them visible.
 
 ---

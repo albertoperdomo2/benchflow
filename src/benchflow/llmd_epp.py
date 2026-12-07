@@ -11,6 +11,7 @@ class LlmdEppIdentity:
     helm_release_name: str
     deployment_name: str
     selectors: tuple[str, ...]
+    observed: bool = True
 
     @property
     def release_aliases(self) -> tuple[str, ...]:
@@ -48,6 +49,7 @@ def resolve_llmd_epp_identity(
         helm_release_name=helm_release_name,
         deployment_name=f"{helm_release_name}-epp",
         selectors=fallback_selectors,
+        observed=False,
     )
     try:
         payload = run_json_command(

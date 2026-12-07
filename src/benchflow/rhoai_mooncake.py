@@ -6,6 +6,7 @@ import hashlib
 import json
 from typing import Any
 
+from .contracts.deployment import source_labels
 from .contracts.models import ResolvedRunPlan, ValidationError
 
 MOONCAKE_CONFIG_MOUNT_PATH = "/etc/benchflow/mooncake"
@@ -234,7 +235,7 @@ def _labels(plan: ResolvedRunPlan, component: str) -> dict[str, str]:
         "app.kubernetes.io/name": mooncake_master_name(plan),
         "app.kubernetes.io/component": component,
         "app.kubernetes.io/managed-by": "benchflow",
-        "benchflow.io/experiment": plan.metadata.name,
+        **source_labels(plan),
         "benchflow.io/release": plan.deployment.release_name,
     }
 

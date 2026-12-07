@@ -1,13 +1,164 @@
 from __future__ import annotations
 
+import json
+from contextlib import nullcontext
+from dataclasses import asdict, replace
 from pathlib import Path
 
+from ..contracts.bundle import measurement_times
 from ..contracts import ResolvedRunPlan, ValidationError
-from ..metrics import (
-    collect_metrics,
+from ..contracts.deployment import DeploymentSource
+from ..contracts.models import MetricsProfile
+from ..bundle.collection import collect_into_bundle
+from ..metrics.archive import ArchivedQueries
+from ..metrics.prometheus import collect_metrics, collect_prometheus, metrics_request
+from ..metrics.request import (
+    PrometheusRequest,
+    cluster_service,
+    variables,
 )
 from ..remote_jobs import remote_run_plan_json
 from .run_bundle import prepare_bundle, record_step
+
+
+def collect_worker_metrics(payload: str, *, bundle: Path, start: str, end: str) -> Path:
+    """Run the exact profile and selectors submitted to a target monitoring Service."""
+    return collect_prometheus(
+        PrometheusRequest.from_json(payload),
+        start=start,
+        end=end,
+        artifacts_dir=bundle,
+        target_credentials=True,
+    )
+
+
+def collect_profile_metrics(
+    profile: MetricsProfile,
+    *,
+    bundle: Path,
+    prometheus_url: str | None = None,
+    namespace: str | None = None,
+    release: str | None = None,
+    query_values: dict[str, str] | None = None,
+    start: str = "",
+    end: str = "",
+    deployment: DeploymentSource | None = None,
+) -> Path:
+    """Query a reachable Prometheus server or the referenced release's monitoring Service."""
+    from ..kube import target_plan
+    from ..kube.executors import CollectionJournal, recover_target_jobs, select_executor
+
+    request = metrics_request(
+        profile.spec,
+        profile.metadata.name,
+        deployment=deployment,
+        prometheus_url=prometheus_url,
+        namespace=namespace,
+        release=release,
+        query_values=query_values,
+    )
+    inputs = asdict(request)
+    if deployment is not None:
+        inputs["deployment"] = {
+            "target": deployment.target_cluster.name or None,
+            "namespace": deployment.deployment.namespace,
+            "release": deployment.deployment.release_name,
+            "execution_namespace": deployment.execution.namespace,
+            "platform": deployment.deployment.platform,
+        }
+
+    def collect(stage: Path, window: dict[str, str]):
+        window_start, window_end = window["start"], window["end"]
+        measurement_times(window_start, window_end)
+        root = Path(bundle).resolve()
+        target_service = deployment is not None and cluster_service(
+            request.prometheus_url
+        )
+        prior = ArchivedQueries.read(root / "metrics", request.queries)
+        if target_service:
+            journal = CollectionJournal(
+                root,
+                "metrics",
+                ("metrics",),
+                lambda copy: prior.include_in(copy / "metrics"),
+            )
+            recover_target_jobs(deployment, stage, journal=journal)
+            # Recovery may have committed successful queries from a terminated caller.
+            prior = ArchivedQueries.read(root / "metrics", request.queries)
+        pending = {
+            key: value
+            for key, value in request.queries.items()
+            if key not in prior.completed
+        }
+        if request.queries and not pending:
+            prior.include_in(stage / "metrics")
+            return
+        selected = replace(
+            request,
+            queries=pending,
+            scheduler_gateway=request.scheduler_gateway
+            if "scheduler_pod_regex" in variables(pending)
+            else None,
+        )
+        try:
+            if target_service:
+                worker = json.dumps(
+                    asdict(selected), separators=(",", ":"), sort_keys=True
+                )
+                executor = select_executor(
+                    deployment, network=True, endpoint=request.prometheus_url
+                )
+                executor.run_bundle(
+                    deployment,
+                    job_kind="metrics",
+                    bundle=stage,
+                    journal=journal,
+                    evidence=("metrics",),
+                    local=lambda scoped: collect_worker_metrics(
+                        worker, bundle=stage, start=window_start, end=window_end
+                    ),
+                    args=lambda remote: [
+                        "collect",
+                        "metrics",
+                        "--metrics-request-json",
+                        worker,
+                        "--bundle",
+                        str(remote),
+                        "--start",
+                        window_start,
+                        "--end",
+                        window_end,
+                    ],
+                )
+            else:
+                scope = (
+                    target_plan(deployment)
+                    if deployment is not None and selected.scheduler_gateway is not None
+                    else nullcontext()
+                )
+                with scope:
+                    collect_prometheus(
+                        selected,
+                        start=window_start,
+                        end=window_end,
+                        artifacts_dir=stage,
+                    )
+        finally:
+            prior.include_in(stage / "metrics")
+
+    return (
+        collect_into_bundle(
+            Path(bundle),
+            "collect-metrics",
+            inputs=inputs,
+            evidence=("metrics",),
+            collect=collect,
+            start=start,
+            end=end,
+            require_window=True,
+        )
+        / "metrics"
+    )
 
 
 def collect_plan_metrics(

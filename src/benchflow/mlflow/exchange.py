@@ -403,7 +403,16 @@ def download_bundle(run_id: str, out: Path, *, tracking_uri: str) -> Path:
                 fallback_tool="unknown",
                 partial=run.info.status in {"FAILED", "KILLED", "RUNNING"},
             )
-        _save_history(client, run, metric_history_path(staged, manifest))
+        history = metric_history_path(staged, manifest)
+        _save_history(client, run, history)
+        if (staged / manifest.evidence.get("metadata", "metadata")).is_file():
+            manifest = replace(
+                manifest,
+                evidence={
+                    **manifest.evidence,
+                    "mlflow-metric-history": history.relative_to(staged).as_posix(),
+                },
+            )
         outcome = {
             "FINISHED": "succeeded",
             "FAILED": "failed",

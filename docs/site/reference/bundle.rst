@@ -7,6 +7,12 @@ outcome and measurement window. A restored MLflow run also records its
 original run start and end under ``mlflow_lifecycle`` in milliseconds. The
 benchmark measurement window describes the load generator interval. Missing measurements stay absent.
 
+An existing endpoint records ``benchflow.target_source=external``. BenchFlow
+uses a separately recorded physical GPU count for per-GPU rates and omits
+those rates when the count is unknown. Historical static runs with deployment
+disabled and no ownership record receive the same treatment. Benchmarks
+against a saved deployment reference retain the release's topology.
+
 .. list-table::
    :header-rows: 1
 
@@ -24,6 +30,8 @@ benchmark measurement window describes the load generator interval. Missing meas
      - Downloaded metric names, values, steps and timestamps.
    * - ``logs/``, ``manifests/``, ``traces/``
      - Collected deployment evidence.
+   * - ``collection/``
+     - Source identity, window, status and any error for independent evidence collection.
    * - ``reports/``
      - Generated local HTML files.
    * - ``publish.json``

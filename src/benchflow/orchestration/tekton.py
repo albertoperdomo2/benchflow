@@ -168,6 +168,15 @@ def render_pipelinerun(
     skip_kueue_reservation: bool = False,
     benchflow_image: str | None = None,
 ) -> dict[str, Any]:
+    if (
+        plan.stages.benchmark
+        and plan.benchmark.guidellm.replay
+        and not plan.stages.deploy
+    ):
+        raise ValidationError(
+            "A fixed-GPU replay PipelineRun must deploy its serving release. "
+            "Use benchmark run --deployment-ref to replay on an existing release."
+        )
     if plan.target_cluster.kubeconfig and not plan.target_cluster.kubeconfig_secret:
         raise ValidationError(
             "Tekton execution requires a registered target_cluster.kubeconfig_secret. "

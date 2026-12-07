@@ -795,3 +795,61 @@ def test_legacy_manifest_can_recover_simulator_image_and_collected_physical_coun
     )
     (root / "metadata.json").write_text(json.dumps({"gpu_count": "4"}))
     assert load_bundle(root).gpu_count == 4
+
+
+@pytest.mark.parametrize(
+    "relative", ["notes/run-info.json", "notes/mlflow-metrics.json", "metadata"]
+)
+def test_file_metadata_roundtrips_with_its_original_bytes_and_exact_metric_history(
+    store, bundle, tmp_path, relative
+):
+    """Preserve custom evidence, even when it occupies a conventional archive filename."""
+    from benchflow.benchmarks.metrics import metric_history_path
+
+    uri, client, _ = store
+    metadata = bundle / relative
+    metadata.parent.mkdir(parents=True, exist_ok=True)
+    metadata.write_bytes(b'{"board":"A100", "source":"workstation"}\n')
+    raw = json.loads((bundle / "bundle.json").read_text())
+    raw["evidence"]["metadata"] = relative
+    # Another producer may already use the natural sibling filename for its own data.
+    occupied = metadata.with_name("mlflow-metrics.json")
+    if occupied != metadata:
+        occupied.write_bytes(b"previous source data\n")
+        raw["evidence"]["source-data"] = occupied.relative_to(bundle).as_posix()
+    (bundle / "bundle.json").write_text(json.dumps(raw))
+    source_run = publish_bundle(bundle, tracking_uri=uri, experiment="test")
+    client.log_metric(source_run, "measured", 4.5, timestamp=123456, step=17)
+    client.log_metric(source_run, "measured", 7.25, timestamp=123789, step=41)
+
+    def history(run):
+        return sorted(
+            (key, p.value, p.step, p.timestamp)
+            for key in client.get_run(run).data.metrics
+            for p in client.get_metric_history(run, key)
+        )
+
+    expected = history(source_run)
+    assert ("measured", 7.25, 41, 123789) in expected
+    for name in ("downloaded", "downloaded-again"):
+        output = download_bundle(source_run, tmp_path / name, tracking_uri=uri)
+        restored = load_bundle(output)
+        assert restored.evidence["metadata"] == relative
+        assert (output / relative).read_bytes() == metadata.read_bytes()
+        if occupied != metadata:
+            assert (
+                output / restored.evidence["source-data"]
+            ).read_bytes() == occupied.read_bytes()
+        archive = metric_history_path(output, restored)
+        assert archive == output / restored.evidence["mlflow-metric-history"]
+        assert archive != output / relative
+        assert (
+            sorted(
+                (p.key, p.value, p.step, p.timestamp)
+                for p in read_metric_history(output, restored)
+            )
+            == expected
+        )
+        if name == "downloaded":
+            source_run = publish_bundle(output, tracking_uri=uri, experiment="test")
+            assert history(source_run) == expected

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark
+from ..contracts.endpoint import plan_targets_external
 
 
 def _scalar(value) -> str:
@@ -21,7 +22,7 @@ def benchmark_parameters(plan: BenchmarkSource, endpoint: str) -> dict[str, str]
 
     spec = plan.benchmark
     params = {"target": endpoint}
-    if not isinstance(plan, EndpointBenchmark):
+    if not isinstance(plan, EndpointBenchmark) and not plan_targets_external(plan):
         params.update(
             pp=plan.deployment.runtime.pipeline_parallelism,
             runtime_args=" ".join(plan.deployment.runtime.vllm_args),

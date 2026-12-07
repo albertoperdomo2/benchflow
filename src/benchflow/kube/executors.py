@@ -18,7 +18,8 @@ from urllib.parse import urlparse
 from ..bundle import load_bundle, write_manifest
 from ..bundle.manifest import EVIDENCE_ROOTS, locked_bundle
 from ..cluster import CommandError, remaining_command_time, resolve_target_base_url
-from ..contracts import ResolvedRunPlan, ValidationError
+from ..contracts import ValidationError
+from ..contracts.deployment import DeploymentSource
 from ..json_io import read_object, write_object
 from ..remote_jobs import (
     RemoteJobFailed,
@@ -34,6 +35,7 @@ from ..waiting import wait_for_completions, wait_for_endpoint
 from . import target_plan
 
 T = TypeVar("T")
+Source = TypeVar("Source", bound=DeploymentSource)
 _POD_NAMESPACE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 
 
@@ -47,14 +49,24 @@ class TargetCommand:
     models_pvc: str | None = None
 
 
+@dataclass(frozen=True)
+class CollectionJournal:
+    """Commit a standalone producer's evidence while its durable bundle lock is held."""
+
+    root: Path
+    job_kind: str
+    evidence: tuple[str, ...]
+    merge_previous: Callable[[Path], None]
+
+
 class Executor(ABC):
     @abstractmethod
     def run_step(
         self,
-        plan: ResolvedRunPlan,
+        plan: Source,
         *,
         command: TargetCommand,
-        local: Callable[[ResolvedRunPlan], T],
+        local: Callable[[Source], T],
         bundle: Path | None = None,
     ) -> T | None:
         """Run an action whose durable output stays on the target."""
@@ -62,13 +74,14 @@ class Executor(ABC):
     @abstractmethod
     def run_bundle(
         self,
-        plan: ResolvedRunPlan,
+        plan: Source,
         *,
         job_kind: str,
         bundle: Path,
         args: Callable[[Path], list[str]],
-        local: Callable[[ResolvedRunPlan], T],
+        local: Callable[[Source], T],
         evidence: tuple[str, ...],
+        journal: CollectionJournal | None = None,
     ) -> T | None:
         """Run a producer and return its evidence to the caller's bundle."""
 
@@ -82,13 +95,14 @@ class LocalExecutor(Executor):
 
     def run_bundle(
         self,
-        plan: ResolvedRunPlan,
+        plan: Source,
         *,
         job_kind: str,
         bundle: Path,
         args: Callable[[Path], list[str]],
-        local: Callable[[ResolvedRunPlan], T],
+        local: Callable[[Source], T],
         evidence: tuple[str, ...],
+        journal: CollectionJournal | None = None,
     ) -> T:
         if not self.requires_context:
             return local(plan)
@@ -138,13 +152,14 @@ class TargetJobExecutor(Executor):
 
     def run_bundle(
         self,
-        plan: ResolvedRunPlan,
+        plan: Source,
         *,
         job_kind: str,
         bundle: Path,
         args: Callable[[Path], list[str]],
-        local: Callable[[ResolvedRunPlan], T],
+        local: Callable[[Source], T],
         evidence: tuple[str, ...],
+        journal: CollectionJournal | None = None,
     ) -> None:
         job = generate_remote_job_name(plan, job_kind)
         remote = Path(remote_job_results_dir(job)) / "bundle"
@@ -154,8 +169,10 @@ class TargetJobExecutor(Executor):
             "evidence": list(evidence),
             "materialized": False,
         }
+        ledger = journal.root if journal is not None else bundle
+        collection = journal is not None
         with target_plan(plan) as scoped:
-            _job_journal(bundle, update={job: record})
+            _job_journal(ledger, update={job: record}, collection=collection)
             failure = None
             try:
                 run_remote_job(
@@ -174,7 +191,12 @@ class TargetJobExecutor(Executor):
                 if failure is not None and not isinstance(failure, RemoteJobFailed):
                     stop_target_job(scoped, job_name=job, job_kind=job_kind)
                 _materialize_job(
-                    scoped, bundle, job, record, allow_missing=failure is not None
+                    scoped,
+                    bundle,
+                    job,
+                    record,
+                    allow_missing=failure is not None,
+                    journal=journal,
                 )
             except CommandError as exc:
                 if failure:
@@ -185,29 +207,58 @@ class TargetJobExecutor(Executor):
                 raise failure
 
 
-def _job_journal(bundle: Path, *, update: dict | None = None) -> dict:
-    journal = bundle / "metadata" / "target-jobs.json"
+def _job_journal(
+    bundle: Path, *, update: dict | None = None, collection: bool = False
+) -> dict:
+    directory = "collection" if collection else "metadata"
+    journal = bundle / directory / "target-jobs.json"
+    lock_path = bundle / ".target-jobs.lock"
+    if journal.parent.is_symlink() or journal.is_symlink() or lock_path.is_symlink():
+        raise ValidationError(
+            "The target Job journal and its lock must belong to the bundle"
+        )
     if update is None:
         return read_object(journal) if journal.is_file() else {}
     journal.parent.mkdir(parents=True, exist_ok=True)
-    with (bundle / ".target-jobs.lock").open("a") as lock:
+    with lock_path.open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        entries = _job_journal(bundle)
+        entries = _job_journal(bundle, collection=collection)
         entries.update(update)
         write_object(journal, entries)
     return entries
 
 
 def _materialize_job(
-    plan, bundle: Path, job: str, record: dict, *, allow_missing: bool
+    plan,
+    bundle: Path,
+    job: str,
+    record: dict,
+    *,
+    allow_missing: bool,
+    journal: CollectionJournal | None = None,
 ) -> None:
     remote = str(Path(remote_job_results_dir(job)) / "bundle")
-    with TemporaryDirectory(prefix="bflow-evidence-") as work:
+    with TemporaryDirectory(
+        prefix=".bflow-evidence-", dir=journal.root if journal is not None else None
+    ) as work:
         source = Path(work)
 
         def finish():
-            _merge_evidence(source, bundle, tuple(record["evidence"]))
-            _job_journal(bundle, update={job: {**record, "materialized": True}})
+            evidence = tuple(record["evidence"])
+            if journal is not None:
+                journal.merge_previous(source)
+            _merge_evidence(source, bundle, evidence)
+            if journal is not None:
+                # The standalone producer holds the durable bundle's operation lock.
+                # Keep the durable files before the target PVC is cleaned up.
+                from ..bundle.collection import write_collected_evidence
+
+                write_collected_evidence(source, journal.root, evidence)
+            _job_journal(
+                journal.root if journal is not None else bundle,
+                update={job: {**record, "materialized": True}},
+                collection=journal is not None,
+            )
 
         copy_remote_results_directory(
             plan,
@@ -238,13 +289,23 @@ def _validate_job_record(plan, job, record):
 
 
 def recover_target_jobs(
-    plan: ResolvedRunPlan, bundle: Path, *, cancel_running: bool = True
+    plan: DeploymentSource,
+    bundle: Path,
+    *,
+    cancel_running: bool = True,
+    journal: CollectionJournal | None = None,
 ) -> None:
     """Recover partial evidence left by a terminated caller, repeatably."""
     outstanding = {
         j: r
-        for j, r in _job_journal(bundle).items()
+        for j, r in _job_journal(
+            journal.root if journal is not None else bundle,
+            collection=journal is not None,
+        ).items()
         if not isinstance(r, dict) or r.get("materialized") is not True
+        if journal is None
+        or not isinstance(r, dict)
+        or r.get("job_kind") == journal.job_kind
     }
     if not outstanding:
         return
@@ -253,6 +314,10 @@ def recover_target_jobs(
         for job, record in sorted(outstanding.items()):
             try:
                 _validate_job_record(plan, job, record)
+                if journal is not None and record["evidence"] != list(journal.evidence):
+                    raise ValidationError(
+                        f"Unexpected evidence for collection Job {job!r}"
+                    )
                 stop_target_job(
                     scoped,
                     job_name=job,
@@ -260,7 +325,9 @@ def recover_target_jobs(
                     cancel_running=cancel_running,
                 )
                 if record["evidence"]:
-                    _materialize_job(scoped, bundle, job, record, allow_missing=True)
+                    _materialize_job(
+                        scoped, bundle, job, record, allow_missing=True, journal=journal
+                    )
                 else:
                     _job_journal(bundle, update={job: {**record, "materialized": True}})
             except Exception as exc:
@@ -313,7 +380,7 @@ def _merge_evidence(source: Path, destination: Path, evidence: tuple[str, ...]) 
             write_manifest(destination, incoming)
 
 
-def endpoint_is_internal(plan: ResolvedRunPlan, endpoint: str | None = None) -> bool:
+def endpoint_is_internal(plan: DeploymentSource, endpoint: str | None = None) -> bool:
     target = plan.deployment.target
     host = urlparse(endpoint or target.base_url).hostname or ""
     labels = host.rstrip(".").split(".")
@@ -325,7 +392,7 @@ def endpoint_is_internal(plan: ResolvedRunPlan, endpoint: str | None = None) -> 
 
 
 def select_executor(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     *,
     network: bool = False,
     endpoint: str | None = None,
@@ -361,7 +428,7 @@ def select_executor(
 
 
 def probe_endpoint(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     *,
     timeout_seconds: int = 900,
     retry_interval: int = 10,

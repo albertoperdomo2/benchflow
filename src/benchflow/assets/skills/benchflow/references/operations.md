@@ -54,4 +54,8 @@ Use `bflow bundle init` to import native benchmark output. Run `bflow report run
 
 When tracking is unavailable, `bflow experiment results EXECUTION --namespace NAMESPACE -o DIR` reads the retained execution claim. A matrix download writes a `matrix.json` index and a bundle per available child. Use `bflow report compare` with `--baseline` to choose a reference run and `--profile` to include archived infrastructure measurements.
 
-For an existing endpoint, run `bflow benchmark run --target-url URL --model MODEL --benchmark-profile PROFILE --bundle DIR`. For shared platform setup or teardown, select the deployment profile and registered target with `bflow platform`. The user-facing CLI reference lists the supported inputs for each operation.
+For an existing endpoint, use `bflow benchmark check --target-url URL` to list models. Measure one with `bflow benchmark run --target-url URL --model MODEL --benchmark-profile PROFILE --bundle DIR`. A target workload, Kubernetes credentials and MLflow are independent inputs to the operations that use them.
+
+Use a deployment profile with `bflow platform setup|status|teardown` for shared prerequisites. To create a serving release, pass `--model MODEL --deployment-profile PROFILE` to `bflow deploy render` and `bflow deploy apply`. The same flags with `bflow model download` prepare target storage. Use the resulting deployment reference to wait, benchmark, collect evidence or delete the release.
+
+Collect pod manifests and logs with `bflow collect artifacts --namespace NAMESPACE --selector LABEL --bundle DIR`. Use `bflow collect metrics --metrics-profile PROFILE --prometheus-url URL --bundle DIR` with the query labels required by the profile and a window from the bundle or `--start` and `--end`. The CLI help lists each operation's inputs.

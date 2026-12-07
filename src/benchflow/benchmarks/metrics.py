@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from itertools import count
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -15,11 +16,25 @@ METRIC_HISTORY_PATH = "metadata/mlflow-metrics.json"
 
 
 def metric_history_path(root: Path, manifest: BundleManifest) -> Path:
-    return (
-        root
-        / manifest.evidence.get("metadata", "metadata")
-        / Path(METRIC_HISTORY_PATH).name
-    )
+    metadata = root / manifest.evidence.get("metadata", "metadata")
+    if explicit := manifest.evidence.get("mlflow-metric-history"):
+        path = root / explicit
+        if not path.is_file() or path == metadata:
+            raise ValidationError(
+                "MLflow metric history must be a separate evidence file"
+            )
+        return path
+    filename = Path(METRIC_HISTORY_PATH).name
+    if not metadata.is_file():
+        return metadata / filename
+
+    # A metadata document cannot contain the archive. Choose an unused sibling
+    # and record its location when downloading, preserving every imported file.
+    path = metadata.with_name(filename)
+    for index in count(1):
+        if not path.exists() and not path.is_symlink():
+            return path
+        path = metadata.with_name(f"mlflow-metrics-{index}.json")
 
 
 def read_metric_history(

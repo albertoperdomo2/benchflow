@@ -9,8 +9,8 @@ import yaml
 
 from ..assets import asset_text, render_jinja_text, render_jinja_yaml_document
 from ..gpu_resources import gpu_count_per_pod
+from ..contracts.deployment import DeploymentSource, source_labels
 from ..contracts.models import (
-    ResolvedRunPlan,
     ValidationError,
     model_storage_relative_path,
 )
@@ -48,10 +48,10 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
     return merged
 
 
-def _base_labels(plan: ResolvedRunPlan) -> dict[str, str]:
+def _base_labels(plan: DeploymentSource) -> dict[str, str]:
     labels = {
         "app.kubernetes.io/name": "benchflow",
-        "benchflow.io/experiment": plan.metadata.name,
+        **source_labels(plan),
         "benchflow.io/platform": plan.deployment.platform,
         "benchflow.io/mode": plan.deployment.mode,
     }
@@ -78,7 +78,7 @@ def _append_affinity_terms(
     raise ValidationError(f"runtime.affinity.{section}.{key} must be a list")
 
 
-def _runtime_affinity(plan: ResolvedRunPlan) -> dict[str, Any]:
+def _runtime_affinity(plan: DeploymentSource) -> dict[str, Any]:
     affinity = deepcopy(plan.deployment.runtime.affinity)
     placement = plan.deployment.runtime.placement
     # Sequential controls matrix submission order in the orchestration layer.
@@ -125,7 +125,7 @@ def _runtime_affinity(plan: ResolvedRunPlan) -> dict[str, Any]:
     return affinity
 
 
-def _validate_rhoai_profiling(plan: ResolvedRunPlan) -> None:
+def _validate_rhoai_profiling(plan: DeploymentSource) -> None:
     if not plan.execution.profiling.enabled:
         return
     if plan.execution.profiling.backend == "nsys":
@@ -137,11 +137,11 @@ def _validate_rhoai_profiling(plan: ResolvedRunPlan) -> None:
         )
 
 
-def _model_path(plan: ResolvedRunPlan) -> str:
+def _model_path(plan: DeploymentSource) -> str:
     return f"/{model_storage_relative_path(plan.deployment.model_storage, plan.model)}"
 
 
-def render_llmd_values(plan: ResolvedRunPlan) -> dict[str, Any]:
+def render_llmd_values(plan: DeploymentSource) -> dict[str, Any]:
     return {
         "releaseName": plan.deployment.release_name,
         "platform": plan.deployment.platform,
@@ -206,7 +206,7 @@ def render_llmd_values(plan: ResolvedRunPlan) -> dict[str, Any]:
 
 
 def _runtime_resource_requirements(
-    plan: ResolvedRunPlan, *, include_gpu: bool
+    plan: DeploymentSource, *, include_gpu: bool
 ) -> dict[str, dict[str, str]]:
     resources = {
         "limits": dict(plan.deployment.runtime.resources.limits),
@@ -219,7 +219,7 @@ def _runtime_resource_requirements(
     return resources
 
 
-def render_runtime_pvc_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
+def render_runtime_pvc_manifests(plan: DeploymentSource) -> list[dict[str, Any]]:
     manifests: list[dict[str, Any]] = []
     for pvc_mount in plan.deployment.runtime.pvc_mounts:
         if not pvc_mount.create:
@@ -248,11 +248,11 @@ def render_runtime_pvc_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
     return manifests
 
 
-def _rhoai_uses_isvc(plan: ResolvedRunPlan) -> bool:
+def _rhoai_uses_isvc(plan: DeploymentSource) -> bool:
     return plan.deployment.mode == "isvc"
 
 
-def _rhoai_precise_prefix_cache_routing(plan: ResolvedRunPlan) -> bool:
+def _rhoai_precise_prefix_cache_routing(plan: DeploymentSource) -> bool:
     raw_value = plan.deployment.options.get("precise_prefix_cache_routing", False)
     if not isinstance(raw_value, bool):
         raise ValidationError(
@@ -261,7 +261,7 @@ def _rhoai_precise_prefix_cache_routing(plan: ResolvedRunPlan) -> bool:
     return raw_value
 
 
-def _rhoai_runtime_env(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
+def _rhoai_runtime_env(plan: DeploymentSource) -> list[dict[str, Any]]:
     env = {key: value for key, value in plan.deployment.runtime.env.items()}
     env.update(
         {entry["name"]: entry["value"] for entry in rhoai_mooncake_model_env(plan)}
@@ -271,12 +271,12 @@ def _rhoai_runtime_env(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
     return [{"name": key, "value": value} for key, value in sorted(env.items())]
 
 
-def _rhoai_basic_model_path(plan: ResolvedRunPlan) -> str:
+def _rhoai_basic_model_path(plan: DeploymentSource) -> str:
     mount_root = plan.deployment.model_storage.mount_path.rstrip("/")
     return f"{mount_root}/{model_storage_relative_path(plan.deployment.model_storage, plan.model)}"
 
 
-def _rhoai_basic_runtime_env(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
+def _rhoai_basic_runtime_env(plan: DeploymentSource) -> list[dict[str, Any]]:
     mount_root = plan.deployment.model_storage.mount_path.rstrip("/")
     cache_dir = f"{mount_root}{plan.deployment.model_storage.cache_dir.rstrip('/')}"
     env = {
@@ -291,7 +291,7 @@ def _rhoai_basic_runtime_env(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
     return [{"name": key, "value": value} for key, value in sorted(env.items())]
 
 
-def _rhoai_vllm_args(plan: ResolvedRunPlan) -> list[str]:
+def _rhoai_vllm_args(plan: DeploymentSource) -> list[str]:
     model_path = "/mnt/models"
     runtime_args = list(plan.deployment.runtime.vllm_args)
     if _rhoai_precise_prefix_cache_routing(plan):
@@ -327,7 +327,7 @@ def _rhoai_vllm_args(plan: ResolvedRunPlan) -> list[str]:
     )
 
 
-def _rhoai_basic_vllm_args(plan: ResolvedRunPlan) -> list[str]:
+def _rhoai_basic_vllm_args(plan: DeploymentSource) -> list[str]:
     return vllm_tracing_args(
         plan,
         [
@@ -346,7 +346,7 @@ def _rhoai_tokenizer_model_path() -> str:
 
 
 def _rhoai_custom_epp_config_lines(
-    plan: ResolvedRunPlan, context: dict[str, Any]
+    plan: DeploymentSource, context: dict[str, Any]
 ) -> list[str]:
     raw_config = plan.deployment.options.get("epp_config")
     if raw_config is None or str(raw_config).strip() == "":
@@ -369,7 +369,7 @@ def _rhoai_custom_epp_config_lines(
     return rendered.splitlines()
 
 
-def _rhoai_epp_verbosity(plan: ResolvedRunPlan) -> int | None:
+def _rhoai_epp_verbosity(plan: DeploymentSource) -> int | None:
     raw_value = plan.deployment.options.get("epp_verbosity")
     if raw_value is None or str(raw_value).strip() == "":
         return None
@@ -391,7 +391,7 @@ def _rhoai_epp_verbosity(plan: ResolvedRunPlan) -> int | None:
     return verbosity
 
 
-def _rhoai_epp_allow_experimental_plugins(plan: ResolvedRunPlan) -> bool:
+def _rhoai_epp_allow_experimental_plugins(plan: DeploymentSource) -> bool:
     raw_value = plan.deployment.options.get("epp_allow_experimental_plugins", False)
     if not isinstance(raw_value, bool):
         raise ValidationError(
@@ -401,7 +401,7 @@ def _rhoai_epp_allow_experimental_plugins(plan: ResolvedRunPlan) -> bool:
     return raw_value
 
 
-def _rhoai_startup_probe(plan: ResolvedRunPlan) -> dict[str, Any] | None:
+def _rhoai_startup_probe(plan: DeploymentSource) -> dict[str, Any] | None:
     default_probe = {
         "httpGet": {
             "path": "/health",
@@ -432,7 +432,7 @@ def _yaml_lines(value: dict[str, Any] | None) -> list[str]:
     return yaml.safe_dump(value, sort_keys=False).rstrip().splitlines()
 
 
-def _rhoai_validate_isvc(plan: ResolvedRunPlan) -> None:
+def _rhoai_validate_isvc(plan: DeploymentSource) -> None:
     if not _rhoai_uses_isvc(plan):
         return
     if not plan.deployment.runtime.image:
@@ -459,7 +459,7 @@ def _rhoai_validate_isvc(plan: ResolvedRunPlan) -> None:
 
 
 def _rhoai_llminferenceservice_template_context(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
 ) -> dict[str, Any]:
     _validate_rhoai_profiling(plan)
     has_custom_epp_config = bool(
@@ -545,7 +545,7 @@ def _rhoai_llminferenceservice_template_context(
     return context
 
 
-def _rhoai_inferenceservice_template_context(plan: ResolvedRunPlan) -> dict[str, Any]:
+def _rhoai_inferenceservice_template_context(plan: DeploymentSource) -> dict[str, Any]:
     _validate_rhoai_profiling(plan)
     _rhoai_validate_isvc(plan)
     return {
@@ -577,7 +577,7 @@ def _rhoai_inferenceservice_template_context(plan: ResolvedRunPlan) -> dict[str,
     }
 
 
-def render_rhoai_manifest(plan: ResolvedRunPlan) -> dict[str, Any]:
+def render_rhoai_manifest(plan: DeploymentSource) -> dict[str, Any]:
     if _rhoai_uses_isvc(plan):
         manifest = render_jinja_yaml_document(
             "deployment/rhoai/inferenceservice.yaml.j2",
@@ -601,11 +601,11 @@ def render_rhoai_manifest(plan: ResolvedRunPlan) -> dict[str, Any]:
     return manifest
 
 
-def rhoai_profiler_configmap_name(plan: ResolvedRunPlan) -> str:
+def rhoai_profiler_configmap_name(plan: DeploymentSource) -> str:
     return f"{plan.deployment.release_name}-{RHOAI_PROFILER_CONFIGMAP_SUFFIX}"
 
 
-def render_rhoai_profiler_configmap(plan: ResolvedRunPlan) -> dict[str, Any]:
+def render_rhoai_profiler_configmap(plan: DeploymentSource) -> dict[str, Any]:
     _validate_rhoai_profiling(plan)
     return {
         "apiVersion": "v1",
@@ -624,32 +624,32 @@ def render_rhoai_profiler_configmap(plan: ResolvedRunPlan) -> dict[str, Any]:
     }
 
 
-def vllm_deployment_name(plan: ResolvedRunPlan) -> str:
+def vllm_deployment_name(plan: DeploymentSource) -> str:
     return f"{plan.deployment.release_name}-vllm"
 
 
-def vllm_is_distributed(plan: ResolvedRunPlan) -> bool:
+def vllm_is_distributed(plan: DeploymentSource) -> bool:
     distributed = plan.deployment.options.get("distributed") or {}
     return isinstance(distributed, dict) and distributed.get("enabled") is True
 
 
-def vllm_workload_kind(plan: ResolvedRunPlan) -> str:
+def vllm_workload_kind(plan: DeploymentSource) -> str:
     return "statefulset" if vllm_is_distributed(plan) else "deployment"
 
 
-def vllm_headless_service_name(plan: ResolvedRunPlan) -> str:
+def vllm_headless_service_name(plan: DeploymentSource) -> str:
     return f"{vllm_deployment_name(plan)}-headless"
 
 
-def vllm_service_name(plan: ResolvedRunPlan) -> str:
+def vllm_service_name(plan: DeploymentSource) -> str:
     return plan.deployment.release_name
 
 
-def vllm_servicemonitor_name(plan: ResolvedRunPlan) -> str:
+def vllm_servicemonitor_name(plan: DeploymentSource) -> str:
     return f"{plan.deployment.release_name}-vllm"
 
 
-def _vllm_labels(plan: ResolvedRunPlan) -> dict[str, str]:
+def _vllm_labels(plan: DeploymentSource) -> dict[str, str]:
     return {
         **_base_labels(plan),
         "app.kubernetes.io/component": "raw-vllm",
@@ -658,7 +658,7 @@ def _vllm_labels(plan: ResolvedRunPlan) -> dict[str, str]:
     }
 
 
-def _vllm_selector_labels(plan: ResolvedRunPlan) -> dict[str, str]:
+def _vllm_selector_labels(plan: DeploymentSource) -> dict[str, str]:
     return {
         "app.kubernetes.io/component": "raw-vllm",
         "app.kubernetes.io/instance": plan.deployment.release_name,
@@ -666,7 +666,7 @@ def _vllm_selector_labels(plan: ResolvedRunPlan) -> dict[str, str]:
     }
 
 
-def _vllm_model_path(plan: ResolvedRunPlan) -> str:
+def _vllm_model_path(plan: DeploymentSource) -> str:
     explicit = str(plan.deployment.options.get("model_path") or "").strip()
     if explicit:
         return explicit
@@ -674,11 +674,11 @@ def _vllm_model_path(plan: ResolvedRunPlan) -> str:
     return f"{mount_root}/{model_storage_relative_path(plan.deployment.model_storage, plan.model)}"
 
 
-def _vllm_uses_model_pvc(plan: ResolvedRunPlan) -> bool:
+def _vllm_uses_model_pvc(plan: DeploymentSource) -> bool:
     return not str(plan.deployment.options.get("model_path") or "").strip()
 
 
-def _vllm_runtime_env(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
+def _vllm_runtime_env(plan: DeploymentSource) -> list[dict[str, Any]]:
     if _vllm_uses_model_pvc(plan):
         mount_root = plan.deployment.model_storage.mount_path.rstrip("/")
         cache_dir = f"{mount_root}{plan.deployment.model_storage.cache_dir.rstrip('/')}"
@@ -707,7 +707,7 @@ def _vllm_runtime_env(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
 
 
 def _vllm_storage(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     mounts: list[dict[str, Any]] = []
     volumes: list[dict[str, Any]] = []
@@ -729,7 +729,7 @@ def _vllm_storage(
     return mounts, volumes
 
 
-def _vllm_container(plan: ResolvedRunPlan) -> dict[str, Any]:
+def _vllm_container(plan: DeploymentSource) -> dict[str, Any]:
     volume_mounts, _ = _vllm_storage(plan)
     return {
         "name": "vllm",
@@ -765,7 +765,7 @@ def _vllm_container(plan: ResolvedRunPlan) -> dict[str, Any]:
 
 
 def _vllm_pod_spec(
-    plan: ResolvedRunPlan, container_spec: dict[str, Any]
+    plan: DeploymentSource, container_spec: dict[str, Any]
 ) -> dict[str, Any]:
     _, volumes = _vllm_storage(plan)
     pod_spec: dict[str, Any] = {
@@ -792,7 +792,7 @@ def _vllm_pod_spec(
 
 
 def _render_single_vllm_manifests(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
 ) -> list[dict[str, Any]]:
     labels = _vllm_labels(plan)
     selector_labels = _vllm_selector_labels(plan)
@@ -861,7 +861,7 @@ def _render_single_vllm_manifests(
 
 
 def _render_distributed_vllm_manifests(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
 ) -> list[dict[str, Any]]:
     runtime = plan.deployment.runtime
     if runtime.replicas < 2:
@@ -1036,7 +1036,7 @@ def _render_distributed_vllm_manifests(
     return [statefulset, headless_service, api_service, servicemonitor]
 
 
-def render_vllm_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
+def render_vllm_manifests(plan: DeploymentSource) -> list[dict[str, Any]]:
     if not plan.deployment.runtime.image:
         raise ValidationError("vllm deployments require deployment.runtime.image")
     if vllm_is_distributed(plan):
@@ -1045,7 +1045,7 @@ def render_vllm_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
 
 
 def write_deployment_assets(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     output_dir: Path,
     *,
     rhoai_release_gateway: dict[str, Any] | None = None,

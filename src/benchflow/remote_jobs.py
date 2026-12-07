@@ -25,7 +25,8 @@ from .cluster import (
     run_json_command,
     use_kubeconfig,
 )
-from .contracts.models import ResolvedRunPlan, sanitize_name
+from .contracts.deployment import DeploymentSource, source_labels
+from .contracts.models import sanitize_name
 from .ui import detail, warning
 
 DEFAULT_REMOTE_IMAGE = "ghcr.io/albertoperdomo2/benchflow:latest"
@@ -116,7 +117,7 @@ def _remote_image() -> str:
     )
 
 
-def remote_run_plan_json(plan: ResolvedRunPlan) -> str:
+def remote_run_plan_json(plan: DeploymentSource) -> str:
     payload = plan.to_dict()
     payload["target_cluster"] = {
         **payload["target_cluster"],
@@ -127,7 +128,7 @@ def remote_run_plan_json(plan: ResolvedRunPlan) -> str:
 
 
 def _remote_env(
-    plan: ResolvedRunPlan, extra_env: dict[str, str] | None = None
+    plan: DeploymentSource, extra_env: dict[str, str] | None = None
 ) -> list[dict[str, str]]:
     env: list[dict[str, str]] = []
     env.append({"name": "BENCHFLOW_TARGET_JOB", "value": "1"})
@@ -154,7 +155,7 @@ def _remote_env(
 
 
 def _create_remote_job(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     *,
     job_name: str,
     job_kind: str,
@@ -188,7 +189,7 @@ def _create_remote_job(
             "namespace": plan.deployment.namespace,
             "labels": {
                 "app.kubernetes.io/name": "benchflow",
-                "benchflow.io/experiment": plan.metadata.name,
+                **source_labels(plan),
                 "benchflow.io/remote-job-kind": safe_kind,
                 "benchflow.io/release": plan.deployment.release_name,
             },
@@ -200,7 +201,7 @@ def _create_remote_job(
                 "metadata": {
                     "labels": {
                         "app.kubernetes.io/name": "benchflow",
-                        "benchflow.io/experiment": plan.metadata.name,
+                        **source_labels(plan),
                         "benchflow.io/remote-job-kind": safe_kind,
                         "benchflow.io/release": plan.deployment.release_name,
                     }
@@ -221,7 +222,7 @@ def _create_remote_job(
     detail(f"Created remote {job_kind} job {job_name}")
 
 
-def remote_job_prefix(plan: ResolvedRunPlan, job_kind: str) -> str:
+def remote_job_prefix(plan: DeploymentSource, job_kind: str) -> str:
     safe_kind = sanitize_name(job_kind, max_length=20)
     # Leave twelve hex digits for identity and keep the Job-name label <= 63.
     safe_name = sanitize_name(
@@ -230,7 +231,7 @@ def remote_job_prefix(plan: ResolvedRunPlan, job_kind: str) -> str:
     return f"benchflow-{safe_kind}-{safe_name}-"
 
 
-def generate_remote_job_name(plan: ResolvedRunPlan, job_kind: str) -> str:
+def generate_remote_job_name(plan: DeploymentSource, job_kind: str) -> str:
     return remote_job_prefix(plan, job_kind) + secrets.token_hex(6)
 
 
@@ -266,7 +267,7 @@ def _results_volume_mounts() -> list[dict[str, Any]]:
     return [{"name": "benchmark-results", "mountPath": REMOTE_RESULTS_MOUNT}]
 
 
-def _results_volumes(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
+def _results_volumes(plan: DeploymentSource) -> list[dict[str, Any]]:
     return [
         {
             "name": "benchmark-results",
@@ -310,7 +311,7 @@ def _remote_job_logs(namespace: str, pod_name: str, kubeconfig: str) -> str:
 
 
 def stop_target_job(
-    plan: ResolvedRunPlan, *, job_name: str, job_kind: str, cancel_running: bool = True
+    plan: DeploymentSource, *, job_name: str, job_kind: str, cancel_running: bool = True
 ) -> None:
     """Stop only a matching active Job before reading its final PVC contents."""
     binary = require_any_command("oc", "kubectl")
@@ -322,7 +323,7 @@ def stop_target_job(
         labels = job.get("metadata", {}).get("labels", {})
         release = labels.get("benchflow.io/release")
         if (
-            labels.get("benchflow.io/experiment") != plan.metadata.name
+            any(labels.get(key) != value for key, value in source_labels(plan).items())
             or labels.get("benchflow.io/remote-job-kind")
             != sanitize_name(job_kind, max_length=20)
             or (release is not None and release != plan.deployment.release_name)
@@ -358,7 +359,7 @@ def stop_target_job(
 
 
 def wait_for_remote_job(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     *,
     job_name: str,
     timeout_seconds: int | None = 3600,
@@ -785,7 +786,7 @@ def copy_results_volume(
 
 
 def copy_remote_results_directory(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     *,
     remote_path: str,
     local_dir: Path,
@@ -812,7 +813,7 @@ def copy_remote_results_directory(
 
 
 def run_remote_job(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     *,
     job_kind: str,
     args: list[str] | None = None,

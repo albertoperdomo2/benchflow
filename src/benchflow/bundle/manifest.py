@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from ..runtime_images import is_inference_sim_image
 from ..benchmarks.registry import TOOLS
 from ..contracts import BundleManifest, ValidationError
+from ..contracts.endpoint import TARGET_SOURCE_TAG, external_target
 from ..json_io import read_object, write_object
 
 
@@ -17,6 +18,7 @@ EVIDENCE_ROOTS = frozenset(
     {
         "metadata.json",
         "metadata",
+        "collection",
         "deployment-ref.json",
         "metrics",
         "traces",
@@ -54,22 +56,19 @@ def _strings(data: dict, key: str) -> dict[str, str]:
     return {name: str(value) for name, value in mapping.items()}
 
 
-def _archived_physical_gpus(root: Path, evidence: dict) -> int | None:
-    def document(name: str) -> dict:
-        path = _bundle_file(root, name)
-        if path.is_file():
-            try:
-                return read_object(path)
-            except ValidationError:
-                # Best-effort hardware recovery also serves interrupted bundles.
-                return {}
-        return {}
+def _archived_object(root: Path, name: str) -> dict:
+    path = _bundle_file(root, name)
+    if path.is_file():
+        try:
+            return read_object(path)
+        except ValidationError:
+            # Best-effort hardware recovery also serves interrupted bundles.
+            return {}
+    return {}
 
-    plan = document(f"{evidence.get('metadata', 'metadata')}/run-plan.json")
-    runtime = _section(_section(plan, "deployment"), "runtime")
-    if is_inference_sim_image(runtime.get("image", "")):
-        return 0
-    count = document(evidence.get("metadata.json", "metadata.json")).get("gpu_count")
+
+def _recorded_gpu_count(metadata: dict) -> int | None:
+    count = metadata.get("gpu_count")
     if type(count) is int and count >= 0:
         return count
     if isinstance(count, str) and count.strip().isascii() and count.strip().isdigit():
@@ -137,21 +136,65 @@ def _manifest(root: Path, data: dict) -> BundleManifest:
         key: _hardware_count(data.get(key), key)
         for key in ("gpu_count", "replicas", "tp")
     }
-    if _strings(data, "tags").get("runtime_kind") == "inference-sim":
+    tags = _strings(data, "tags")
+    params = _strings(data, "params")
+    plan = _archived_object(
+        root, f"{evidence.get('metadata', 'metadata')}/run-plan.json"
+    )
+    deployment = _section(plan, "deployment")
+    plan_tags = _section(_section(plan, "mlflow"), "tags")
+    planned_source = plan_tags.get(TARGET_SOURCE_TAG)
+    if not planned_source and tags.get(TARGET_SOURCE_TAG) == "deployment-ref":
+        planned_source = "deployment-ref"
+    planned_external = external_target(
+        planned_source,
+        deploy=_section(plan, "stages").get("deploy"),
+        discovery=_section(deployment, "target").get("discovery"),
+    )
+    external = planned_external or tags.get(TARGET_SOURCE_TAG) == "external"
+    simulator = tags.get("runtime_kind") == "inference-sim" or is_inference_sim_image(
+        _section(deployment, "runtime").get("image", "")
+    )
+    if topology["gpu_count"] is None:
+        topology["gpu_count"] = _recorded_gpu_count(
+            _archived_object(root, evidence.get("metadata.json", "metadata.json"))
+        )
+    if external:
+        # Older full Experiments copied the deployment profile into the archive
+        # even when BenchFlow only sent requests to somebody else's server.
+        topology.update(tp=None, replicas=None)
+        if (simulator and topology["gpu_count"] == 0) or (
+            plan and not planned_external
+        ):
+            # A benchmark URL override can point away from an owned release.
+            # In that case even a hardware count collected from the release is unrelated.
+            topology["gpu_count"] = None
+        optional["accelerator"] = None
+        tags[TARGET_SOURCE_TAG] = "external"
+        for key in ("runtime_kind", "accelerator", "deployment_type"):
+            tags.pop(key, None)
+        for key in (
+            "tp",
+            "pp",
+            "replicas",
+            "gpu_count",
+            "accelerator",
+            "runtime_args",
+            "deployment_type",
+        ):
+            params.pop(key, None)
+    elif simulator:
         topology["gpu_count"] = 0
-    elif topology["gpu_count"] is None:
-        topology["gpu_count"] = _archived_physical_gpus(root, evidence)
     return BundleManifest(
         producer=data["producer"],
         tool=data["tool"],
         evidence=dict(evidence),
         mlflow_lifecycle=dict(lifecycle),
+        tags=tags,
+        params=params,
         **optional,
         **topology,
-        **{
-            k: _strings(data, k)
-            for k in ("measurement_window", "grafana", "params", "tags", "steps")
-        },
+        **{k: _strings(data, k) for k in ("measurement_window", "grafana", "steps")},
     )
 
 
@@ -273,6 +316,8 @@ def inspect_bundle(
         tags["runtime_kind"] = "inference-sim"
     if profile_name := _section(endpoint_profile, "metadata").get("name"):
         tags["benchmark_profile"] = profile_name
+    if endpoint:
+        tags[TARGET_SOURCE_TAG] = "external"
     for key in ("deployment", "benchmark", "metrics"):
         if profiles.get(key):
             tags.setdefault(f"{key}_profile", profiles[key])
@@ -340,13 +385,11 @@ def locked_bundle(root: Path):
         os.close(descriptor)
 
 
-def write_manifest(root: Path, manifest: BundleManifest) -> None:
+def write_manifest(root: Path, manifest: BundleManifest) -> BundleManifest:
     root = root.resolve()
-    data = manifest.to_dict()
-    validated = _manifest(root, data)
-    if validated.gpu_count is not None:
-        data["gpu_count"] = validated.gpu_count
-    write_object(root / "bundle.json", data)
+    validated = _manifest(root, manifest.to_dict())
+    write_object(root / "bundle.json", validated.to_dict())
+    return validated
 
 
 def record_report(root: Path, output: Path) -> Path:

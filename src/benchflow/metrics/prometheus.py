@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import ssl
 import time
@@ -9,14 +10,24 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from pathlib import Path
 
 from ..cluster import CommandError, remaining_command_time, require_any_command
 from ..llmd_epp import resolve_llmd_epp_identity
 from ..llmd_layout import router_release_name
 from ..lmcache import METRICS_SCRAPE_INTERVAL_SECONDS, lmcache_spec
-from ..contracts.models import ResolvedRunPlan
+from ..contracts.bundle import measurement_times
+from ..contracts.deployment import DeploymentSource
+from ..contracts.models import MetricsProfileSpec, ResolvedRunPlan, ValidationError
 from ..ui import detail, step, success, warning
+from .request import (
+    PrometheusRequest,
+    cluster_service,
+    duration_seconds,
+    render_query,
+    variables,
+)
 
 _NO_POD_MATCH = "a^"
 _HOST_PATH_FILESYSTEM_TYPES = "tmpfs|overlay|squashfs|proc|sysfs|devtmpfs|cgroup2"
@@ -26,21 +37,9 @@ def _promql_regex_escape(value: str) -> str:
     return re.escape(value).replace("\\", "\\\\")
 
 
-def _parse_iso8601(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
-
-
-def _parse_duration_seconds(value: str) -> int:
-    value = value.strip().lower()
-    if value.endswith("ms"):
-        return max(1, math.ceil(float(value[:-2]) / 1000.0))
-    if value.endswith("s"):
-        return max(1, math.ceil(float(value[:-1])))
-    if value.endswith("m"):
-        return max(1, math.ceil(float(value[:-1]) * 60.0))
-    if value.endswith("h"):
-        return max(1, math.ceil(float(value[:-1]) * 3600.0))
-    return max(1, math.ceil(float(value)))
+def _timestamp_param(instant: datetime) -> float | int:
+    value = instant.timestamp()
+    return int(value) if value.is_integer() else value
 
 
 def _summarize_series(result: list[dict[str, object]]) -> dict[str, object]:
@@ -54,7 +53,9 @@ def _summarize_series(result: list[dict[str, object]]) -> dict[str, object]:
         parsed_values: list[float] = []
         for pair in values:
             try:
-                parsed_values.append(float(pair[1]))
+                value = float(pair[1])
+                if math.isfinite(value):
+                    parsed_values.append(value)
             except (IndexError, TypeError, ValueError):
                 continue
         if parsed_values:
@@ -134,14 +135,15 @@ def _normalize_series(
             try:
                 timestamp = float(pair[0])
                 value = float(pair[1])
-            except (IndexError, TypeError, ValueError):
+                if not math.isfinite(value):
+                    continue
+                instant = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+            except (IndexError, TypeError, ValueError, OverflowError, OSError):
                 continue
             normalized.append(
                 {
-                    "time": datetime.fromtimestamp(timestamp, tz=timezone.utc)
-                    .isoformat()
-                    .replace("+00:00", "Z"),
-                    "timestamp": int(timestamp),
+                    "time": instant.isoformat().replace("+00:00", "Z"),
+                    "timestamp": timestamp,
                     "value": value,
                     "series": series_name,
                     "labels": metric_labels,
@@ -151,10 +153,8 @@ def _normalize_series(
 
 
 def _query_template_values(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     metrics_release_name: str,
-    *,
-    resolved_scheduler_pod_regex: str = "",
 ) -> dict[str, str]:
     platform = str(plan.deployment.platform or "").strip().lower()
     mode = str(plan.deployment.mode or "").strip().lower()
@@ -171,41 +171,42 @@ def _query_template_values(
             scheduler_pod_regex = f".*{metrics_release_name}.*router-scheduler.*"
             scheduler_endpoint_regex = "metrics"
 
-    if resolved_scheduler_pod_regex:
-        scheduler_pod_regex = resolved_scheduler_pod_regex
-
     return {
-        "$namespace": plan.deployment.namespace,
-        "$coordination_namespace": plan.target_cluster.coordination_namespace,
-        "$release": metrics_release_name,
-        "$modelserver_pod_regex": modelserver_pod_regex,
-        "$scheduler_pod_regex": scheduler_pod_regex,
-        "$scheduler_endpoint_regex": scheduler_endpoint_regex,
-        "$hostpath_mount_regex": _hostpath_mount_regex(plan),
-        "$hostpath_filesystem_exclude_regex": _HOST_PATH_FILESYSTEM_TYPES,
-        "$runtime_pvc_regex": _runtime_pvc_regex(plan),
-        "$ceph_pvc_regex": _ceph_pvc_regex(plan),
-        "$ceph_pool_regex": _ceph_pool_regex(plan),
+        "namespace": plan.deployment.namespace,
+        "coordination_namespace": plan.target_cluster.coordination_namespace,
+        "release": metrics_release_name,
+        "modelserver_pod_regex": modelserver_pod_regex,
+        "scheduler_pod_regex": scheduler_pod_regex,
+        "scheduler_endpoint_regex": scheduler_endpoint_regex,
+        "hostpath_mount_regex": _hostpath_mount_regex(plan),
+        "hostpath_filesystem_exclude_regex": _HOST_PATH_FILESYSTEM_TYPES,
+        "runtime_pvc_regex": _runtime_pvc_regex(plan),
+        "ceph_pvc_regex": _ceph_pvc_regex(plan),
+        "ceph_pool_regex": _ceph_pool_regex(plan),
     }
 
 
 def _resolved_scheduler_pod_regex(
-    plan: ResolvedRunPlan,
+    namespace: str,
     metrics_release_name: str,
-    kubectl_cmd: str,
+    gateway: str,
+    require_observed: bool = False,
 ) -> str:
-    if str(plan.deployment.platform or "").strip().lower() != "llm-d":
-        return ""
     identity = resolve_llmd_epp_identity(
-        plan.deployment.namespace,
+        namespace,
         metrics_release_name,
-        str(plan.deployment.gateway or "").strip(),
-        kubectl_cmd,
+        gateway,
+        require_any_command("oc", "kubectl"),
     )
+    if require_observed and not identity.observed:
+        raise ValidationError(
+            f"Could not observe the scheduler for {namespace}/{metrics_release_name}. "
+            "Supply --query-value scheduler_pod_regex=VALUE."
+        )
     return f"{_promql_regex_escape(identity.deployment_name)}.*"
 
 
-def _runtime_pvc_regex(plan: ResolvedRunPlan) -> str:
+def _runtime_pvc_regex(plan: DeploymentSource) -> str:
     claim_names = {
         str(pvc_mount.claim_name or "").strip()
         for pvc_mount in plan.deployment.runtime.pvc_mounts
@@ -222,7 +223,7 @@ def _is_ceph_pvc_mount(pvc_mount: object) -> bool:
     return not storage_class or "ceph" in storage_class or "rook" in storage_class
 
 
-def _ceph_pvc_regex(plan: ResolvedRunPlan) -> str:
+def _ceph_pvc_regex(plan: DeploymentSource) -> str:
     claim_names = {
         str(pvc_mount.claim_name or "").strip()
         for pvc_mount in plan.deployment.runtime.pvc_mounts
@@ -235,7 +236,7 @@ def _ceph_pvc_regex(plan: ResolvedRunPlan) -> str:
     return f"^({'|'.join(escaped)})$"
 
 
-def _ceph_pool_regex(plan: ResolvedRunPlan) -> str:
+def _ceph_pool_regex(plan: DeploymentSource) -> str:
     pvc_mounts = [
         pvc_mount
         for pvc_mount in plan.deployment.runtime.pvc_mounts
@@ -247,7 +248,7 @@ def _ceph_pool_regex(plan: ResolvedRunPlan) -> str:
     return ".*(cephfs|cephfilesystem|filesystem).*|.*[-_.]data[0-9]*.*"
 
 
-def _hostpath_mount_regex(plan: ResolvedRunPlan) -> str:
+def _hostpath_mount_regex(plan: DeploymentSource) -> str:
     mountpoints: set[str] = set()
     for host_path in plan.deployment.runtime.host_paths:
         raw_path = str(host_path.host_path or "").strip()
@@ -270,13 +271,69 @@ def _hostpath_mount_regex(plan: ResolvedRunPlan) -> str:
     return f"^({'|'.join(escaped)})$"
 
 
-def _resolve_query_template(query_template: str, values: dict[str, str]) -> str:
-    resolved = query_template
-    for key, value in sorted(
-        values.items(), key=lambda item: len(item[0]), reverse=True
-    ):
-        resolved = resolved.replace(key, value)
-    return resolved
+def metrics_request(
+    spec: MetricsProfileSpec,
+    profile: str,
+    *,
+    deployment: DeploymentSource | None = None,
+    prometheus_url: str | None = None,
+    namespace: str | None = None,
+    release: str | None = None,
+    query_values: dict[str, str] | None = None,
+) -> PrometheusRequest:
+    """Resolve static query inputs. A scheduler lookup, if needed, runs on the target."""
+    supplied = dict(query_values or {})
+    needed = variables(spec.queries)
+    context = {"hostpath_filesystem_exclude_regex": _HOST_PATH_FILESYSTEM_TYPES}
+    scheduler_gateway = None
+    if deployment is not None:
+        serving_namespace = deployment.deployment.namespace
+        serving_release = deployment.deployment.target.scoped_release_name(
+            deployment.deployment.release_name
+        )
+        if (namespace and namespace != serving_namespace) or (
+            release and release != serving_release
+        ):
+            raise ValidationError(
+                "The metrics namespace and release must match the referenced deployment"
+            )
+        namespace, release = serving_namespace, serving_release
+        context.update(_query_template_values(deployment, serving_release))
+        if (
+            deployment.deployment.platform == "llm-d"
+            and "scheduler_pod_regex" in needed
+            and "scheduler_pod_regex" not in supplied
+        ):
+            scheduler_gateway = deployment.deployment.gateway or ""
+            context.pop("scheduler_pod_regex")
+    for key, value in (("namespace", namespace), ("release", release)):
+        if value is not None:
+            if key in supplied and value != supplied[key]:
+                raise ValidationError(
+                    f"Conflicting values for Prometheus query input {key!r}"
+                )
+            context[key] = value
+    unused = supplied.keys() - needed
+    if unused:
+        raise ValidationError(
+            "The metrics profile has no query using: " + ", ".join(sorted(unused))
+        )
+    context.update(supplied)
+    return PrometheusRequest(
+        profile=profile,
+        prometheus_url=(prometheus_url or spec.prometheus_url).rstrip("/"),
+        query_step=spec.query_step,
+        query_timeout=spec.query_timeout,
+        verify_tls=spec.verify_tls,
+        queries=dict(spec.queries),
+        query_values={name: value for name, value in context.items() if name in needed},
+        namespace=namespace or supplied.get("namespace"),
+        release=release or supplied.get("release"),
+        scheduler_gateway=scheduler_gateway,
+        lmcache_final_scrapes=bool(
+            deployment is not None and lmcache_spec(deployment.deployment) is not None
+        ),
+    )
 
 
 def collect_metrics(
@@ -286,40 +343,47 @@ def collect_metrics(
     benchmark_end_time: str,
     artifacts_dir: Path,
 ) -> Path:
-    start_time = _parse_iso8601(benchmark_start_time)
-    end_time = _parse_iso8601(benchmark_end_time)
+    return collect_prometheus(
+        metrics_request(plan.metrics, plan.profiles.metrics, deployment=plan),
+        start=benchmark_start_time,
+        end=benchmark_end_time,
+        artifacts_dir=artifacts_dir,
+        target_credentials=True,
+        require_observed_scheduler=False,
+    )
+
+
+def collect_prometheus(
+    request: PrometheusRequest,
+    *,
+    start: str,
+    end: str,
+    artifacts_dir: Path,
+    target_credentials: bool = False,
+    require_observed_scheduler: bool = True,
+) -> Path:
+    start_time, end_time = measurement_times(start, end)
     metrics_dir = artifacts_dir / "metrics"
     raw_dir = metrics_dir / "raw"
     prometheus_dir = metrics_dir / "prometheus"
     metrics_dir.mkdir(parents=True, exist_ok=True)
     raw_dir.mkdir(parents=True, exist_ok=True)
     prometheus_dir.mkdir(parents=True, exist_ok=True)
-    step(
-        f"Collecting Prometheus metrics for "
-        f"{plan.deployment.target.scoped_release_name(plan.deployment.release_name)} "
-        f"from {benchmark_start_time} to {benchmark_end_time}"
-    )
-    detail(f"Prometheus URL: {plan.metrics.prometheus_url}")
+    step(f"Collecting Prometheus metrics from {start} to {end}")
+    detail(f"Prometheus URL: {request.prometheus_url}")
     detail(
-        f"Query step: {plan.metrics.query_step}, timeout: {plan.metrics.query_timeout}, "
-        f"TLS verification: {'enabled' if plan.metrics.verify_tls else 'disabled'}"
+        f"Query step: {request.query_step}, timeout: {request.query_timeout}, "
+        f"TLS verification: {'enabled' if request.verify_tls else 'disabled'}"
     )
-
-    metrics_release_name = plan.deployment.target.scoped_release_name(
-        plan.deployment.release_name
-    )
-    resolved_scheduler_pod_regex = _resolved_scheduler_pod_regex(
-        plan,
-        metrics_release_name,
-        require_any_command("oc", "kubectl"),
-    )
-    template_values = _query_template_values(
-        plan,
-        metrics_release_name,
-        resolved_scheduler_pod_regex=resolved_scheduler_pod_regex,
-    )
-
-    queries = plan.metrics.queries or {}
+    template_values = dict(request.query_values)
+    if request.scheduler_gateway is not None:
+        template_values["scheduler_pod_regex"] = _resolved_scheduler_pod_regex(
+            request.namespace,
+            request.release,
+            request.scheduler_gateway,
+            require_observed_scheduler,
+        )
+    queries = request.queries
     if not queries:
         (metrics_dir / "metrics_summary.json").write_text(
             json.dumps(
@@ -331,30 +395,30 @@ def collect_metrics(
         warning("No metrics queries configured; wrote disabled metrics summary")
         return metrics_dir
 
-    token_path = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
-    if not token_path.exists():
-        raise CommandError(
-            "service account token not found; metrics collection requires in-cluster execution"
+    service_account = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+    use_service_account = (
+        target_credentials
+        and request.prometheus_url.startswith("https://")
+        and cluster_service(request.prometheus_url, validate_domain=True)
+    )
+    token = os.environ.get("PROMETHEUS_BEARER_TOKEN", "").strip()
+    if not token and use_service_account and (service_account / "token").exists():
+        token = (service_account / "token").read_text(encoding="utf-8").strip()
+    if request.verify_tls:
+        ca = service_account / "ca.crt"
+        ssl_context = ssl.create_default_context(
+            cafile=str(ca) if use_service_account and ca.is_file() else None
         )
-    token = token_path.read_text(encoding="utf-8").strip()
-
-    if plan.metrics.verify_tls:
-        ca_path = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
-        if not ca_path.exists():
-            raise CommandError(
-                "verify_tls=true but service account CA bundle is missing"
-            )
-        ssl_context = ssl.create_default_context(cafile=str(ca_path))
     else:
         ssl_context = ssl._create_unverified_context()
 
-    request_timeout = _parse_duration_seconds(plan.metrics.query_timeout) + 15
+    request_timeout = duration_seconds(request.query_timeout) + 15
     query_end_times = {name: end_time for name in queries}
-    if lmcache_spec(plan.deployment) is not None:
+    if request.lmcache_final_scrapes:
         # Transfer counters are created on first use. A short workload can finish
         # before their first scrape, so retain two scrape intervals afterwards.
         # Align the end to the query grid so its final evaluation is included.
-        query_step_seconds = _parse_duration_seconds(plan.metrics.query_step)
+        query_step_seconds = duration_seconds(request.query_step)
         cache_end_time = end_time + timedelta(
             seconds=2 * METRICS_SCRAPE_INTERVAL_SECONDS
         )
@@ -394,27 +458,24 @@ def collect_metrics(
                 time.sleep(wait_seconds)
 
     query_metadata: dict[str, str] = {}
-    archive_index: dict[str, object] = {
-        "namespace": plan.deployment.namespace,
-        "release_name": metrics_release_name,
+    source = {
         "benchmark_start_time": start_time.isoformat().replace("+00:00", "Z"),
         "benchmark_end_time": end_time.isoformat().replace("+00:00", "Z"),
         "collection_end_time": collection_end_time.isoformat().replace("+00:00", "Z"),
-        "metrics": {},
     }
+    if request.namespace is not None:
+        source["namespace"] = request.namespace
+    if request.release is not None:
+        source["release_name"] = request.release
+    archive_index = {**source, "metrics": {}}
     summary: dict[str, object] = {
-        "namespace": plan.deployment.namespace,
-        "release_name": metrics_release_name,
-        "prometheus_url": plan.metrics.prometheus_url,
-        "verify_tls": plan.metrics.verify_tls,
-        "benchmark_start_time": start_time.isoformat().replace("+00:00", "Z"),
-        "benchmark_end_time": end_time.isoformat().replace("+00:00", "Z"),
-        "collection_end_time": collection_end_time.isoformat().replace("+00:00", "Z"),
-        "query_step": plan.metrics.query_step,
-        "query_timeout": plan.metrics.query_timeout,
-        "query_context": {
-            key.lstrip("$"): value for key, value in template_values.items()
-        },
+        **source,
+        "metrics_profile": request.profile,
+        "prometheus_url": request.prometheus_url,
+        "verify_tls": request.verify_tls,
+        "query_step": request.query_step,
+        "query_timeout": request.query_timeout,
+        "query_context": template_values,
         "queries": {},
         "failures": failures,
     }
@@ -423,7 +484,7 @@ def collect_metrics(
     )
 
     for metric_name, query_template in sorted(queries.items()):
-        resolved_query = _resolve_query_template(query_template, template_values)
+        resolved_query = render_query(query_template, template_values)
         query_metadata[metric_name] = resolved_query
         try:
             client_timeout = remaining_command_time(request_timeout)
@@ -434,57 +495,78 @@ def collect_metrics(
         params = urllib.parse.urlencode(
             {
                 "query": resolved_query,
-                "start": int(start_time.timestamp()),
-                "end": int(query_end_times[metric_name].timestamp()),
-                "step": plan.metrics.query_step,
+                "start": _timestamp_param(start_time),
+                "end": _timestamp_param(query_end_times[metric_name]),
+                "step": request.query_step,
                 "timeout": (
                     f"{max(1, int(client_timeout * 1000))}ms"
                     if client_timeout < request_timeout - 15
-                    else plan.metrics.query_timeout
+                    else request.query_timeout
                 ),
             }
         )
-        url = f"{plan.metrics.prometheus_url.rstrip('/')}/api/v1/query_range?{params}"
-        request = urllib.request.Request(
-            url,
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        url = f"{request.prometheus_url.rstrip('/')}/api/v1/query_range?{params}"
+        http_request = urllib.request.Request(
+            url, headers={"Accept": "application/json"}
         )
+        if token:
+            # urllib strips unredirected headers when following a redirect.
+            http_request.add_unredirected_header("Authorization", f"Bearer {token}")
         try:
             with urllib.request.urlopen(
-                request, timeout=client_timeout, context=ssl_context
+                http_request, timeout=client_timeout, context=ssl_context
             ) as response:
                 payload = json.load(response)
-        except urllib.error.HTTPError as exc:
-            summary["failures"][metric_name] = f"HTTP {exc.code}: {exc.reason}"
-            warning(
-                f"Metric query failed for {metric_name}: HTTP {exc.code}: {exc.reason}"
+            if (
+                token
+                and isinstance(payload, dict)
+                and payload.get("status") != "success"
+            ):
+                # Error messages from a proxy can include a copy of the credentials.
+                for field in ("error", "errorType"):
+                    if isinstance(payload.get(field), str):
+                        payload[field] = payload[field].replace(token, "[redacted]")
+            (prometheus_dir / f"{metric_name}.json").write_text(
+                json.dumps(payload, indent=2), encoding="utf-8"
             )
+            if not isinstance(payload, dict) or payload.get("status") != "success":
+                reason = (
+                    payload.get("error", "query failed")
+                    if isinstance(payload, dict)
+                    else "invalid response"
+                )
+                raise ValueError(f"Prometheus returned {reason}")
+            data = payload.get("data")
+            if (
+                not isinstance(data, dict)
+                or data.get("resultType", "matrix") != "matrix"
+            ):
+                raise ValueError("Prometheus did not return a range-query matrix")
+            result = data.get("result")
+            if not isinstance(result, list) or not all(
+                isinstance(item, dict)
+                and isinstance(item.get("values"), list)
+                and all(
+                    isinstance(point, list) and len(point) == 2
+                    for point in item["values"]
+                )
+                for item in result
+            ):
+                raise ValueError("Prometheus returned malformed series data")
+        except urllib.error.HTTPError as exc:
+            failures[metric_name] = f"Prometheus returned HTTP {exc.code}"
+            warning(f"Metric query failed for {metric_name}: {failures[metric_name]}")
             continue
-        except Exception as exc:  # noqa: BLE001
-            summary["failures"][metric_name] = str(exc)
-            warning(f"Metric query failed for {metric_name}: {exc}")
+        except (ValueError, OSError, HTTPException) as exc:
+            failures[metric_name] = (
+                str(exc).replace(token, "[redacted]") if token else str(exc)
+            )
+            warning(f"Metric query failed for {metric_name}: {failures[metric_name]}")
             continue
-
         (raw_dir / f"{metric_name}.json").write_text(
-            json.dumps(
-                _normalize_series(
-                    metric_name, payload.get("data", {}).get("result", [])
-                ),
-                indent=2,
-            ),
+            json.dumps(_normalize_series(metric_name, result), indent=2),
             encoding="utf-8",
         )
-        (prometheus_dir / f"{metric_name}.json").write_text(
-            json.dumps(payload, indent=2), encoding="utf-8"
-        )
-        if payload.get("status") != "success":
-            summary["failures"][metric_name] = payload.get("error", "query failed")
-            warning(
-                f"Metric query returned non-success status for {metric_name}: "
-                f"{summary['failures'][metric_name]}"
-            )
-            continue
-        result = payload.get("data", {}).get("result", [])
         metric_summary = _summarize_series(result)
         metric_summary["query"] = resolved_query
         metric_summary["query_end_time"] = (

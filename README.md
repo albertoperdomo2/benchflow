@@ -44,7 +44,7 @@ bflow experiment render runplan.json > pipelinerun.yaml
 
 On an onboarded cluster, submit the experiment with `bflow experiment run`. Kueue admits workloads against target capacity. Tekton runs the selected stages and finalizes each bundle. Control and serving can share a cluster or use a management cluster with remote GPU targets. [First experiment](docs/site/getting-started/first-experiment.rst) · [Cluster installation](docs/site/guides/cluster.rst)
 
-Use `bflow --help` to discover commands for model downloads, platform setup, deployment ownership, benchmarking, collection, reporting and MLflow. The built-in catalog ships in the wheel. Hardware-specific tracing and KV fallback studies have a separate catalog. [Standalone deployment](docs/site/guides/lifecycle.rst) · [Studies](studies/README.md)
+Deploy a model with a deployment profile, collect pod logs by label, or query Prometheus for a time range. The results use the same bundle as a managed experiment. The built-in profiles ship in the wheel. Hardware-specific tracing and KV fallback studies use an additional catalog. [Commands and required inputs](docs/site/concepts/execution.rst) · [Standalone examples](docs/site/guides/lifecycle.rst) · [Studies](studies/README.md)
 
 ## Documentation and development
 

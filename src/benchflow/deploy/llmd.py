@@ -7,7 +7,6 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +30,8 @@ from ..serving_diagnostics import (
     gateway_access_log_manifest,
 )
 from ..gpu_resources import gpu_count_per_replica
+from ..contracts.deployment import DeploymentRequest, DeploymentSource
 from ..contracts.models import (
-    ResolvedRunPlan,
     model_storage_relative_path,
     sanitize_name,
 )
@@ -77,7 +76,7 @@ _TRACING_ENV_NAMES = {
 
 
 def _apply_vllm_tracing(
-    container: dict[str, Any], plan: ResolvedRunPlan, *, role: str
+    container: dict[str, Any], plan: DeploymentSource, *, role: str
 ) -> None:
     if not tracing_component_enabled(plan, role):
         return
@@ -97,7 +96,7 @@ def _apply_vllm_tracing(
     container["env"] = env
 
 
-def _apply_pd_proxy_tracing(container: dict[str, Any], plan: ResolvedRunPlan) -> None:
+def _apply_pd_proxy_tracing(container: dict[str, Any], plan: DeploymentSource) -> None:
     if not tracing_component_enabled(plan, "routing-proxy"):
         return
     container["args"] = routing_proxy_tracing_args(
@@ -115,7 +114,7 @@ def _apply_pd_proxy_tracing(container: dict[str, Any], plan: ResolvedRunPlan) ->
     container["env"] = env
 
 
-def _patch_pd_tracing_sources(guide_dir: Path, plan: ResolvedRunPlan) -> None:
+def _patch_pd_tracing_sources(guide_dir: Path, plan: DeploymentSource) -> None:
     """Patch upstream P/D components when the selected guide references them."""
     if not tracing_component_enabled(plan, "routing-proxy") and not nsys_enabled(plan):
         return
@@ -152,7 +151,7 @@ def _llmd_recipe_router_layout_available(checkout_dir: Path) -> bool:
     ).exists()
 
 
-def _llmd_recipe_guide_name(plan: ResolvedRunPlan) -> str:
+def _llmd_recipe_guide_name(plan: DeploymentSource) -> str:
     mode = str(plan.deployment.mode or "").strip()
     if mode == "precise-prefix-cache":
         return "precise-prefix-cache-routing"
@@ -160,14 +159,14 @@ def _llmd_recipe_guide_name(plan: ResolvedRunPlan) -> str:
 
 
 def _llmd_recipe_scheduler_values_path(
-    checkout_dir: Path, plan: ResolvedRunPlan
+    checkout_dir: Path, plan: DeploymentSource
 ) -> Path:
     guide_name = _llmd_recipe_guide_name(plan)
     return checkout_dir / "guides" / guide_name / "router" / f"{guide_name}.values.yaml"
 
 
 def _llmd_recipe_modelserver_overlay_dir(
-    checkout_dir: Path, plan: ResolvedRunPlan
+    checkout_dir: Path, plan: DeploymentSource
 ) -> Path:
     guide_name = _llmd_recipe_guide_name(plan)
     provider = (
@@ -187,7 +186,7 @@ def _llmd_recipe_modelserver_overlay_dir(
     return modelserver_root / _llmd_recipe_modelserver_backend_dirs(plan)[0]
 
 
-def _llmd_recipe_render_dir(checkout_dir: Path, plan: ResolvedRunPlan) -> Path | None:
+def _llmd_recipe_render_dir(checkout_dir: Path, plan: DeploymentSource) -> Path | None:
     if str(plan.deployment.mode or "").strip() != "precise-prefix-cache":
         return None
     render_dir = checkout_dir / "guides" / _llmd_recipe_guide_name(plan) / "render"
@@ -281,15 +280,12 @@ def _llmd_router_httproute_gateway_override(release_name: str) -> str:
     return f"httpRoute.inferenceGatewayName={_llmd_recipe_gateway_name(release_name)}"
 
 
-def _llmd_recipe_modelserver_backend_dirs(plan: ResolvedRunPlan) -> list[str]:
+def _llmd_recipe_modelserver_backend_dirs(plan: DeploymentSource) -> list[str]:
     if is_inference_sim_image(plan.deployment.runtime.image):
         return ["cpu/vllm"]
+    tags = {} if isinstance(plan, DeploymentRequest) else plan.mlflow.tags
     accelerator = (
-        str(
-            plan.mlflow.tags.get("accelerator")
-            or plan.deployment.options.get("accelerator")
-            or ""
-        )
+        str(tags.get("accelerator") or plan.deployment.options.get("accelerator") or "")
         .strip()
         .upper()
     )
@@ -310,7 +306,7 @@ def _llmd_recipe_modelserver_backend_dirs(plan: ResolvedRunPlan) -> list[str]:
     return ["gpu/vllm"]
 
 
-def _llmd_uses_nvidia_gpu(plan: ResolvedRunPlan) -> bool:
+def _llmd_uses_nvidia_gpu(plan: DeploymentSource) -> bool:
     if is_inference_sim_image(plan.deployment.runtime.image):
         return False
     return any(
@@ -319,7 +315,7 @@ def _llmd_uses_nvidia_gpu(plan: ResolvedRunPlan) -> bool:
     )
 
 
-def _llmd_model_label_value(plan: ResolvedRunPlan) -> str:
+def _llmd_model_label_value(plan: DeploymentSource) -> str:
     # Kubernetes label values must be DNS-like and cannot contain the raw model
     # identifier when it includes characters such as "/".
     return sanitize_name(plan.model.resolved_name(), max_length=63)
@@ -330,14 +326,14 @@ def _epp_pprof_rbac_name(release_name: str) -> str:
     return f"benchflow-epp-pprof-{suffix}"
 
 
-def _model_uri(plan: ResolvedRunPlan) -> str:
+def _model_uri(plan: DeploymentSource) -> str:
     storage = plan.deployment.model_storage
     return (
         f"pvc://{storage.pvc_name}/{model_storage_relative_path(storage, plan.model)}"
     )
 
 
-def _model_mount_path(plan: ResolvedRunPlan) -> str:
+def _model_mount_path(plan: DeploymentSource) -> str:
     storage = plan.deployment.model_storage
     return f"{storage.mount_path.rstrip('/')}/{model_storage_relative_path(storage, plan.model)}"
 
@@ -349,7 +345,7 @@ def _cuda_visible_devices(tp: int) -> str:
 
 
 def _recipe_modelserver_podmonitor_manifest(
-    plan: ResolvedRunPlan, guide_name: str
+    plan: DeploymentSource, guide_name: str
 ) -> dict[str, Any]:
     release_name = plan.deployment.release_name
     return {
@@ -382,7 +378,7 @@ def _recipe_modelserver_podmonitor_manifest(
 
 
 def render_storage_offloading_pvc(
-    plan: ResolvedRunPlan, config: dict[str, Any]
+    plan: DeploymentSource, config: dict[str, Any]
 ) -> dict:
     pvc_name = config["pvc_name"]
     spec: dict[str, Any] = {
@@ -409,7 +405,7 @@ def render_storage_offloading_pvc(
 
 def _apply_runtime_resources(
     container: dict[str, Any],
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     *,
     include_nvidia_gpu: bool = False,
 ) -> None:
@@ -455,7 +451,6 @@ def _openshift_range_start(raw: str) -> int | None:
     return resolved if resolved >= 0 else None
 
 
-@lru_cache(maxsize=32)
 def _openshift_namespace_annotations(namespace: str) -> dict[str, str]:
     kubectl_cmd = require_any_command("oc", "kubectl")
     payload = run_json_command(
@@ -471,8 +466,7 @@ def _openshift_namespace_annotations(namespace: str) -> dict[str, str]:
     }
 
 
-def _openshift_runtime_security_context(plan: ResolvedRunPlan) -> dict[str, Any]:
-    annotations = _openshift_namespace_annotations(plan.deployment.namespace)
+def _openshift_runtime_security_context(annotations: dict[str, str]) -> dict[str, Any]:
     if not annotations:
         return {}
 
@@ -497,20 +491,22 @@ def _openshift_runtime_security_context(plan: ResolvedRunPlan) -> dict[str, Any]
     return security_context
 
 
-def _is_openshift_namespace(plan: ResolvedRunPlan) -> bool:
+def _managed_hostpath_annotations(plan: DeploymentSource) -> dict[str, str]:
+    if not plan.deployment.runtime.host_paths:
+        return {}
     annotations = _openshift_namespace_annotations(plan.deployment.namespace)
-    return any(key.startswith("openshift.io/sa.scc.") for key in annotations)
+    if any(key.startswith("openshift.io/sa.scc.") for key in annotations):
+        return annotations
+    return {}
 
 
-def _uses_managed_hostpath_runtime(plan: ResolvedRunPlan) -> bool:
-    return bool(plan.deployment.runtime.host_paths) and _is_openshift_namespace(plan)
-
-
-def _validate_managed_hostpath_runtime(plan: ResolvedRunPlan, kubectl_cmd: str) -> None:
-    if not _uses_managed_hostpath_runtime(plan):
+def _validate_managed_hostpath_runtime(
+    plan: DeploymentSource, kubectl_cmd: str
+) -> None:
+    annotations = _managed_hostpath_annotations(plan)
+    if not annotations:
         return
 
-    annotations = _openshift_namespace_annotations(plan.deployment.namespace)
     required_annotations = (
         "openshift.io/sa.scc.uid-range",
         "openshift.io/sa.scc.supplemental-groups",
@@ -596,11 +592,11 @@ def _validate_managed_hostpath_runtime(plan: ResolvedRunPlan, kubectl_cmd: str) 
 
 
 def _apply_runtime_pod_customizations(
-    container: dict[str, Any], pod_spec: dict[str, Any], plan: ResolvedRunPlan
+    container: dict[str, Any], pod_spec: dict[str, Any], plan: DeploymentSource
 ) -> None:
     runtime = plan.deployment.runtime
-    managed_hostpath = _uses_managed_hostpath_runtime(plan)
-    if managed_hostpath:
+    annotations = _managed_hostpath_annotations(plan)
+    if annotations:
         pod_spec["serviceAccountName"] = _MANAGED_HOSTPATH_RUNTIME_SERVICE_ACCOUNT
         # The service account selects the SCC at admission time only. Neither vLLM
         # nor the runtime mount needs in-cluster API credentials.
@@ -608,8 +604,8 @@ def _apply_runtime_pod_customizations(
     elif runtime.service_account_name:
         pod_spec["serviceAccountName"] = runtime.service_account_name
     security_context = dict(pod_spec.get("securityContext") or {})
-    if managed_hostpath:
-        for key, value in _openshift_runtime_security_context(plan).items():
+    if annotations:
+        for key, value in _openshift_runtime_security_context(annotations).items():
             if key == "seLinuxOptions":
                 se_linux_options = dict(security_context.get(key) or {})
                 se_linux_options.setdefault("level", value["level"])
@@ -699,7 +695,7 @@ def _version_tuple(value: str) -> tuple[int, int, int] | None:
     return tuple(int(part) for part in match.groups())
 
 
-def _llmd_custom_epp_config_context(plan: ResolvedRunPlan) -> dict[str, Any]:
+def _llmd_custom_epp_config_context(plan: DeploymentSource) -> dict[str, Any]:
     runtime = plan.deployment.runtime
     storage_offloading = _storage_offloading_config(plan) or {}
     return {
@@ -729,7 +725,7 @@ def _llmd_custom_epp_config_context(plan: ResolvedRunPlan) -> dict[str, Any]:
     }
 
 
-def _render_llmd_custom_epp_config(plan: ResolvedRunPlan) -> str:
+def _render_llmd_custom_epp_config(plan: DeploymentSource) -> str:
     raw_config = plan.deployment.options.get("epp_config")
     if raw_config is None or str(raw_config).strip() == "":
         return ""
@@ -758,7 +754,7 @@ def _render_llmd_custom_epp_config(plan: ResolvedRunPlan) -> str:
     return rendered + "\n"
 
 
-def _llmd_epp_verbosity(plan: ResolvedRunPlan) -> int | None:
+def _llmd_epp_verbosity(plan: DeploymentSource) -> int | None:
     raw_value = plan.deployment.options.get("epp_verbosity")
     if raw_value is None or str(raw_value).strip() == "":
         return None
@@ -780,7 +776,7 @@ def _llmd_epp_verbosity(plan: ResolvedRunPlan) -> int | None:
     return verbosity
 
 
-def _llmd_epp_allow_experimental_plugins(plan: ResolvedRunPlan) -> bool:
+def _llmd_epp_allow_experimental_plugins(plan: DeploymentSource) -> bool:
     raw_value = plan.deployment.options.get("epp_allow_experimental_plugins")
     if raw_value is None:
         return False
@@ -793,7 +789,7 @@ def _llmd_epp_allow_experimental_plugins(plan: ResolvedRunPlan) -> bool:
 
 
 def _patch_scheduler_values(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     values_file: Path,
     *,
     render_service_name: str | None = None,
@@ -986,7 +982,7 @@ def _ensure_container_port(container: dict[str, Any], name: str, port: int) -> N
 
 
 def _patch_inference_sim_modelserver(
-    container: dict[str, Any], pod_spec: dict[str, Any], plan: ResolvedRunPlan
+    container: dict[str, Any], pod_spec: dict[str, Any], plan: DeploymentSource
 ) -> None:
     """Replace vLLM-specific overlay settings with the compatible simulator."""
     runtime = plan.deployment.runtime
@@ -1073,7 +1069,7 @@ def _apply_recipe_storage_offloading(
     kustomization: dict[str, Any],
     patch: dict[str, Any],
     container: dict[str, Any],
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     guide_name: str,
     config: dict[str, Any],
 ) -> None:
@@ -1146,7 +1142,9 @@ def _apply_recipe_storage_offloading(
     _append_kustomize_resource(kustomization, _STORAGE_OFFLOADING_SERVICE_FILE)
 
 
-def _patch_recipe_modelserver_overlay(plan: ResolvedRunPlan, overlay_dir: Path) -> None:
+def _patch_recipe_modelserver_overlay(
+    plan: DeploymentSource, overlay_dir: Path
+) -> None:
     guide_name = _llmd_recipe_guide_name(plan)
     kustomization_path = overlay_dir / "kustomization.yaml"
     patch_path = overlay_dir / "patch-vllm.yaml"
@@ -1395,7 +1393,7 @@ def _patch_recipe_modelserver_overlay(plan: ResolvedRunPlan, overlay_dir: Path) 
     patch_path.write_text(yaml.safe_dump(patch, sort_keys=False), encoding="utf-8")
 
 
-def _patch_recipe_gateway(plan: ResolvedRunPlan, gateway_dir: Path) -> None:
+def _patch_recipe_gateway(plan: DeploymentSource, gateway_dir: Path) -> None:
     gateway_name = _llmd_recipe_gateway_name(plan.deployment.release_name)
     release_labels = {
         "app.kubernetes.io/name": "benchflow",
@@ -1495,7 +1493,7 @@ def _merge_recipe_gateway_manifest(
     return merged
 
 
-def _patch_recipe_render_overlay(plan: ResolvedRunPlan, render_dir: Path) -> None:
+def _patch_recipe_render_overlay(plan: DeploymentSource, render_dir: Path) -> None:
     service_path = render_dir / "service.yaml"
     service = yaml.safe_load(service_path.read_text())
     service["spec"]["selector"][_BENCHFLOW_RELEASE_LABEL] = plan.deployment.release_name
@@ -1506,7 +1504,7 @@ def _patch_recipe_render_overlay(plan: ResolvedRunPlan, render_dir: Path) -> Non
     path.write_text(yaml.safe_dump(overlay, sort_keys=False))
 
 
-def render_epp_pprof_rbac(plan: ResolvedRunPlan) -> list[dict]:
+def render_epp_pprof_rbac(plan: DeploymentSource) -> list[dict]:
     if plan.metrics.epp_pprof is None:
         return []
     namespace = plan.deployment.namespace
@@ -1649,7 +1647,7 @@ class _Readiness:
         return self.epp[0] and self.model[0] and self.gateway and self.route
 
 
-def readiness(plan: ResolvedRunPlan, kubectl: str) -> _Readiness:
+def readiness(plan: DeploymentSource, kubectl: str) -> _Readiness:
     namespace, release = plan.deployment.namespace, plan.deployment.release_name
     standalone = plan.deployment.gateway == "standalone"
     model_selector = f"{_BENCHFLOW_RELEASE_LABEL}={release},{_BENCHFLOW_GUIDE_LABEL}={_llmd_recipe_guide_name(plan)}"
@@ -1664,7 +1662,7 @@ def readiness(plan: ResolvedRunPlan, kubectl: str) -> _Readiness:
     )
 
 
-def _verify_deployment(plan: ResolvedRunPlan, timeout_seconds: int) -> None:
+def _verify_deployment(plan: DeploymentSource, timeout_seconds: int) -> None:
     kubectl = require_any_command("oc", "kubectl")
     namespace, release = plan.deployment.namespace, plan.deployment.release_name
     gateway = plan.deployment.gateway
@@ -1689,7 +1687,7 @@ def _verify_deployment(plan: ResolvedRunPlan, timeout_seconds: int) -> None:
     raise CommandError(f"Timed out waiting for llm-d deployment {release}")
 
 
-def render_llmd(plan: ResolvedRunPlan, output: Path) -> list[dict]:
+def render_llmd(plan: DeploymentSource, output: Path) -> list[dict]:
     """Build the release from a patched router-chart guide without contacting Kubernetes."""
     from ..llmd_layout import validate_repo_ref
 
@@ -1699,7 +1697,7 @@ def render_llmd(plan: ResolvedRunPlan, output: Path) -> list[dict]:
         return _build_llmd(plan, output, Path(directory) / "llm-d")
 
 
-def _build_llmd(plan: ResolvedRunPlan, output: Path, checkout: Path) -> list[dict]:
+def _build_llmd(plan: DeploymentSource, output: Path, checkout: Path) -> list[dict]:
     revision = clone_repo(
         url=plan.deployment.repo_url,
         revision=plan.deployment.repo_ref,

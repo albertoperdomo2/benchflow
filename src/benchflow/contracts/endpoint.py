@@ -2,7 +2,27 @@
 
 from urllib.parse import urlsplit, urlunsplit
 
-from .models import ValidationError
+from .models import ResolvedRunPlan, ValidationError
+
+
+TARGET_SOURCE_TAG = "benchflow.target_source"
+
+
+def external_target(
+    source: str | None, *, deploy: bool | None, discovery: str | None
+) -> bool:
+    """Old static plans without a deploy stage do not establish ownership of an endpoint."""
+    if source in {"external", "deployment-ref"}:
+        return source == "external"
+    return deploy is False and discovery == "static"
+
+
+def plan_targets_external(plan: ResolvedRunPlan) -> bool:
+    return external_target(
+        plan.mlflow.tags.get(TARGET_SOURCE_TAG),
+        deploy=plan.stages.deploy,
+        discovery=plan.deployment.target.discovery,
+    )
 
 
 def endpoint_base_url(url: str) -> str:

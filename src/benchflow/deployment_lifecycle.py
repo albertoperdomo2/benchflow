@@ -16,11 +16,11 @@ import yaml
 
 from . import kueue
 from .cluster import CommandError, require_any_command, run_command, use_kubeconfig
-from .contracts import ExecutionContext, ResolvedRunPlan, ValidationError
-from .contracts.deployment import DeploymentRef
+from .contracts import ExecutionContext, ValidationError
+from .contracts.deployment import DeploymentRef, DeploymentSource
 from .kube import target_plan
 from .kube.namespaces import TARGET_REGISTRATION_NAME, TARGET_REGISTRATION_NAMESPACE
-from .loaders import load_run_plan_data
+from .loaders import load_deployment_source, load_run_plan_data
 from .contracts.models import sanitize_name
 from .node_exclusive import (
     NODE_EXCLUSIVE_NODE_LABEL,
@@ -171,7 +171,7 @@ def _verify_unmanaged(plan):
         raise ValidationError(
             f"This target is registered with Kueue as {data.get('target', '?')!r} in control namespace "
             f"{data.get('control', '?')!r}. Use an onboarded execution namespace on the control cluster. "
-            f"For platform commands select --cluster {data.get('target', '?')}. For deploy apply "
+            f"Select --cluster {data.get('target', '?')} for profile-based commands, "
             "set spec.target_cluster.kubeconfig_secret in the Experiment or pass its resolved RunPlan."
         )
     return False
@@ -199,11 +199,7 @@ def _registered(plan):
 
 def _standalone_workload(plan, owner, name, action):
     ns = plan.execution.namespace
-    count = (
-        kueue.requested_gpus(replace(plan, stages=replace(plan.stages, deploy=True)))
-        if action == "deploy"
-        else 0
-    )
+    count = kueue.deployment_gpus(plan.deployment) if action == "deploy" else 0
     labels = {
         "benchflow.io/coordination-namespace": plan.target_cluster.coordination_namespace,
         ACTION: action,
@@ -313,7 +309,7 @@ def _lookup(reference, namespace):
     return owner, actual
 
 
-def plan_for_reference(ref: Path | str, *, namespace=None) -> ResolvedRunPlan:
+def plan_for_reference(ref: Path | str, *, namespace=None) -> DeploymentSource:
     with _reference_context(ref):
         owner, state = _lookup(ref, namespace)
     plan = _owner_plan(owner, state)
@@ -321,7 +317,7 @@ def plan_for_reference(ref: Path | str, *, namespace=None) -> ResolvedRunPlan:
 
 
 def _owner_plan(owner, ref):
-    plan = load_run_plan_data(json.loads(owner["data"]["run-plan.json"]))
+    plan = load_deployment_source(json.loads(owner["data"]["run-plan.json"]))
     if ref.owner_kubeconfig:
         # A relocated snapshot can use the operator's current target context.
         # The immutable owner digest still has to match the snapshot.
@@ -379,7 +375,7 @@ def reserve_owner_nodes(namespace, workload):
     if not owner:
         raise CommandError("Deployment reservation owner disappeared")
     ref = _ref(owner)
-    plan = load_run_plan_data(json.loads(owner["data"]["run-plan.json"]))
+    plan = load_deployment_source(json.loads(owner["data"]["run-plan.json"]))
     if plan.deployment.runtime.placement.mode != "node-exclusive":
         return None
     with target_plan(plan, as_runner=True) as scoped:
@@ -560,7 +556,7 @@ def _apply_deployment(plan, *, reference: Path, execution_name: str):
             workload = kueue.reservation_workload_by_execution_name(
                 ref.namespace, execution_name
             )
-            if workload is None or not kueue._workload_is_admitted(workload):
+            if workload is None or not kueue.workload_can_start(workload):
                 raise ValidationError(
                     f"Execution {execution_name} has no admitted reservation"
                 )
@@ -947,7 +943,7 @@ def _platform_operation(plan, action, *, execution_name, timeout):
             reservation = kueue.reservation_workload_by_execution_name(
                 plan.execution.namespace, execution_name
             )
-            if not reservation or not kueue._workload_is_admitted(reservation):
+            if not reservation or not kueue.workload_can_start(reservation):
                 raise ValidationError(
                     f"Execution {execution_name} has no admitted reservation"
                 )
@@ -1077,7 +1073,7 @@ def recover_platform_operations(namespace, submit):
                 reservation,
                 data["action"],
             )
-        elif kueue._workload_is_admitted(workload):
+        elif kueue.workload_can_start(workload):
             submit((namespace, name), _finish_platform_operation, owner)
 
 
@@ -1110,6 +1106,6 @@ def reconcile_owner_workload(namespace, workload):
     if ref.execution and ref.phase != "Retained":
         run = _get("pipelinerun", ref.execution, namespace)
         if run is None or kueue._pipeline_run_finished(run):
-            plan = load_run_plan_data(json.loads(owner["data"]["run-plan.json"]))
+            plan = load_deployment_source(json.loads(owner["data"]["run-plan.json"]))
             return _finish_deployment(plan, owner, ref, as_runner=True)
     return True

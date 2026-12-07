@@ -189,7 +189,7 @@
     "plans": 1
   },
   "experiments/smoke/qwen3-06b-existing-endpoint-metrics-smoke.yaml": {
-    "children_sha256": "61f28d3bbbbfa1c71f88d1daaf40603e7fe2657eacd92d12daa2a876bddc03cc",
+    "children_sha256": "80f8334a11ced7daab43bcc145ab99b4695bdaab9ec67185640759556af03919",
     "plans": 1
   },
   "experiments/smoke/qwen3-06b-llm-d-inference-perf-smoke.yaml": {

@@ -66,7 +66,9 @@ Refresh registered targets
 Re-run registration once for each target managed by an earlier release. Supply
 its existing control namespace, target name and coordination namespace. This
 writes a target-side registration marker and grants read access to that one
-ConfigMap. Re-running the command for the same registration is safe.
+ConfigMap. It also refreshes the ClusterQueue so zero-GPU reservations,
+including exclusive platform teardown, pass the target admission check.
+Re-running the command for the same registration is safe.
 
 .. code-block:: bash
 

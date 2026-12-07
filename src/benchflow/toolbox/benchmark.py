@@ -7,7 +7,11 @@ from ..benchmark import BenchmarkRunFailed, run_benchmark
 from ..captures import Captures, Phase, enabled_captures
 from ..contracts import BenchmarkOutcome, ResolvedRunPlan, ValidationError
 from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark
-from ..contracts.endpoint import endpoint_base_url
+from ..contracts.endpoint import (
+    TARGET_SOURCE_TAG,
+    endpoint_base_url,
+    plan_targets_external,
+)
 from ..ui import detail, step
 from .run_bundle import now, record_step, start_benchmark
 
@@ -93,6 +97,27 @@ def run_plan_benchmark(
     from ..benchmarks.parameters import benchmark_parameters, benchmark_tags
     from ..bundle import load_bundle
 
+    tags = (
+        {"execution_name": execution_name, "mlflow.runName": execution_name}
+        if execution_name
+        else {}
+    )
+    if isinstance(plan, ResolvedRunPlan) and plan.benchmark.guidellm.replay:
+        from ..plans import validate_replay_target
+
+        validate_replay_target(plan)
+    elif (
+        isinstance(plan, ResolvedRunPlan)
+        and target_url
+        and not plan_targets_external(plan)
+    ):
+        target = plan.deployment.target
+        if target.discovery != "static" or endpoint_base_url(
+            target_url
+        ) != endpoint_base_url(target.base_url):
+            # An override can direct the load generator to a different server.
+            # The sealed release describes hardware only for its own endpoint.
+            tags[TARGET_SOURCE_TAG] = "external"
     if (
         isinstance(plan, EndpointBenchmark)
         and target_url
@@ -104,13 +129,8 @@ def run_plan_benchmark(
     root = Path(bundle).resolve()
     started = now()
     params = {}
-    tags = (
-        {"execution_name": execution_name, "mlflow.runName": execution_name}
-        if execution_name
-        else {}
-    )
     window = {"start": started}
-    start_benchmark(plan, root, started)
+    start_benchmark(plan, root, started, tags=tags)
     try:
         # Discovery needs the target API. Only resolve it inside the selected worker.
         def local(scoped):
@@ -120,7 +140,16 @@ def run_plan_benchmark(
             else:
                 from .platform import resolve_target_url
 
-                endpoint, _ = resolve_target_url(scoped, target_url=target_url)
+                if scoped.benchmark.guidellm.replay:
+                    endpoint, _ = resolve_target_url(scoped)
+                    if target_url and endpoint_base_url(
+                        target_url
+                    ) != endpoint_base_url(endpoint):
+                        raise ValidationError(
+                            "Fixed-GPU replay must measure the verified serving release's endpoint"
+                        )
+                else:
+                    endpoint, _ = resolve_target_url(scoped, target_url=target_url)
             params = benchmark_parameters(scoped, endpoint)
             return _execute_local(
                 scoped,

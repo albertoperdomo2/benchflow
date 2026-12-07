@@ -12,7 +12,13 @@ from .llmd_layout import validate_repo_ref
 from .platforms.options import platform_options
 from .config.schema import validate_experiment_fields
 from .config.profiles import documents, file_document, read_mapping
+from .contracts.deployment import (
+    DeploymentRequest,
+    DeploymentSource,
+    ServingInstrumentation,
+)
 from .contracts.models import (
+    NamespaceResources,
     resource_name,
     AiperfBenchmarkSpec,
     InferencePerfBenchmarkSpec,
@@ -1520,6 +1526,16 @@ def _epp_pprof_spec_from_dict(raw: object, field_name: str) -> EppPprofSpec | No
     )
 
 
+def load_serving_instrumentation(spec: dict, field: str) -> ServingInstrumentation:
+    """Read only the fields that change the serving workload."""
+    return ServingInstrumentation(
+        tracing=_tracing_spec_from_dict(spec.get("tracing"), f"{field}.tracing"),
+        epp_pprof=_epp_pprof_spec_from_dict(
+            spec.get("epp_pprof"), f"{field}.epp_pprof"
+        ),
+    )
+
+
 def load_metrics_profile(path: Path, *, raw: dict | None = None) -> MetricsProfile:
     raw = file_document(path) if raw is None else raw
     if raw.get("kind") != "MetricsProfile":
@@ -1527,7 +1543,7 @@ def load_metrics_profile(path: Path, *, raw: dict | None = None) -> MetricsProfi
 
     metadata = parse_metadata(raw)
     spec = raw.get("spec") or {}
-    tracing = _tracing_spec_from_dict(spec.get("tracing"), "spec.tracing")
+    instrumentation = load_serving_instrumentation(spec, "spec")
     profile_spec = MetricsProfileSpec(
         prometheus_url=str(spec.get("prometheus_url", "")),
         query_step=str(spec.get("query_step", "15s")),
@@ -1536,8 +1552,8 @@ def load_metrics_profile(path: Path, *, raw: dict | None = None) -> MetricsProfi
         queries={
             str(key): str(value) for key, value in (spec.get("queries") or {}).items()
         },
-        tracing=tracing,
-        epp_pprof=_epp_pprof_spec_from_dict(spec.get("epp_pprof"), "spec.epp_pprof"),
+        tracing=instrumentation.tracing,
+        epp_pprof=instrumentation.epp_pprof,
     )
     if not profile_spec.prometheus_url:
         raise ValidationError(f"{path} is missing spec.prometheus_url")
@@ -1550,25 +1566,9 @@ def load_metrics_profile(path: Path, *, raw: dict | None = None) -> MetricsProfi
     )
 
 
-def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
-    if raw.get("kind") != "RunPlan":
-        raise ValidationError("document is not a RunPlan")
-
-    metadata = parse_metadata(raw)
-    model = parse_model_spec(raw.get("model") or {})
-    model_names = normalize_model_names(model.name, "model.name")
-    if len(model_names) != 1:
-        raise ValidationError("RunPlan model.name must contain exactly one value")
-    model = model.__class__(name=model_names[0])
-
-    profiles_raw = raw.get("profiles") or {}
-    profiles = ProfileRefs(
-        deployment=str(_require(profiles_raw.get("deployment"), "profiles.deployment")),
-        benchmark=str(_require(profiles_raw.get("benchmark"), "profiles.benchmark")),
-        metrics=str(_require(profiles_raw.get("metrics"), "profiles.metrics")),
-    )
-
-    deployment_raw = raw.get("deployment") or {}
+def load_resolved_deployment(
+    deployment_raw: dict, *, model_name: str, coordination_namespace: str
+) -> ResolvedDeployment:
     target_raw = deployment_raw.get("target") or {}
     deployment = ResolvedDeployment(
         platform=_platform_id(
@@ -1613,11 +1613,89 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
 
     from .lmcache import configure_lmcache
 
-    deployment = configure_lmcache(
+    return configure_lmcache(
         deployment,
+        model_name=model_name,
+        namespace=coordination_namespace or deployment.namespace,
+    )
+
+
+def load_deployment_source(raw: dict[str, Any]) -> DeploymentSource:
+    """Recover a sealed deployment owner or target probe, including older RunPlans."""
+    if raw.get("kind") == "RunPlan":
+        return load_run_plan_data(raw)
+    if raw.get("kind") != "DeploymentRequest":
+        raise ValidationError("Expected a DeploymentRequest or RunPlan")
+    model = parse_model_spec(raw.get("model") or {})
+    model.name = model.resolved_name()
+    target = _target_cluster_from_dict(raw.get("target_cluster"))
+    deployment = load_resolved_deployment(
+        raw.get("deployment") or {},
         model_name=model.name,
-        namespace=(raw.get("target_cluster") or {}).get("coordination_namespace")
-        or deployment.namespace,
+        coordination_namespace=target.coordination_namespace,
+    )
+    if deployment.platform == "llm-d":
+        validate_repo_ref(deployment.repo_ref)
+    instrumentation = raw.get("instrumentation") or {}
+    request = DeploymentRequest(
+        metadata=parse_metadata(raw),
+        deployment_profile=str(
+            _require(raw.get("deployment_profile"), "deployment_profile")
+        ),
+        metrics_profile=raw.get("metrics_profile") or None,
+        model=model,
+        deployment=deployment,
+        execution=ExecutionSpec.from_dict(raw.get("execution")),
+        target_cluster=target,
+        instrumentation=load_serving_instrumentation(
+            instrumentation, "instrumentation"
+        ),
+        service_account=resource_name(
+            raw.get("service_account", "benchflow-runner"), "service_account"
+        ),
+        ttl_seconds_after_finished=_retention_seconds(
+            raw.get("ttl_seconds_after_finished", 3600)
+        ),
+        resources=NamespaceResources.from_dict(raw.get("resources")),
+    )
+    from .plans import validate_serving_instrumentation
+    from .platforms.options import validate_features
+
+    validate_serving_instrumentation(deployment, request.instrumentation)
+    return validate_features(request)
+
+
+def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
+    if raw.get("kind") != "RunPlan":
+        raise ValidationError("document is not a RunPlan")
+
+    metadata = parse_metadata(raw)
+    model = parse_model_spec(raw.get("model") or {})
+    model_names = normalize_model_names(model.name, "model.name")
+    if len(model_names) != 1:
+        raise ValidationError("RunPlan model.name must contain exactly one value")
+    model = model.__class__(name=model_names[0])
+
+    profiles_raw = raw.get("profiles") or {}
+    stages = StageSpec.from_dict(raw.get("stages"))
+    # A benchmark on an existing DeploymentRef may have no collection profile.
+    measurement_only = stages.benchmark and not any(
+        (stages.download, stages.deploy, stages.collect, stages.cleanup)
+    )
+    profiles = ProfileRefs(
+        deployment=str(_require(profiles_raw.get("deployment"), "profiles.deployment")),
+        benchmark=str(_require(profiles_raw.get("benchmark"), "profiles.benchmark")),
+        metrics=""
+        if measurement_only and profiles_raw.get("metrics") == ""
+        else str(_require(profiles_raw.get("metrics"), "profiles.metrics")),
+    )
+
+    deployment = load_resolved_deployment(
+        raw.get("deployment") or {},
+        model_name=model.name,
+        coordination_namespace=(raw.get("target_cluster") or {}).get(
+            "coordination_namespace", ""
+        ),
     )
     benchmark_raw = raw.get("benchmark") or {}
     benchmark = _resolved_benchmark_profile_spec_from_dict(benchmark_raw)
@@ -1625,7 +1703,9 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
     metrics_raw = raw.get("metrics") or {}
     metrics = MetricsProfileSpec(
         prometheus_url=str(
-            _require(metrics_raw.get("prometheus_url"), "metrics.prometheus_url")
+            ""
+            if measurement_only and metrics_raw.get("prometheus_url") == ""
+            else _require(metrics_raw.get("prometheus_url"), "metrics.prometheus_url")
         ),
         query_step=str(metrics_raw.get("query_step", "15s")),
         query_timeout=str(metrics_raw.get("query_timeout", "30s")),
@@ -1639,8 +1719,6 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
             metrics_raw.get("epp_pprof"), "metrics.epp_pprof"
         ),
     )
-
-    from .contracts.models import NamespaceResources
 
     plan = ResolvedRunPlan(
         resources=NamespaceResources.from_dict(raw.get("resources")),
@@ -1661,7 +1739,7 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
         deployment=deployment,
         benchmark=benchmark,
         metrics=metrics,
-        stages=StageSpec.from_dict(raw.get("stages")),
+        stages=stages,
         mlflow=MlflowSpec.from_dict(raw.get("mlflow")),
         service_account=resource_name(
             raw.get("service_account", "benchflow-runner"), "service_account"
@@ -1674,8 +1752,11 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
     if plan.deployment.platform == "llm-d":
         validate_repo_ref(plan.deployment.repo_ref)
 
+    from .plans import validate_replay_target
     from .platforms.options import validate_features
 
+    if plan.stages.benchmark:
+        validate_replay_target(plan)
     return validate_features(plan)
 
 

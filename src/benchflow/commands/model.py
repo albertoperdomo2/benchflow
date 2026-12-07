@@ -1,11 +1,33 @@
+import json
 from pathlib import Path
 
 import click
 
-from ..contracts import ExecutionContext
+from ..config.deployment import request_for_deployment
+from ..contracts import ExecutionContext, ValidationError
+from ..contracts.deployment import DeploymentSource
+from ..loaders import load_deployment_source
 from ..kube.executors import probe_endpoint
 from ..toolbox.model import download_cached_model, download_local_model
 from .inputs import plan_source_options, single_plan
+
+
+def _worker_source(
+    source: Path | None, run_plan_json: str | None, profiles_dir: Path | None
+) -> DeploymentSource:
+    if run_plan_json is not None:
+        if source:
+            raise ValidationError("Choose either an input file or --run-plan-json")
+        try:
+            raw = json.loads(run_plan_json)
+        except ValueError as exc:
+            raise ValidationError(f"Invalid deployment source JSON: {exc}") from exc
+        if isinstance(raw, list) and len(raw) == 1:
+            raw = raw[0]
+        if not isinstance(raw, dict):
+            raise ValidationError("Expected one deployment source")
+        return load_deployment_source(raw)
+    return single_plan(source, profiles_dir=profiles_dir, configure=True)
 
 
 @click.group("model")
@@ -15,7 +37,17 @@ def model_group():
 
 @model_group.command("download")
 @plan_source_options
-@click.option("--model", help="Hugging Face model ID to download to local storage.")
+@click.option("--model", help="Hugging Face model ID to download.")
+@click.option(
+    "--deployment-profile", help="Use this deployment profile's target storage claim."
+)
+@click.option("--namespace", help="Execution namespace for the selected target.")
+@click.option("--cluster", help="Target registered in the execution namespace.")
+@click.option(
+    "--target-kubeconfig",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Connect directly to this target through its kubeconfig.",
+)
 @click.option(
     "--models-storage-path",
     type=click.Path(path_type=Path, file_okay=False),
@@ -32,19 +64,40 @@ def download_command(
     run_plan_json,
     profiles_dir,
     model,
+    deployment_profile,
+    namespace,
+    cluster,
+    target_kubeconfig,
     models_storage_path,
     skip_if_exists,
     bundle,
 ):
-    """Populate a model cache from a model ID or an experiment's storage settings."""
-    if model is not None:
+    """Download weights to a local cache or a deployment's target storage claim."""
+    if deployment_profile:
+        if source or run_plan_json is not None or models_storage_path is not None:
+            raise click.UsageError(
+                "Use --deployment-profile with --model and target storage. An input file or --models-storage-path selects a different source."
+            )
+        plan = request_for_deployment(
+            deployment_profile,
+            model=model,
+            profiles_dir=profiles_dir,
+            namespace=namespace,
+            cluster=cluster,
+            target_kubeconfig=target_kubeconfig,
+        )
+    elif namespace or cluster or target_kubeconfig:
+        raise click.UsageError(
+            "Target selection requires --deployment-profile and --model."
+        )
+    elif model is not None:
         if source or run_plan_json is not None or profiles_dir or bundle:
             raise click.UsageError(
                 "Choose either --model with local storage or an Experiment/RunPlan."
             )
         if models_storage_path is None:
             raise click.UsageError(
-                "Downloading a local --model requires --models-storage-path."
+                "Use --models-storage-path for a local model cache or --deployment-profile for target storage."
             )
         click.echo(
             download_local_model(
@@ -54,9 +107,8 @@ def download_command(
             )
         )
         return
-    plan = single_plan(
-        source, run_plan_json=run_plan_json, profiles_dir=profiles_dir, configure=True
-    )
+    else:
+        plan = _worker_source(source, run_plan_json, profiles_dir)
     click.echo(
         download_cached_model(
             plan,
@@ -72,9 +124,7 @@ def download_command(
 @click.option("--timeout-seconds", type=click.IntRange(min=1), default=900)
 @click.option("--retry-interval", type=click.IntRange(min=1), default=10)
 def probe_command(source, run_plan_json, profiles_dir, timeout_seconds, retry_interval):
-    plan = single_plan(
-        source, run_plan_json=run_plan_json, profiles_dir=profiles_dir, configure=True
-    )
+    plan = _worker_source(source, run_plan_json, profiles_dir)
     click.echo(
         probe_endpoint(
             plan, timeout_seconds=timeout_seconds, retry_interval=retry_interval

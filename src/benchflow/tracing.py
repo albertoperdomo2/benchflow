@@ -14,6 +14,7 @@ import yaml
 
 from .assets import render_yaml_documents
 from .cluster import run_command
+from .contracts.deployment import DeploymentRequest
 from .contracts.models import ResolvedRunPlan, TracingSpec
 from .ui import detail, step, warning
 
@@ -83,6 +84,11 @@ def tracing_service_name(plan: ResolvedRunPlan, role: str) -> str:
 def tracing_environment(plan: ResolvedRunPlan, role: str) -> dict[str, str]:
     if tracing_spec(plan).scope == "epp" and role != "epp":
         return {}
+    experiment_attribute = (
+        ""
+        if isinstance(plan, DeploymentRequest)
+        else f"benchflow.experiment={plan.metadata.name},"
+    )
     return {
         "OTEL_SERVICE_NAME": tracing_service_name(plan, role),
         "OTEL_EXPORTER_OTLP_ENDPOINT": otlp_endpoint(plan),
@@ -91,7 +97,7 @@ def tracing_environment(plan: ResolvedRunPlan, role: str) -> dict[str, str]:
         "OTEL_TRACES_SAMPLER_ARG": str(tracing_spec(plan).sample_ratio),
         "OTEL_RESOURCE_ATTRIBUTES": (
             f"benchflow.release={plan.deployment.release_name},"
-            f"benchflow.experiment={plan.metadata.name},"
+            f"{experiment_attribute}"
             f"benchflow.model={plan.model.resource_name},"
             f"benchflow.component.role={role}"
         ),

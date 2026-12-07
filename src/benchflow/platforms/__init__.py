@@ -1,6 +1,9 @@
 """Platform-specific rendering and readiness for an owned deployment."""
 
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 from pathlib import Path
 import json
 
@@ -16,8 +19,13 @@ from ..features.collection import (
     TorchProfiles,
     Traces,
 )
-from ..contracts import ResolvedRunPlan, ValidationError
+from ..contracts import ValidationError
+from ..contracts.deployment import DeploymentSource
 from ..renderers.deployment import render_runtime_pvc_manifests
+
+
+if TYPE_CHECKING:
+    from .request import PlatformRequest
 
 
 def _workload_status(plan, kind, name):
@@ -49,7 +57,7 @@ class Platform(ABC):
         Traces(),
     )
 
-    def setup_key(self, plan: ResolvedRunPlan) -> str:
+    def setup_key(self, plan: DeploymentSource | PlatformRequest) -> str:
         return f"{plan.deployment.platform}:{plan.deployment.mode}"
 
     def setup(
@@ -66,7 +74,7 @@ class Platform(ABC):
     def reset(self, plan, state, *, workspace_dir=None) -> None:
         """Remove the shared prerequisites installed by this platform."""
 
-    def render_needs_target(self, plan: ResolvedRunPlan) -> bool:
+    def render_needs_target(self, plan: DeploymentSource) -> bool:
         return False
 
     def extra_manifest_scopes(self, plan):
@@ -82,27 +90,27 @@ class Platform(ABC):
         return evidence
 
     @abstractmethod
-    def documents(self, plan: ResolvedRunPlan, output: Path) -> list[dict]: ...
+    def documents(self, plan: DeploymentSource, output: Path) -> list[dict]: ...
 
     @abstractmethod
-    def wait_ready(self, plan: ResolvedRunPlan, timeout: int) -> None: ...
+    def wait_ready(self, plan: DeploymentSource, timeout: int) -> None: ...
 
     @abstractmethod
-    def is_serving(self, plan: ResolvedRunPlan) -> bool:
+    def is_serving(self, plan: DeploymentSource) -> bool:
         """Read current serving readiness once. API failures must propagate."""
 
-    def after_create(self, plan: ResolvedRunPlan, resource: dict) -> None:
+    def after_create(self, plan: DeploymentSource, resource: dict) -> None:
         """Wait for a prerequisite before creating further resources."""
 
-    def prepare_apply(self, plan: ResolvedRunPlan) -> None:
+    def prepare_apply(self, plan: DeploymentSource) -> None:
         from ..lmcache import require_lmcache
 
         require_lmcache(plan, require_any_command("oc", "kubectl"))
 
-    def prepare_delete(self, plan: ResolvedRunPlan) -> None:
+    def prepare_delete(self, plan: DeploymentSource) -> None:
         """Clean configured node-local storage while the workload is still available."""
 
-    def render(self, plan: ResolvedRunPlan, output: Path) -> list[dict]:
+    def render(self, plan: DeploymentSource, output: Path) -> list[dict]:
         output.mkdir(parents=True, exist_ok=True)
         docs = self.documents(plan, output)
         for doc in docs:
@@ -146,9 +154,8 @@ class LlmdPlatform(Platform):
         teardown_llmd(plan, state, workspace_dir=workspace_dir)
 
     def render_needs_target(self, plan):
-        from ..deploy.llmd import _uses_managed_hostpath_runtime
-
-        return _uses_managed_hostpath_runtime(plan)
+        # OpenShift assigns hostPath pods SCC ranges on the selected target.
+        return bool(plan.deployment.runtime.host_paths)
 
     def extra_manifest_scopes(self, plan):
         from ..serving_diagnostics import (
@@ -381,7 +388,7 @@ class VllmPlatform(Platform):
 _PLATFORMS = {"llm-d": LlmdPlatform(), "rhoai": RhoaiPlatform(), "vllm": VllmPlatform()}
 
 
-def platform_for(plan: ResolvedRunPlan) -> Platform:
+def platform_for(plan: DeploymentSource | PlatformRequest) -> Platform:
     return named_platform(plan.deployment.platform)
 
 

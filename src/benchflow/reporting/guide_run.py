@@ -14,6 +14,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from ..gpu_resources import reported_gpu_count
+from ..contracts.endpoint import TARGET_SOURCE_TAG
 from ..benchmarks.readers import GUIDELLM_READER
 from ..contracts import ValidationError
 from ..plotting import REPORT_COLOR_PALETTE
@@ -557,6 +558,11 @@ def _load_report_metadata(
         payload = _load_json(paths.metadata_json)
         if isinstance(payload, dict):
             metadata = payload
+    if manifest and manifest.tags.get(TARGET_SOURCE_TAG) == "external":
+        # A legacy metadata.json can describe the selected profile, while the
+        # manifest records the hardware actually known about the endpoint.
+        for key in ("replicas", "tp", "gpu_count", "accelerator", "runtime_args"):
+            metadata.pop(key, None)
 
     args = benchmark["args"]
     scenario = benchmark["scenario"]

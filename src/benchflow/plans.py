@@ -4,6 +4,8 @@ from copy import deepcopy
 from dataclasses import replace
 import hashlib
 
+from .contracts.deployment import DeploymentSource, ServingInstrumentation
+from .contracts.endpoint import TARGET_SOURCE_TAG, plan_targets_external
 from .loaders import ProfileCatalog
 from .llmd_layout import (
     recipe_gateway_name as _llmd_recipe_gateway_name,
@@ -11,7 +13,12 @@ from .llmd_layout import (
     validate_repo_ref,
 )
 from .contracts.models import (
+    BenchmarkProfile,
+    DeploymentProfile,
+    DeploymentProfileSpec,
     Experiment,
+    ExperimentTargetSpec,
+    MetricsProfileSpec,
     MlflowSpec,
     OverrideBenchmarkSpec,
     OverrideImagesSpec,
@@ -21,6 +28,7 @@ from .contracts.models import (
     OverrideScaleSpec,
     OverrideSpec,
     ProfileRefs,
+    ProfilingSpec,
     ResolvedDeployment,
     ResolvedRunPlan,
     RuntimeResourcesSpec,
@@ -185,12 +193,6 @@ def _validate_profiling_support(
         )
 
 
-def _validate_existing_target_support(experiment: Experiment) -> None:
-    if not experiment.spec.target.enabled():
-        return
-    return
-
-
 def _resolved_stage_spec(
     experiment: Experiment, *, inference_sim: bool = False
 ) -> StageSpec:
@@ -310,12 +312,16 @@ def _release_name_for(experiment: Experiment) -> str:
 
 
 def deployment_target(
-    plan: ResolvedRunPlan, *, namespace: str, release_name: str
+    plan: DeploymentSource, *, namespace: str, release_name: str
 ) -> TargetSpec:
     """Rebuild generated target fields when a deployment's name or namespace changes."""
     deployment = plan.deployment
     target = deployment.target
-    if target.discovery == "static" and not plan.stages.deploy:
+    if (
+        target.discovery == "static"
+        and isinstance(plan, ResolvedRunPlan)
+        and not plan.stages.deploy
+    ):
         return target  # An existing endpoint has its own identity.
 
     def generated(release, ns):
@@ -332,15 +338,10 @@ def deployment_target(
 
     previous = generated(deployment.release_name, deployment.namespace)
     current = generated(release_name, namespace)
-    generated_urls = {previous.base_url}
-    if deployment.platform == "llm-d" and deployment.gateway == "standalone":
-        generated_urls.add(
-            f"http://gaie-{deployment.release_name}-epp.{deployment.namespace}.svc.cluster.local:80"
-        )
     return replace(
         target,
         base_url=current.base_url
-        if target.base_url in generated_urls
+        if target.base_url in _release_service_urls(deployment, previous)
         else target.base_url,
         resource_name=current.resource_name
         if target.resource_name == previous.resource_name
@@ -349,6 +350,50 @@ def deployment_target(
         if target.metrics_release_name == deployment.release_name
         else target.metrics_release_name,
     )
+
+
+def _release_service_urls(
+    deployment: ResolvedDeployment, generated: TargetSpec
+) -> set[str]:
+    urls = {generated.base_url}
+    if deployment.platform == "llm-d" and deployment.gateway == "standalone":
+        urls.add(
+            f"http://gaie-{deployment.release_name}-epp.{deployment.namespace}.svc.cluster.local:80"
+        )
+    return urls
+
+
+def _targets_serving_release(deployment: ResolvedDeployment) -> bool:
+    target = deployment.target
+    expected = _target_for(
+        deployment.platform,
+        deployment.mode,
+        deployment.release_name,
+        deployment.namespace,
+        deployment.gateway,
+        target.path,
+        deployment.repo_ref,
+        target.endpoint_scope,
+    )
+    release_url = target.base_url.rstrip("/") in _release_service_urls(
+        deployment, expected
+    )
+    return (
+        release_url
+        and replace(target, base_url=expected.base_url, metrics_release_name="")
+        == expected
+    )
+
+
+def validate_replay_target(plan: ResolvedRunPlan) -> None:
+    """Keep the endpoint measured by replay tied to the release checked on the GPU node."""
+    if plan.benchmark.guidellm.replay and (
+        plan_targets_external(plan) or not _targets_serving_release(plan.deployment)
+    ):
+        raise ValidationError(
+            "Fixed-GPU replay requires the endpoint of the serving release whose physical GPUs "
+            "are verified. Use its deployment reference or a RunPlan that deploys the model."
+        )
 
 
 def _rename_created_claims(plan, rename):
@@ -480,10 +525,10 @@ def scope_matrix_child_release(
 
 
 def scope_execution_release(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource,
     *,
     execution_name: str,
-) -> ResolvedRunPlan:
+) -> DeploymentSource:
     """Give one submitted execution its own target-cluster release.
 
     The execution name is concrete by submission time, unlike the RunPlan's
@@ -675,6 +720,94 @@ def _resolve_vllm_args(
     return resolved_args
 
 
+def benchmark_for_release(
+    source: DeploymentSource, profile: BenchmarkProfile | None
+) -> ResolvedRunPlan:
+    """Measure an existing release with its sealed serving configuration."""
+    if profile is None:
+        if isinstance(source, ResolvedRunPlan):
+            return source
+        raise ValidationError(
+            "This release was deployed independently. Supply --benchmark-profile to select its workload."
+        )
+
+    required = profile.spec.requirements.min_max_model_len
+    _, configured = _strip_max_model_len(
+        source.deployment.runtime.vllm_args,
+        field_name="deployment runtime max-model-len",
+    )
+    if required and configured is not None and required > configured:
+        raise ValidationError(
+            f"Benchmark profile {profile.metadata.name} requires max-model-len of at least {required}; "
+            f"the deployed server was configured for {configured}"
+        )
+    _validate_benchmark_env(profile.spec.env)
+    stages = StageSpec(
+        download=False, deploy=False, benchmark=True, collect=False, cleanup=False
+    )
+    if isinstance(source, ResolvedRunPlan):
+        plan = replace(
+            source,
+            stages=stages,
+            benchmark=profile.spec,
+            profiles=replace(source.profiles, benchmark=profile.metadata.name),
+            mlflow=replace(
+                source.mlflow,
+                tags={**source.mlflow.tags, "benchmark_profile": profile.metadata.name},
+            ),
+        )
+    else:
+        tags = {
+            "deployment_type": f"{source.deployment.platform}-{source.deployment.mode}",
+            "deployment_profile": source.deployment_profile,
+            "benchmark_profile": profile.metadata.name,
+        }
+        if source.metrics_profile:
+            tags["metrics_profile"] = source.metrics_profile
+        if is_inference_sim_image(source.deployment.runtime.image):
+            tags.update(runtime_kind="inference-sim", accelerator="SIMULATED")
+        plan = ResolvedRunPlan(
+            api_version="benchflow.io/v1alpha1",
+            kind="RunPlan",
+            metadata=source.metadata,
+            profiles=ProfileRefs(
+                source.deployment_profile,
+                profile.metadata.name,
+                source.metrics_profile or "",
+            ),
+            execution=source.execution,
+            target_cluster=source.target_cluster,
+            model=source.model,
+            deployment=source.deployment,
+            benchmark=profile.spec,
+            metrics=MetricsProfileSpec(
+                prometheus_url="",
+                query_step="15s",
+                query_timeout="30s",
+                tracing=source.metrics.tracing,
+                epp_pprof=source.metrics.epp_pprof,
+            ),
+            stages=stages,
+            mlflow=MlflowSpec(tags=tags),
+            service_account=source.service_account,
+            ttl_seconds_after_finished=source.ttl_seconds_after_finished,
+            resources=source.resources,
+        )
+    from .profiling.nsys import validate as validate_nsys
+
+    plan.mlflow = replace(
+        plan.mlflow,
+        tags={
+            **plan.mlflow.tags,
+            TARGET_SOURCE_TAG: "deployment-ref"
+            if _targets_serving_release(plan.deployment)
+            else "external",
+        },
+    )
+    validate_nsys(plan)
+    return plan
+
+
 def _scalar_model_override(value, fallback):
     return deepcopy(value) if value is not None else deepcopy(fallback)
 
@@ -820,53 +953,27 @@ def _resolve_runtime_resources(
     )
 
 
-def resolve_run_plan(
-    experiment: Experiment, catalog: ProfileCatalog
-) -> ResolvedRunPlan:
-    _validate_existing_target_support(experiment)
-    deployment_profile_names = normalize_profile_refs(
-        experiment.spec.deployment_profile, "spec.deployment_profile"
-    )
-    benchmark_profile_names = normalize_profile_refs(
-        experiment.spec.benchmark_profile, "spec.benchmark_profile"
-    )
-    metrics_profile_names = normalize_profile_refs(
-        experiment.spec.metrics_profile, "spec.metrics_profile"
-    )
-
-    if len(deployment_profile_names) != 1:
-        raise ValidationError(
-            "resolve_run_plan requires exactly one deployment profile"
-        )
-    if len(benchmark_profile_names) != 1:
-        raise ValidationError("resolve_run_plan requires exactly one benchmark profile")
-    if len(metrics_profile_names) != 1:
-        raise ValidationError("resolve_run_plan requires exactly one metrics profile")
-
-    deployment_profile = catalog.require_deployment(deployment_profile_names[0])
-    benchmark_profile = catalog.require_benchmark(benchmark_profile_names[0])
-    metrics_profile = catalog.require_metrics(metrics_profile_names[0])
-    if (
-        metrics_profile.spec.epp_pprof is not None
-        and deployment_profile.spec.platform != "llm-d"
-    ):
+def validate_serving_instrumentation(
+    deployment: DeploymentProfileSpec | ResolvedDeployment,
+    metrics: ServingInstrumentation | MetricsProfileSpec,
+    *,
+    existing_target: bool = False,
+) -> None:
+    if metrics.epp_pprof is not None and deployment.platform != "llm-d":
         raise ValidationError(
             "metrics profile epp_pprof is currently supported only for llm-d deployments"
         )
-    if metrics_profile.spec.epp_pprof is not None and experiment.spec.target.enabled():
+    if metrics.epp_pprof is not None and existing_target:
         raise ValidationError(
             "metrics profile epp_pprof requires a BenchFlow-managed llm-d deployment"
         )
-    if metrics_profile.spec.tracing.scope == "epp":
-        if (
-            deployment_profile.spec.platform != "llm-d"
-            or experiment.spec.target.enabled()
-        ):
+    if metrics.tracing.scope == "epp":
+        if deployment.platform != "llm-d" or existing_target:
             raise ValidationError(
                 "EPP-only tracing scope requires a BenchFlow-managed llm-d deployment"
             )
-    if metrics_profile.spec.tracing.enabled():
-        tracing_platform = deployment_profile.spec.platform
+    if metrics.tracing.enabled():
+        tracing_platform = deployment.platform
         if tracing_platform not in {"llm-d", "rhoai"}:
             raise ValidationError(
                 "metrics profile tracing is currently supported only for llm-d "
@@ -874,39 +981,44 @@ def resolve_run_plan(
             )
         if tracing_platform == "rhoai":
             tracing_provider = str(
-                deployment_profile.spec.options.get("tracing_provider") or ""
+                deployment.options.get("tracing_provider") or ""
             ).strip()
-            epp_config = str(
-                deployment_profile.spec.options.get("epp_config") or ""
-            ).strip()
+            epp_config = str(deployment.options.get("epp_config") or "").strip()
             if (
-                deployment_profile.spec.mode != "distributed-default"
+                deployment.mode != "distributed-default"
                 or tracing_provider != "explicit-epp"
                 or not epp_config
-                or str(deployment_profile.spec.platform_version).strip()
-                != "RHOAI-3.5.0"
+                or str(deployment.platform_version).strip() != "RHOAI-3.5.0"
             ):
                 raise ValidationError(
                     "RHOAI tracing is currently supported only by deployment "
                     "profile rhoai-distributed-default-tracing"
                 )
-    if metrics_profile.spec.tracing.enabled() and experiment.spec.target.enabled():
+    if metrics.tracing.enabled() and existing_target:
         raise ValidationError(
             "metrics profile tracing requires a BenchFlow-managed deployment; an "
             "existing target URL cannot be instrumented automatically"
         )
-    model_names = normalize_model_names(experiment.spec.model.name, "spec.model.name")
-    if len(model_names) != 1:
-        raise ValidationError("resolve_run_plan requires exactly one model name")
-    model_name = model_names[0]
 
-    release_name = _release_name_for(experiment)
-    namespace = deployment_profile.spec.namespace or experiment.spec.namespace
-    overrides = _merge_model_override(
-        experiment.spec.overrides,
-        experiment.spec.model_overrides.get(model_name),
-    )
 
+def resolve_deployment(
+    deployment_profile: DeploymentProfile,
+    *,
+    model_name: str,
+    release_name: str,
+    namespace: str,
+    coordination_namespace: str,
+    overrides: OverrideSpec | None = None,
+    target_override: ExperimentTargetSpec | None = None,
+    profiling: ProfilingSpec | None = None,
+    min_max_model_len: int | None = None,
+    explicit_namespace: bool = False,
+) -> ResolvedDeployment:
+    """Resolve the same serving configuration for an experiment or an independent release."""
+    overrides = overrides or OverrideSpec()
+    target_override = target_override or ExperimentTargetSpec()
+    profiling = profiling or ProfilingSpec()
+    namespace = deployment_profile.spec.namespace or namespace
     runtime_image_override = _scalar_override(
         overrides.images.runtime, "spec.overrides.images.runtime"
     )
@@ -942,7 +1054,7 @@ def resolve_run_plan(
                 ),
                 *overrides.runtime.vllm_extra_args,
             ],
-            benchmark_min_max_model_len=benchmark_profile.spec.requirements.min_max_model_len,
+            benchmark_min_max_model_len=min_max_model_len,
         ),
         env={
             **deployment_profile.spec.runtime.env,
@@ -1064,8 +1176,8 @@ def resolve_run_plan(
     _validate_runtime_volume_mounts(runtime)
     _validate_profiling_support(
         platform=deployment_profile.spec.platform,
-        profiling_enabled=experiment.spec.execution.profiling.enabled,
-        backend=experiment.spec.execution.profiling.backend,
+        profiling_enabled=profiling.enabled,
+        backend=profiling.backend,
     )
 
     repo_ref = deployment_profile.spec.repo_ref
@@ -1105,6 +1217,114 @@ def resolve_run_plan(
         and overrides.rhoai.enable_auth is not None
     ):
         options["enable_auth"] = overrides.rhoai.enable_auth
+
+    target = (
+        TargetSpec(
+            discovery="static",
+            base_url=target_override.base_url.rstrip("/"),
+            path=target_override.path,
+            metrics_release_name=target_override.metrics_release_name,
+            endpoint_scope=target_override.endpoint_scope or "external",
+        )
+        if target_override.enabled()
+        else _target_for(
+            platform=deployment_profile.spec.platform,
+            mode=deployment_profile.spec.mode,
+            release_name=release_name,
+            namespace=namespace,
+            gateway=deployment_profile.spec.gateway,
+            path=deployment_profile.spec.endpoint_path,
+            repo_ref=repo_ref,
+            endpoint_scope=(
+                target_override.endpoint_scope or deployment_profile.spec.endpoint_scope
+            ),
+        )
+    )
+
+    deployment = ResolvedDeployment(
+        _namespace_explicit=explicit_namespace
+        or bool(deployment_profile.spec.namespace),
+        platform=deployment_profile.spec.platform,
+        mode=deployment_profile.spec.mode,
+        namespace=namespace,
+        release_name=release_name,
+        runtime=runtime,
+        model_storage=deployment_profile.spec.model_storage,
+        repo_url=deployment_profile.spec.repo_url,
+        repo_ref=repo_ref,
+        platform_version=platform_version,
+        platform_channel=deployment_profile.spec.platform_channel,
+        gateway=deployment_profile.spec.gateway,
+        scheduler_profile=deployment_profile.spec.scheduler_profile,
+        scheduler_image=scheduler_image,
+        options=options,
+        target=target,
+    )
+
+    from .lmcache import configure_lmcache
+
+    deployment = configure_lmcache(
+        deployment,
+        model_name=model_name,
+        namespace=coordination_namespace,
+    )
+    return deployment
+
+
+def resolve_run_plan(
+    experiment: Experiment, catalog: ProfileCatalog
+) -> ResolvedRunPlan:
+    deployment_profile_names = normalize_profile_refs(
+        experiment.spec.deployment_profile, "spec.deployment_profile"
+    )
+    benchmark_profile_names = normalize_profile_refs(
+        experiment.spec.benchmark_profile, "spec.benchmark_profile"
+    )
+    metrics_profile_names = normalize_profile_refs(
+        experiment.spec.metrics_profile, "spec.metrics_profile"
+    )
+
+    if len(deployment_profile_names) != 1:
+        raise ValidationError(
+            "resolve_run_plan requires exactly one deployment profile"
+        )
+    if len(benchmark_profile_names) != 1:
+        raise ValidationError("resolve_run_plan requires exactly one benchmark profile")
+    if len(metrics_profile_names) != 1:
+        raise ValidationError("resolve_run_plan requires exactly one metrics profile")
+
+    deployment_profile = catalog.require_deployment(deployment_profile_names[0])
+    benchmark_profile = catalog.require_benchmark(benchmark_profile_names[0])
+    metrics_profile = catalog.require_metrics(metrics_profile_names[0])
+    validate_serving_instrumentation(
+        deployment_profile.spec,
+        metrics_profile.spec,
+        existing_target=experiment.spec.target.enabled(),
+    )
+    model_names = normalize_model_names(experiment.spec.model.name, "spec.model.name")
+    if len(model_names) != 1:
+        raise ValidationError("resolve_run_plan requires exactly one model name")
+    model_name = model_names[0]
+
+    release_name = _release_name_for(experiment)
+    overrides = _merge_model_override(
+        experiment.spec.overrides,
+        experiment.spec.model_overrides.get(model_name),
+    )
+
+    deployment = resolve_deployment(
+        deployment_profile,
+        model_name=model_name,
+        release_name=release_name,
+        namespace=experiment.spec.namespace,
+        coordination_namespace=experiment.spec.target_cluster.coordination_namespace,
+        overrides=overrides,
+        target_override=experiment.spec.target,
+        profiling=experiment.spec.execution.profiling,
+        min_max_model_len=benchmark_profile.spec.requirements.min_max_model_len,
+        explicit_namespace=experiment.spec._namespace_explicit,
+    )
+    inference_sim = is_inference_sim_image(deployment.runtime.image)
 
     benchmark = deepcopy(benchmark_profile.spec)
     if benchmark.tool == "agentx":
@@ -1189,63 +1409,17 @@ def resolve_run_plan(
         }
     _validate_benchmark_env(benchmark.env)
 
-    target = (
-        TargetSpec(
-            discovery="static",
-            base_url=experiment.spec.target.base_url.rstrip("/"),
-            path=experiment.spec.target.path,
-            metrics_release_name=experiment.spec.target.metrics_release_name,
-            endpoint_scope=experiment.spec.target.endpoint_scope or "external",
-        )
-        if experiment.spec.target.enabled()
-        else _target_for(
-            platform=deployment_profile.spec.platform,
-            mode=deployment_profile.spec.mode,
-            release_name=release_name,
-            namespace=namespace,
-            gateway=deployment_profile.spec.gateway,
-            path=deployment_profile.spec.endpoint_path,
-            repo_ref=repo_ref,
-            endpoint_scope=(
-                experiment.spec.target.endpoint_scope
-                or deployment_profile.spec.endpoint_scope
-            ),
-        )
-    )
-
-    deployment = ResolvedDeployment(
-        _namespace_explicit=experiment.spec._namespace_explicit
-        or bool(deployment_profile.spec.namespace),
-        platform=deployment_profile.spec.platform,
-        mode=deployment_profile.spec.mode,
-        namespace=namespace,
-        release_name=release_name,
-        runtime=runtime,
-        model_storage=deployment_profile.spec.model_storage,
-        repo_url=deployment_profile.spec.repo_url,
-        repo_ref=repo_ref,
-        platform_version=platform_version,
-        platform_channel=deployment_profile.spec.platform_channel,
-        gateway=deployment_profile.spec.gateway,
-        scheduler_profile=deployment_profile.spec.scheduler_profile,
-        scheduler_image=scheduler_image,
-        options=options,
-        target=target,
-    )
-
-    from .lmcache import configure_lmcache
-
-    deployment = configure_lmcache(
-        deployment,
-        model_name=model_name,
-        namespace=experiment.spec.target_cluster.coordination_namespace,
-    )
     tags = dict(experiment.spec.mlflow.tags)
-    tags.setdefault("deployment_type", f"{deployment.platform}-{deployment.mode}")
+    external = experiment.spec.target.enabled()
+    if external:
+        tags[TARGET_SOURCE_TAG] = "external"
+    else:
+        tags.pop(TARGET_SOURCE_TAG, None)
+        tags.setdefault("deployment_type", f"{deployment.platform}-{deployment.mode}")
     tags.setdefault("deployment_profile", deployment_profile.metadata.name)
     tags.setdefault("benchmark_profile", benchmark_profile.metadata.name)
     tags.setdefault("metrics_profile", metrics_profile.metadata.name)
-    if inference_sim:
+    if inference_sim and not external:
         tags["runtime_kind"] = "inference-sim"
         tags["accelerator"] = "SIMULATED"
         if metrics_profile.spec.tracing.enabled():
@@ -1295,6 +1469,8 @@ def resolve_run_plan(
         service_account=experiment.spec.service_account,
         ttl_seconds_after_finished=experiment.spec.ttl_seconds_after_finished,
     )
+    if plan.stages.benchmark:
+        validate_replay_target(plan)
     from .profiling.nsys import validate as validate_nsys
 
     validate_nsys(plan)
