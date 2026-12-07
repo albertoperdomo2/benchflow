@@ -1,0 +1,91 @@
+# Two TP8 replicas, one per node; lljhv is excluded.
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhoai-mooncake-nvme-nemotron253-multinode
+spec:
+  platform: rhoai
+  mode: distributed-default
+  platform_version: RHOAI-3.6.0
+  platform_channel: stable-3.6
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+  runtime:
+    image: quay.io/rh-ee-aperdomo/vllm@sha256:7f88d7e7311ca75c443bf02e8583b09a9b303309704c4efe22090ad20ad56734
+    replicas: 2
+    tensor_parallelism: 8
+    pipeline_parallelism: 1
+    shared_memory_size: 300Gi
+    resources:
+      requests:
+        cpu: '64'
+        memory: 328Gi
+      limits:
+        memory: 776Gi
+    env:
+      USER: benchflow
+      HOME: /tmp
+      PYTHONHASHSEED: '0'
+      MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER: '1048576'
+      MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER: '1048576'
+      MC_TCP_ADMISSION_TIMEOUT_MS: '60000'
+      VLLM_MOONCAKE_STORE_TIER_LOG: '1'
+      MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS: '60000'
+    vllm_args:
+    - --max-model-len=131072
+    - --max-num-seqs=256
+    - --gpu-memory-utilization=0.8
+    - --kv-cache-dtype=auto
+    - --seed=0
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-prompt-tokens-details
+    - --kv-transfer-config={"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}
+    service_account_name: benchflow-hostpath-runtime
+    host_paths:
+    - name: nvme-kv-cache
+      host_path: /var/mnt/benchflow-nvme/benchflow-kv-cache/nemotron-multinode
+      mount_path: /mnt/nvme-kv-cache
+      type: Directory
+      read_only: false
+      cleanup: false
+    placement:
+      mode: topology-spread
+      spread_pool: h100-benchflow
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+          - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+              - diadochos-hqxzk-gpu-h100-gjfjh
+              - diadochos-hqxzk-gpu-h100-mt46x
+            - key: kubernetes.io/hostname
+              operator: NotIn
+              values:
+              - diadochos-hqxzk-gpu-h100-lljhv
+  options:
+    enable_auth: false
+    startup_probe:
+      failureThreshold: 180
+    mooncake_store:
+      mode: standalone-store
+      kv_lease_ttl_ms: 60000
+      local_buffer_size: 4GB
+      offload_local_buffer_size_bytes: 68719476736
+      store_global_segment_size: 256GB
+      protocol: tcp
+      device_name: ''
+      offload_path: /mnt/nvme-kv-cache
+      offload_size_limit_bytes: '4398046511104'
+      resources:
+        requests:
+          cpu: '8'
+          memory: 336Gi
+        limits:
+          memory: 368Gi
+      volume_name: nvme-kv-cache

@@ -305,12 +305,17 @@ def _rhoai_precise_prefix_cache_routing(plan: ResolvedRunPlan) -> bool:
 
 def _rhoai_runtime_env(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
     env = {key: value for key, value in plan.deployment.runtime.env.items()}
-    env.update(
-        {entry["name"]: entry["value"] for entry in rhoai_mooncake_model_env(plan)}
-    )
     if tracing_enabled(plan):
         env.update(tracing_environment(plan, "vllm-modelserver"))
-    return [{"name": key, "value": value} for key, value in sorted(env.items())]
+    mooncake_env = rhoai_mooncake_model_env(plan)
+    for entry in mooncake_env:
+        env.pop(entry["name"], None)
+    # Preserve generated order: Kubernetes expands $(VAR) only from earlier env
+    # entries, and the store endpoint depends on its downward-API pod address.
+    return [
+        *({"name": key, "value": value} for key, value in sorted(env.items())),
+        *mooncake_env,
+    ]
 
 
 def _rhoai_basic_model_path(plan: ResolvedRunPlan) -> str:

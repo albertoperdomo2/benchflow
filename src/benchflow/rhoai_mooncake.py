@@ -13,6 +13,12 @@ MOONCAKE_CONFIG_FILENAME = "mooncake_config.json"
 MOONCAKE_MASTER_PORT = 50051
 MOONCAKE_STORE_PORT = 50053
 MOONCAKE_MASTER_METRICS_PORT = 9003
+MOONCAKE_STORE_ENV_KEYS = (
+    "MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER",
+    "MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER",
+    "MC_TCP_ADMISSION_TIMEOUT_MS",
+    "MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +30,7 @@ class RhoaiMooncakeSpec:
     device_name: str
     store_global_segment_size: str = ""
     host_path_name: str = ""
+    volume_name: str = ""
     offload_path: str = ""
     offload_size_limit_bytes: str = ""
     store_resources: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -149,6 +156,12 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
 
     store_global_segment_size = str(raw.get("store_global_segment_size") or "").strip()
     host_path_name = str(raw.get("host_path_name") or "").strip()
+    volume_name = str(raw.get("volume_name") or "").strip()
+    if host_path_name and volume_name:
+        raise ValidationError(
+            "options.mooncake_store must set only one of volume_name or host_path_name"
+        )
+    mount_name = volume_name or host_path_name
     offload_path = str(raw.get("offload_path") or "").strip()
     offload_size_limit_bytes = str(raw.get("offload_size_limit_bytes") or "").strip()
     if not store_global_segment_size:
@@ -156,10 +169,9 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
             "options.mooncake_store.store_global_segment_size is required for "
             "standalone-store mode"
         )
-    if not host_path_name:
+    if not mount_name:
         raise ValidationError(
-            "options.mooncake_store.host_path_name is required for "
-            "standalone-store mode"
+            "options.mooncake_store.volume_name is required for standalone-store mode"
         )
     if not offload_path.startswith("/"):
         raise ValidationError(
@@ -170,20 +182,21 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
             "options.mooncake_store.offload_size_limit_bytes must be a positive integer"
         )
 
+    mounts = list(plan.deployment.runtime.host_paths)
+    if volume_name:
+        mounts.extend(plan.deployment.runtime.pvc_mounts)
     matching_mounts = [
-        mount
-        for mount in plan.deployment.runtime.host_paths
-        if mount.name == host_path_name and not mount.read_only
+        mount for mount in mounts if mount.name == mount_name and not mount.read_only
     ]
     if len(matching_mounts) != 1:
         raise ValidationError(
-            "options.mooncake_store.host_path_name must reference exactly one "
-            "writable runtime.host_paths entry"
+            "options.mooncake_store volume must reference exactly one writable "
+            "runtime.host_paths or runtime.pvc_mounts entry"
         )
     if matching_mounts[0].mount_path != offload_path:
         raise ValidationError(
             "options.mooncake_store.offload_path must match the referenced "
-            "runtime.host_paths mount_path"
+            "volume mount_path"
         )
     resources = raw.get("resources", {})
     if not isinstance(resources, dict) or set(resources) - {"requests", "limits"}:
@@ -208,6 +221,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
         device_name=device_name,
         store_global_segment_size=store_global_segment_size,
         host_path_name=host_path_name,
+        volume_name=mount_name,
         offload_path=offload_path,
         offload_size_limit_bytes=offload_size_limit_bytes,
         store_resources=deepcopy(resources),
@@ -439,7 +453,7 @@ def rhoai_mooncake_model_volume_mount(plan: ResolvedRunPlan) -> dict[str, Any] |
     }
 
 
-def rhoai_mooncake_model_env(plan: ResolvedRunPlan) -> list[dict[str, str]]:
+def rhoai_mooncake_model_env(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
     spec = rhoai_mooncake_spec(plan)
     if spec is None:
         return []
@@ -447,8 +461,16 @@ def rhoai_mooncake_model_env(plan: ResolvedRunPlan) -> list[dict[str, str]]:
     if spec.is_nvme:
         env.append(
             {
+                "name": "MOONCAKE_STORE_HOST",
+                "valueFrom": {
+                    "fieldRef": {"apiVersion": "v1", "fieldPath": "status.podIP"}
+                },
+            }
+        )
+        env.append(
+            {
                 "name": "MOONCAKE_PREFERRED_SEGMENT",
-                "value": f"127.0.0.1:{MOONCAKE_STORE_PORT}",
+                "value": f"$(MOONCAKE_STORE_HOST):{MOONCAKE_STORE_PORT}",
             }
         )
     return env
@@ -472,6 +494,7 @@ def rhoai_mooncake_store_sidecar(plan: ResolvedRunPlan) -> dict[str, Any] | None
             'mkdir -p "$pod_dir"',
             'export MOONCAKE_OFFLOAD_FILE_STORAGE_PATH="$pod_dir"',
             "exec mooncake_client "
+            '--host="$MOONCAKE_LOCAL_HOSTNAME" '
             f"--port={MOONCAKE_STORE_PORT} "
             '--master_server_address="$MOONCAKE_MASTER" '
             '--metadata_server="$MOONCAKE_TE_META_DATA_SERVER" '
@@ -523,8 +546,13 @@ def rhoai_mooncake_store_sidecar(plan: ResolvedRunPlan) -> dict[str, Any] | None
                 "name": "MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES",
                 "value": spec.offload_size_limit_bytes,
             },
+            {
+                # The default bucket backend has its own eviction quota.
+                "name": "MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE",
+                "value": spec.offload_size_limit_bytes,
+            },
         ],
-        "volumeMounts": [{"name": spec.host_path_name, "mountPath": spec.offload_path}],
+        "volumeMounts": [{"name": spec.volume_name, "mountPath": spec.offload_path}],
         "lifecycle": {
             "preStop": {
                 "exec": {
@@ -545,4 +573,9 @@ def rhoai_mooncake_store_sidecar(plan: ResolvedRunPlan) -> dict[str, Any] | None
                 "value": str(spec.offload_local_buffer_size_bytes),
             }
         )
+    sidecar["env"].extend(
+        {"name": name, "value": plan.deployment.runtime.env[name]}
+        for name in MOONCAKE_STORE_ENV_KEYS
+        if name in plan.deployment.runtime.env
+    )
     return sidecar

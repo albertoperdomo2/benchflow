@@ -1,0 +1,53 @@
+# Eight sequential cells: NVMe then CephFS, replicas 1/2 x concurrency 32/64.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: nemotron253-native-fs-multinode
+spec:
+  model:
+    name: nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+  - rhoai-native-nvme-nemotron253-multinode
+  - rhoai-native-cephfs-nemotron253-multinode
+  benchmark_profile: lmcache-agentx-060826
+  metrics_profile: nemotron-fs-multinode
+  overrides:
+    scale:
+      replicas:
+      - 1
+      - 2
+    benchmark:
+      concurrency:
+      - 32
+      - 64
+  namespace: benchflow
+  target:
+    endpoint_scope: external
+  execution:
+    mode: sequential
+    timeout: 12h
+  mlflow:
+    experiment: nemotron253-native-fs-multinode
+    tags:
+      study: nemotron-native-fs-multinode
+      comparison: local-nvme-vs-shared-cephfs
+      rhoai_build: 3.6.0-RC2
+      accelerator: H100
+      vllm_version: 0.32.0
+      trace_corpus: semianalysisai/cc-traces-weka-with-subagents-060826
+      cpu_kv_gib_per_replica: '256'
+      cpu_kv_capacity_scales_with_replicas: 'true'
+      tensor_parallelism_per_replica: '8'
+      repetitions: '1'
+      random_seed: '42'
+      profiling_seconds: '1800'
+      excluded_node: diadochos-hqxzk-gpu-h100-lljhv
+      gpu_allocation: dra
+      gpu_claim_template: qwen3-tp8-gpus
+      disk_capacity_comparison: local-free-space-versus-shared-6Ti-PVC-not-equal-hard-quotas
+      cache_state: fresh-release-and-empty-scratch-or-new-PVC-per-cell
+      rerun_of_matrix: nemotron253-native-fs-multinode-matrix-9d9367
+      rerun_reason: external-50s-idle-timeout-and-new-node-pool
+      study_runtime_sha256: 99dbee1578434e2ebf4c5356b0f25e7fc825ae067067a48cfa6a31d74d44e9fd
+      gpu_nodes: diadochos-hqxzk-gpu-h100-mt46x,diadochos-hqxzk-gpu-h100-gjfjh
+      benchmark_transport: external-gateway-with-EPP

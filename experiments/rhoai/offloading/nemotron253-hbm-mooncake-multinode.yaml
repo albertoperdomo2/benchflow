@@ -1,0 +1,51 @@
+# Six sequential cells: HBM-only, Mooncake NVMe, Mooncake CephFS at C32/C64.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: nemotron253-hbm-mooncake-multinode
+spec:
+  model:
+    name: nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+  - rhoai-hbm-nemotron253-multinode
+  - rhoai-mooncake-nvme-nemotron253-multinode
+  - rhoai-mooncake-cephfs-nemotron253-multinode
+  benchmark_profile: lmcache-agentx-060826
+  metrics_profile: nemotron-fs-multinode
+  overrides:
+    benchmark:
+      concurrency:
+      - 32
+      - 64
+  namespace: benchflow
+  target:
+    endpoint_scope: external
+  execution:
+    mode: sequential
+    timeout: 12h
+  mlflow:
+    experiment: nemotron253-hbm-mooncake-multinode
+    tags:
+      study: nemotron-hbm-mooncake-multinode
+      comparison: hbm-vs-mooncake-local-nvme-vs-cephfs
+      rhoai_build: 3.6.0-RC2
+      accelerator: H100
+      vllm_version: 0.32.0
+      trace_corpus: semianalysisai/cc-traces-weka-with-subagents-060826
+      cpu_kv_gib_per_replica: 0-HBM-or-256-Mooncake
+      cpu_kv_capacity_scales_with_replicas: 512GiB-total-for-two-Mooncake-stores
+      tensor_parallelism_per_replica: '8'
+      repetitions: '1'
+      random_seed: '42'
+      profiling_seconds: '1800'
+      excluded_node: diadochos-hqxzk-gpu-h100-lljhv
+      gpu_allocation: dra
+      gpu_claim_template: qwen3-tp8-gpus
+      disk_capacity_comparison: NVMe-4Ti-per-store-versus-CephFS-3Ti-per-store-on-shared-6Ti-PVC
+      cache_state: fresh-serving-release-and-store-directories-or-new-PVC-per-cell
+      gpu_nodes: diadochos-hqxzk-gpu-h100-mt46x,diadochos-hqxzk-gpu-h100-gjfjh
+      benchmark_transport: external-gateway-with-EPP
+      native_reference_matrix: nemotron253-native-fs-multinode-remaining-matrix-1db642
+      mooncake_version: 0.3.14
+      storage_ownership: one-store-process-and-private-directory-per-model-pod
+      study_runtime_sha256: 99dbee1578434e2ebf4c5356b0f25e7fc825ae067067a48cfa6a31d74d44e9fd

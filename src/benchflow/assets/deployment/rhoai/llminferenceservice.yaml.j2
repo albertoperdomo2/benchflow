@@ -233,7 +233,11 @@ spec:
         env:
 {% for entry in runtime_env %}
           - name: {{ entry.name }}
+{% if entry.valueFrom is defined %}
+            valueFrom: {{ entry.valueFrom | tojson }}
+{% else %}
             value: {{ entry.value | tojson }}
+{% endif %}
 {% endfor %}
 {% if profiling_enabled %}
           - name: POD_NAME
