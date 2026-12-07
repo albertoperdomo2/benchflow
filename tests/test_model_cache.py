@@ -64,3 +64,57 @@ def test_download_rechecks_complete_cache_after_lock(
     )
 
     assert model.download_model(_plan(), models_storage_path=tmp_path) == target
+
+
+def test_local_model_command_uses_the_caller_cache_and_preserves_existing_files(
+    tmp_path, monkeypatch
+):
+    import huggingface_hub
+    from benchflow.cli import main
+    from benchflow.commands import model as command
+
+    def unexpected_plan(*_, **__):
+        raise AssertionError("A local model download must not resolve an experiment")
+
+    calls = []
+
+    def snapshot(**kwargs):
+        calls.append(kwargs)
+        _write_complete_model(Path(kwargs["local_dir"]))
+
+    monkeypatch.setattr(command, "single_plan", unexpected_plan)
+    monkeypatch.setattr(model, "_configure_huggingface_runtime", unexpected_plan)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "my-hub-cache"))
+    args = [
+        "model",
+        "download",
+        "--model",
+        "org/model",
+        "--models-storage-path",
+        str(tmp_path),
+    ]
+    assert main(args) == 0
+    assert main(args) == 0
+    assert len(calls) == 1
+    assert calls[0]["repo_id"] == "org/model"
+    assert "cache_dir" not in calls[0]
+    assert model._is_complete_model_cache(tmp_path / "models/org-model")
+    unrelated = tmp_path / "models/org-other"
+    unrelated.mkdir()
+    (unrelated / "notes").write_text("keep")
+    assert (
+        main(
+            [
+                "model",
+                "download",
+                "--model",
+                "org/other",
+                "--models-storage-path",
+                str(tmp_path),
+            ]
+        )
+        == 1
+    )
+    assert (unrelated / "notes").read_text() == "keep"
+    assert len(calls) == 1

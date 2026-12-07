@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Iterator
 
 from .cluster import CommandError
-from .contracts.models import ResolvedRunPlan, model_storage_relative_path
+from .contracts.models import (
+    ModelSpec,
+    ModelStorageSpec,
+    ResolvedRunPlan,
+    model_storage_relative_path,
+)
 from .ui import detail, step, success, warning
 
 
@@ -122,42 +127,69 @@ def download_model(
     models_storage_path: Path,
     skip_if_exists: bool = True,
 ) -> Path:
-    target_dir = models_storage_path / model_storage_relative_path(
-        plan.deployment.model_storage, plan.model
+    return download_model_files(
+        plan.model,
+        plan.deployment.model_storage,
+        models_storage_path=models_storage_path,
+        skip_if_exists=skip_if_exists,
+        managed_storage=True,
     )
-    step(f"Preparing model cache for {plan.model.name}")
+
+
+def download_model_files(
+    model: ModelSpec,
+    storage: ModelStorageSpec,
+    *,
+    models_storage_path: Path,
+    skip_if_exists: bool = True,
+    managed_storage: bool = False,
+) -> Path:
+    name = model.resolved_name()
+    target_dir = models_storage_path / model_storage_relative_path(storage, model)
+    step(f"Preparing model cache for {name}")
     detail(f"Target directory: {target_dir}")
     with _model_cache_lock(target_dir):
         # A concurrent matrix child may have completed the cache while this
         # process waited for the filesystem lock, so check only after locking.
-        if skip_if_exists and _is_complete_model_cache(target_dir):
+        complete = _is_complete_model_cache(target_dir)
+        if skip_if_exists and complete:
             success(
                 "Skipping download; complete cached model already exists at "
                 f"{target_dir}"
             )
             return target_dir
+        if not managed_storage and (
+            target_dir.is_symlink()
+            or target_dir.exists()
+            and (not target_dir.is_dir() or not complete and any(target_dir.iterdir()))
+        ):
+            raise CommandError(
+                f"Choose a fresh model cache directory. An existing entry would be replaced at {target_dir}"
+            )
 
         staging_dir = target_dir.parent / (
             f".{target_dir.name}.benchflow-partial-{secrets.token_hex(4)}"
         )
         try:
-            cache_dir = _configure_huggingface_runtime()
+            options = {}
+            if managed_storage:
+                options["cache_dir"] = str(_configure_huggingface_runtime())
+                options["etag_timeout"] = float(os.environ["HF_HUB_ETAG_TIMEOUT"])
+                detail(f"Hugging Face cache directory: {options['cache_dir']}")
+                detail(
+                    "Hugging Face timeouts: "
+                    f"download={os.environ['HF_HUB_DOWNLOAD_TIMEOUT']}s, "
+                    f"etag={os.environ['HF_HUB_ETAG_TIMEOUT']}s"
+                )
             from huggingface_hub import snapshot_download
 
-            detail(f"Hugging Face cache directory: {cache_dir}")
-            detail(
-                "Hugging Face timeouts: "
-                f"download={os.environ['HF_HUB_DOWNLOAD_TIMEOUT']}s, "
-                f"etag={os.environ['HF_HUB_ETAG_TIMEOUT']}s"
-            )
-            step(f"Downloading {plan.model.name}")
+            step(f"Downloading {name}")
 
             snapshot_download(
-                repo_id=plan.model.name,
+                repo_id=name,
                 local_dir=str(staging_dir),
-                cache_dir=str(cache_dir),
-                etag_timeout=float(os.environ["HF_HUB_ETAG_TIMEOUT"]),
                 token=os.environ.get("HF_TOKEN"),
+                **options,
             )
             if not _has_model_weights(staging_dir):
                 raise CommandError(
@@ -180,9 +212,7 @@ def download_model(
         except CommandError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise CommandError(
-                f"failed to download model {plan.model.name}: {exc}"
-            ) from exc
+            raise CommandError(f"failed to download model {name}: {exc}") from exc
         finally:
             if staging_dir.exists():
                 _remove_directory(staging_dir)

@@ -102,7 +102,8 @@ def request_for_profile(
         namespace=resource_name(namespace or "benchflow", "namespace"),
         _namespace_explicit=bool(namespace),
     )
-    catalog = ProfileCatalog.load(profiles_dir)
+    kinds = ("deployment", "metrics") if metrics_profile else ("deployment",)
+    catalog = ProfileCatalog.load(profiles_dir, kinds=kinds)
     profile = catalog.require_deployment(name)
     deployment = _deployment(profile, name, execution.namespace)
     tracing = (

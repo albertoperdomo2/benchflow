@@ -7,6 +7,7 @@ from ..benchmark import BenchmarkRunFailed, run_benchmark
 from ..captures import Captures, Phase, enabled_captures
 from ..contracts import BenchmarkOutcome, ResolvedRunPlan, ValidationError
 from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark
+from ..contracts.endpoint import endpoint_base_url
 from ..ui import detail, step
 from .run_bundle import now, record_step, start_benchmark
 
@@ -95,7 +96,7 @@ def run_plan_benchmark(
     if (
         isinstance(plan, EndpointBenchmark)
         and target_url
-        and target_url != plan.endpoint
+        and endpoint_base_url(target_url) != plan.endpoint
     ):
         raise ValidationError(
             "The target URL differs from the saved endpoint benchmark input"

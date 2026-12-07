@@ -244,7 +244,9 @@ def run_benchmark(
     aiperf = _aiperf_spec(plan)
     benchmark_target = target or benchmark_endpoint(plan)
     artifact_dir = _artifact_dir(output_dir)
-    benchmark_env = _configure_aiperf_runtime()
+    benchmark_env = (
+        {} if isinstance(plan, EndpointBenchmark) else _configure_aiperf_runtime()
+    )
     benchmark_env.update(os.environ)
     benchmark_env.update(plan.benchmark.env)
     if output_dir is not None:

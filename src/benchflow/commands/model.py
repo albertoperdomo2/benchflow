@@ -4,21 +4,22 @@ import click
 
 from ..contracts import ExecutionContext
 from ..kube.executors import probe_endpoint
-from ..toolbox.model import download_cached_model
+from ..toolbox.model import download_cached_model, download_local_model
 from .inputs import plan_source_options, single_plan
 
 
 @click.group("model")
 def model_group():
-    """Manage model weights on target storage."""
+    """Download model weights to local or target storage."""
 
 
 @model_group.command("download")
 @plan_source_options
+@click.option("--model", help="Hugging Face model ID to download to local storage.")
 @click.option(
     "--models-storage-path",
     type=click.Path(path_type=Path, file_okay=False),
-    help="Path to the mounted target models claim.",
+    help="Root of the local model cache or mounted target models claim.",
 )
 @click.option(
     "--bundle",
@@ -27,8 +28,32 @@ def model_group():
 )
 @click.option("--skip-if-exists/--no-skip-if-exists", default=True)
 def download_command(
-    source, run_plan_json, profiles_dir, models_storage_path, skip_if_exists, bundle
+    source,
+    run_plan_json,
+    profiles_dir,
+    model,
+    models_storage_path,
+    skip_if_exists,
+    bundle,
 ):
+    """Populate a model cache from a model ID or an experiment's storage settings."""
+    if model is not None:
+        if source or run_plan_json is not None or profiles_dir or bundle:
+            raise click.UsageError(
+                "Choose either --model with local storage or an Experiment/RunPlan."
+            )
+        if models_storage_path is None:
+            raise click.UsageError(
+                "Downloading a local --model requires --models-storage-path."
+            )
+        click.echo(
+            download_local_model(
+                model,
+                models_storage_path=models_storage_path,
+                skip_if_exists=skip_if_exists,
+            )
+        )
+        return
     plan = single_plan(
         source, run_plan_json=run_plan_json, profiles_dir=profiles_dir, configure=True
     )

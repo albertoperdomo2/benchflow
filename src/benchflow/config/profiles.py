@@ -59,8 +59,11 @@ class ProfileDocument:
     data: dict
 
 
-def documents(extra: Path | None = None) -> dict[tuple[str, str], ProfileDocument]:
-    roots = [builtin_profiles()]
+def documents(
+    extra: Path | None = None, *, kinds: tuple[str, ...] = ()
+) -> dict[tuple[str, str], ProfileDocument]:
+    packaged = builtin_profiles().resolve()
+    roots = [packaged]
     if extra is not None:
         roots.append(extra)
     else:
@@ -75,9 +78,17 @@ def documents(extra: Path | None = None) -> dict[tuple[str, str], ProfileDocumen
         if not root.is_dir():
             raise ValidationError(f"Profiles directory does not exist: {root}")
         for path in sorted(root.rglob("*.yaml")):
+            # The wheel organizes each kind in its own directory. Additional
+            # catalogs can also be flat, so identify those documents by content.
+            if (
+                kinds
+                and root == packaged
+                and path.relative_to(root).parts[0] not in kinds
+            ):
+                continue
             raw = read_mapping(path)
             kind = raw.get("kind")
-            if kind not in KINDS:
+            if kind not in KINDS or (kinds and KINDS[kind] not in kinds):
                 continue
             metadata = raw.get("metadata")
             name = metadata.get("name") if isinstance(metadata, dict) else None
@@ -160,8 +171,10 @@ def named_document(
 ) -> ProfileDocument:
     matches = [
         doc
-        for (doc_kind, doc_name), doc in documents(extra).items()
-        if doc_name == name and (kind is None or KINDS[doc_kind] == kind)
+        for (_, doc_name), doc in documents(
+            extra, kinds=(kind,) if kind else ()
+        ).items()
+        if doc_name == name
     ]
     if not matches:
         raise ValidationError(f"Unknown {kind or 'configuration'} profile: {name}")

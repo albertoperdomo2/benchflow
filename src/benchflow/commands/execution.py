@@ -43,7 +43,20 @@ def _step_input(func):
 
 @click.group()
 def benchmark():
-    """Run a workload against an endpoint and record its native output."""
+    """Check a serving endpoint or run a benchmark and record its results."""
+
+
+@benchmark.command("check")
+@click.option("--target-url", required=True, help="OpenAI-compatible server base URL.")
+@click.option("--model", help="Also test a text completion with this served model.")
+def benchmark_check(target_url: str, model: str | None):
+    """List the models served by a reachable endpoint from this machine."""
+    from ..toolbox import check_endpoint
+
+    models = check_endpoint(target_url, model)
+    if model is not None:
+        click.echo(f"Text completion succeeded for {model}.")
+    click.echo("\n".join(models) if models else "No models advertised.")
 
 
 @benchmark.command("run")
@@ -66,6 +79,7 @@ def benchmark_run(
     benchmark_profile,
     execution_name,
 ):
+    """Benchmark a URL with a served model and benchmark profile, or use a saved plan or release."""
     from ..toolbox.benchmark import requires_configuration, run_plan_benchmark
 
     if source or run_plan_json or deployment_ref:

@@ -1,9 +1,10 @@
 BenchFlow documentation
 =======================
 
-BenchFlow runs repeatable LLM inference experiments and turns their evidence into
-reports. Start with a saved benchmark if you have results on your laptop. Start
-with an experiment if you want BenchFlow to reserve GPUs and run the workload.
+BenchFlow runs repeatable LLM inference benchmarks and turns their results into
+reports. Start on your laptop to check a model endpoint, measure its performance
+or plot a saved run. Start with an experiment to have BenchFlow reserve GPUs
+and run the workload through Tekton.
 
 .. toctree::
    :caption: Get started

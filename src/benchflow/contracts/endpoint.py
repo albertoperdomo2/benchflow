@@ -1,0 +1,42 @@
+"""HTTP service roots shared by endpoint discovery and load generators."""
+
+from urllib.parse import urlsplit, urlunsplit
+
+from .models import ValidationError
+
+
+def endpoint_base_url(url: str) -> str:
+    """Return the service root used by clients that append their own API routes."""
+    message = "Use an absolute HTTP or HTTPS --target-url with a valid host and port"
+    try:
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or "\\" in url
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+        ):
+            raise ValueError
+        # Accessing port validates its syntax and range.
+        _ = parts.port
+    except ValueError:
+        raise ValidationError(message) from None
+    if parts.username is not None or parts.query or parts.fragment:
+        raise ValidationError(
+            "The endpoint URL must be a service root or /v1 base without "
+            "credentials, a query string, or a fragment"
+        )
+    path = parts.path.rstrip("/")
+    if path.endswith(
+        (
+            "/v1/models",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/embeddings",
+            "/v1/responses",
+            "/v1/audio/transcriptions",
+            "/v1/audio/translations",
+        )
+    ):
+        raise ValidationError("Supply the service root or /v1 base for --target-url")
+    return urlunsplit((parts.scheme, parts.netloc, path.removesuffix("/v1"), "", ""))

@@ -388,7 +388,7 @@ def probe_endpoint(
             if scoped.execution.verify_completions:
                 wait_for_completions(
                     target_url=url,
-                    model_name=str(scoped.model.name),
+                    model_name=scoped.model.resolved_name(),
                     timeout_seconds=timeout_seconds,
                     retry_interval_seconds=retry_interval,
                 )

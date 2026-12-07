@@ -1694,10 +1694,13 @@ class ProfileIndexEntry:
         return asdict(self)
 
 
-def list_profile_entries(profiles_dir: Path | None = None) -> list[ProfileIndexEntry]:
+def list_profile_entries(
+    profiles_dir: Path | None = None, *, kind: str | None = None
+) -> list[ProfileIndexEntry]:
     entries: list[ProfileIndexEntry] = []
 
-    for (kind, name), document in documents(profiles_dir).items():
+    selected = documents(profiles_dir, kinds=(kind,) if kind else ())
+    for (kind, name), document in selected.items():
         spec = document.data["spec"]
         relative_path = str(document.path.relative_to(document.root))
         if kind == "ReportMetricsProfile":
@@ -1781,12 +1784,14 @@ class ProfileCatalog:
     metrics: dict[str, MetricsProfile]
 
     @classmethod
-    def load(cls, profiles_dir: Path | None = None) -> "ProfileCatalog":
+    def load(
+        cls, profiles_dir: Path | None = None, *, kinds: tuple[str, ...] = ()
+    ) -> "ProfileCatalog":
         deployments: dict[str, DeploymentProfile] = {}
         benchmarks: dict[str, BenchmarkProfile] = {}
         metrics: dict[str, MetricsProfile] = {}
 
-        for (kind, _), document in documents(profiles_dir).items():
+        for (kind, _), document in documents(profiles_dir, kinds=kinds).items():
             path, raw = document.path, document.data
             if kind == "DeploymentProfile":
                 profile = load_deployment_profile(path, raw=raw)

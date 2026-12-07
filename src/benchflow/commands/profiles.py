@@ -20,11 +20,7 @@ def profiles_group():
 )
 def profiles_list(profiles_dir, kind, fmt):
     """List named profiles and their source paths."""
-    entries = [
-        e.to_dict()
-        for e in list_profile_entries(profiles_dir)
-        if kind is None or e.kind == kind
-    ]
+    entries = [e.to_dict() for e in list_profile_entries(profiles_dir, kind=kind)]
     click.echo(format_profile_list(entries) if fmt == "table" else dump(entries, fmt))
 
 

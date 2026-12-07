@@ -1,8 +1,8 @@
 """Inputs shared by managed and endpoint-only benchmark execution."""
 
 from dataclasses import asdict, dataclass
-from urllib.parse import urlsplit
 
+from .endpoint import endpoint_base_url
 from .models import (
     BenchmarkProfile,
     BenchmarkProfileSpec,
@@ -19,21 +19,7 @@ class EndpointBenchmark:
     profile: BenchmarkProfile
 
     def __post_init__(self) -> None:
-        try:
-            url = urlsplit(self.endpoint)
-            valid = (
-                url.scheme in {"http", "https"}
-                and url.hostname
-                and not any(c.isspace() for c in self.endpoint)
-            )
-            # Parsing the port here also rejects an invalid or out-of-range value.
-            _ = url.port
-        except ValueError:
-            valid = False
-        if not valid:
-            raise ValidationError(
-                "An endpoint benchmark requires an absolute HTTP or HTTPS --target-url"
-            )
+        object.__setattr__(self, "endpoint", endpoint_base_url(self.endpoint))
         if not self.model.resolved_name().strip():
             raise ValidationError("An endpoint benchmark requires a nonempty --model")
         if self.benchmark.guidellm.replay:

@@ -5,6 +5,26 @@ Start with a profile when an existing platform or benchmark already implements
 the behavior. An additional catalog can ship independently of BenchFlow.
 See :doc:`../concepts/profiles`.
 
+Define the standalone operation
+-------------------------------
+
+Write down the smallest invocation that performs the operation and the result
+a caller can observe. For example, listing model IDs needs a reachable URL,
+verifying text generation adds a model ID, and measuring throughput also
+needs a workload, a load generator and somewhere to write its results.
+A local report starts with recorded measurements. An MLflow transfer adds a
+tracking store. A deployment change needs the target, its credentials and
+the release it will create or manage.
+
+Exercise the public command with just those inputs, from an empty working
+directory, with unrelated tools and service credentials absent. Assert a
+result that proves the work happened, such as a returned completion, a
+measured value in the report, or the identity of the created release. For
+a pipeline stage, exercise its serialized RunPlan or deployment reference
+through the same operation and check the same outcome. Local HTTP fixtures
+and saved tool output can cover an endpoint operation. Reserve live cluster
+qualification for behavior that requires a real admission or deployed resource.
+
 Add a benchmark
 ---------------
 
@@ -12,8 +32,9 @@ Implement ``benchflow.benchmarks.runners.BenchmarkRunner`` for execution and
 register the runner, native reader, display label and report family in
 ``benchflow.benchmarks.registry.TOOLS``. The import command, report dispatcher
 and native format detection use that same entry. Import-only formats can
-supply a reader without a runner. A runner receives a resolved plan,
-endpoint, output directory and callbacks for load and measurement start.
+supply a reader without a runner. A runner receives an endpoint-only benchmark
+or a resolved RunPlan, the target URL, the output directory and callbacks for
+load and measurement start.
 Write native output and propagate the failure if a tool exits unsuccessfully.
 Keep any partial files available for finalization.
 

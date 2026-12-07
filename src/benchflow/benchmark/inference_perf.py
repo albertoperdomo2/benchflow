@@ -10,7 +10,7 @@ import yaml
 
 from ..benchmarks.readers import INFERENCE_PERF_READER
 from ..cluster import CommandError, require_command
-from ..contracts.benchmark import BenchmarkSource, benchmark_endpoint
+from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark, benchmark_endpoint
 from ..contracts.models import (
     InferencePerfBenchmarkSpec,
     ValidationError,
@@ -132,7 +132,8 @@ def run_benchmark(
     log_path = artifact_dir / "logs" / "inference-perf.log"
     command = ["inference-perf", "--config_file", str(config_path)]
     environment = dict(os.environ)
-    environment.update(_runtime_environment())
+    if not isinstance(plan, EndpointBenchmark):
+        environment.update(_runtime_environment())
     environment.update(plan.benchmark.env)
 
     step(f"Preparing Inference Perf for {plan.model.resolved_name()}")

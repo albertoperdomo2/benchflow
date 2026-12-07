@@ -19,7 +19,7 @@ This version replaces the earlier draft and its appended architecture review. Wh
 
 ## 1. Goals
 
-1. **Every pipeline step runs standalone through `bflow`.** Examples: upload results from a local directory to MLflow; build reports from a directory of files, including output from tools run outside BenchFlow; deploy or delete only a model; set up or tear down only a platform; bootstrap only part of a cluster.
+1. **Every operational step should be callable through `bflow` with its smallest real inputs.** An operator with an inference URL can check what it serves. An operator with saved results can plot them locally or publish them to a chosen MLflow store. Someone managing a platform or release supplies the target and the configuration that action uses.
 2. **Keep the core model.** Profiles compose into an Experiment, which resolves into an immutable RunPlan, which runs as a Tekton PipelineRun. Kueue admission, setup-key wave locking, release-scoped resources, whole-node placement and remote target clusters all stay.
 3. **Separate concerns, with abstractions only where implementations actually vary.**
 4. **A thinner CLI**, with unused and duplicate commands removed.
@@ -38,6 +38,7 @@ This version replaces the earlier draft and its appended architecture review. Wh
 | Standalone deploy and platform commands | On a target that Kueue manages, they take a Kueue reservation. `deploy apply` holds it until `deploy delete`. `platform setup` holds it until it finishes. `platform teardown` is exclusive: it waits for every user of the target to finish and blocks new admissions until it's done. A pipeline run that leaves its model serving (`stages.cleanup: false`) hands its reservation to the deployment. Targets not registered with Kueue run unmanaged. |
 | llm-d support | Only the router-chart recipe layout, minimum version v0.9.0. This is a deliberate cutoff: v0.8.0 also ships the router recipe, but its precise-prefix guide needs a dedicated render deployment, while v0.9.0 renders on the vLLM model pods by default. |
 | Tekton steps | Tasks call the same public `bflow` commands a user runs. Only orchestration glue lives in a hidden `bflow internal` group. |
+| Standalone inputs | The RunPlan composes operations for Tekton. Design each operation to accept the model, profile, endpoint, deployment reference or local files it actually consumes. Its caller supplies service access for the services the operation contacts. |
 | Run results | Today's local results layout becomes run bundle layout v1. No directory reshuffle. |
 | Abstractions | A base class only where two or more implementations exist. |
 | Overrides | The `spec.overrides` schema stays as it is. `--set` replaces the bespoke override flags and edits exactly the documented Experiment fields. |
@@ -154,6 +155,8 @@ The pipeline iterates over the features enabled for a plan, phase by phase. Each
 ### 5.3 `BenchmarkRunner` and `ResultReader`
 
 Execution and reading have separate interfaces. Forge imports existing results, and Inference Perf reads lifecycle measurements from its native summary.
+
+`bflow benchmark check --target-url URL` lists the advertised model IDs with a single endpoint as input. Adding `--model MODEL` checks that the server can generate a small text completion for that ID. A measured workload adds a benchmark profile and a writable bundle directory. Endpoint-only execution and a pipeline RunPlan feed the same tool runner. The load generator and any processor or tokenizer it uses are runtime dependencies of measurement. A report reads recorded files. Publication starts when the operator chooses a tracking store or the pipeline finalizes its run.
 
 ```python
 class BenchmarkRunner(ABC):
@@ -356,7 +359,7 @@ bflow bootstrap namespace team-a --target gpu-1
 
 ## 10. Pipeline
 
-Each task runs one public command. Commands accept an Experiment or RunPlan file; Tekton passes the RunPlan through a hidden `--run-plan-json` option.
+Operational tasks call the same commands as a laptop user. Tekton can pass the RunPlan through the hidden `--run-plan-json` option, or pass the deployment reference and bundle produced by an earlier stage.
 
 | Task | Command |
 |---|---|
@@ -399,11 +402,11 @@ A test checks every pipeline parameter binding against the task's declared param
 |---|---|
 | `bootstrap` | (all), `control-plane`, `target`, `namespace` |
 | `cluster` | `list`, `status`, `register`, `remove` |
-| `experiment` | `validate`, `resolve`, `render`, `run`, `list`, `watch`, `logs`, `cancel`, `rerun` |
+| `experiment` | `validate`, `resolve`, `render`, `run`, `list`, `watch`, `logs`, `cancel`, `rerun`, `results` |
 | `platform` | `setup`, `teardown`, `status` |
 | `deploy` | `render`, `apply`, `wait`, `list`, `delete` |
 | `model` | `download` |
-| `benchmark` | `run` |
+| `benchmark` | `check`, `run` |
 | `collect` | `artifacts`, `metrics` |
 | `report` | `run`, `compare`, `metrics` |
 | `mlflow` | `publish`, `download` |
@@ -414,6 +417,7 @@ A test checks every pipeline parameter binding against the task's declared param
 
 **Rules:**
 
+- **Qualify each operation on its minimum inputs.** Invoke the public command from a fresh directory with only the files, executables, network access and credentials its work requires. Assert the observable result. For a pipeline stage, exercise its serialized inputs through the same operation and verify the corresponding result or failure. For example, an endpoint check should return advertised IDs with only HTTP access, while publication should round-trip a supplied bundle through the chosen tracking store. [Contributor acceptance rule](site/guides/extending.rst)
 - **`run-plan` merges into `experiment`.** Commands detect the input by its `kind`. A matrix RunPlan file (a JSON array) is accepted wherever a matrix Experiment is.
 - **Direct CLI experiments keep their selection flags,** so every experiment has a CLI equivalent: `--model`, `--deployment-profile`, `--benchmark-profile`, `--metrics-profile`, `--name`, `--namespace`, `--cluster`, `--priority`, `--timeout`.
 - **Overrides use `--set`** (see [12.1](#121-overrides-and---set)).
@@ -490,7 +494,7 @@ Build the site with Sphinx and the Read the Docs theme. Use accessible navigatio
 
 The December 7 parity review includes the Mooncake restore buffer, eviction watermark and Qwen rerun example from the original `main` through `aa54b85`. Native report comparisons use a selectable baseline and can include a report-metrics profile. GuideLLM and Forge accept historical comparison CSVs. GuideLLM can also export SVG, PNG and PDF figures. A simulator records zero physical GPUs across collection, comparison and MLflow restoration. MLflow restoration preserves the recorded run lifetime, failed-load evidence and searchable parameters. Platform collectors own their diagnostics and all HTML reports share an offline document renderer. [Extension guide](site/guides/extending.rst) · [Migration guide](site/guides/upgrading.rst)
 
-A benchmark can run from a URL, a model name and a benchmark profile. RHOAI and llm-d platform operations can start from a deployment profile and target alone. Each form persists the inputs relevant to that operation. [Standalone operations](site/guides/lifecycle.rst)
+An operator can check an inference URL on a laptop, run a benchmark with the server's model ID and a workload profile, and report on the local bundle before choosing whether to publish. RHOAI and llm-d platform operations can start from a deployment profile and target. [Laptop quickstart](site/getting-started/local-results.rst) · [Platform operations](site/guides/lifecycle.rst)
 
 Operators can retrieve a child bundle or a matrix by execution name directly from the results claim during a tracking outage. Reruns take their image and registered target from the recorded execution. Recovery and diagnostic collection share a bounded part of the finalizer window so deployment cleanup can proceed after a target timeout. [Results guide](site/guides/publish.rst)
 
@@ -548,7 +552,9 @@ Starting at v0.9.0 removes BenchFlow's dedicated render-service path along with 
 
 Study-specific assets live in the repository under `studies/`.
 
-One operational question remains. Decide whether held reservations need a maximum lifetime. They start without one; `bflow cluster status` and `bflow deploy list` make them visible.
+- **Creating a serving release.** `deploy render` and `deploy apply` currently take an Experiment or RunPlan. Creating a release from scratch therefore also selects a benchmark and metrics profile. A narrower request should describe the model, deployment profile, target and any features that affect the release. Waiting and deletion already use a saved deployment reference.
+- **Collecting target evidence.** `collect artifacts` and `collect metrics` currently need an Experiment, RunPlan or deployment reference and a bundle. Target pod diagnostics need a workload identity and Kubernetes access. Prometheus collection also needs selected queries and a measurement window. A laptop endpoint benchmark alone records neither a workload owner nor the target's monitoring configuration. Define a direct collection input for operators who already have the relevant target and query information. Reports over saved archives already work offline.
+- **Reservation lifetime.** Decide whether held reservations need a maximum lifetime. They start without one. `bflow cluster status` and `bflow deploy list` make them visible.
 
 ---
 

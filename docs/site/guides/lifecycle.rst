@@ -1,9 +1,12 @@
 Manage a deployment independently
 =================================
 
-Start from the experiment in :doc:`../getting-started/first-experiment` and
-an onboarded target with capacity for that model. Inspect the resolved plan
-and render the serving manifests before applying them.
+If you already have an inference URL, start with the
+:ref:`laptop endpoint quickstart <existing-endpoint-quickstart>`.
+To create a serving release, use the experiment in
+:doc:`../getting-started/first-experiment` and an onboarded target with capacity
+for that model. Inspect the resolved plan and render the serving manifests
+before applying them.
 
 .. code-block:: bash
 
@@ -45,6 +48,21 @@ and pass a release name and its execution namespace to ``deploy wait`` or
 Use ``bflow platform teardown smoke.yaml`` when removing the shared platform.
 Other serving reservations on the same target must drain first.
 
+Populate a local model cache
+----------------------------
+
+To download weights into a directory your machine can write, supply a Hugging
+Face model ID and the cache root. This operation needs access to the model
+repository, including ``HF_TOKEN`` for a gated model.
+
+.. code-block:: bash
+
+   bflow model download --model Qwen/Qwen3-0.6B --models-storage-path ./cache
+
+The command prints the prepared directory, ``cache/models/Qwen-Qwen3-0.6B``
+in this example. For a managed release, ``bflow model download smoke.yaml``
+uses the Experiment's configured models volume.
+
 
 Manage only platform prerequisites
 ----------------------------------
@@ -66,23 +84,3 @@ place of ``--cluster gpu-1``. Add ``--metrics-profile`` when provisioning
 shared tracing. An LMCache setup also requires its model name and a profile
 with a compatible runtime image. Direct vLLM releases use ``deploy`` and
 have no shared platform prerequisites.
-
-Benchmark an existing endpoint
-------------------------------
-
-Run a benchmark from the machine that can reach the endpoint. Install the
-load generator selected by the profile in that environment. The example uses
-GuideLLM 0.7.3, the server's base URL and its served model name. The smoke
-profile uses a single concurrent stream and the model's Hugging Face tokenizer.
-
-.. code-block:: bash
-
-   bflow benchmark run --target-url http://127.0.0.1:8000 --model Qwen/Qwen3-0.6B --benchmark-profile guidellm-smoke --bundle ./external-run
-   bflow report run ./external-run
-
-Open ``external-run/reports/run.html``. The bundle records the endpoint and
-benchmark configuration in ``metadata/endpoint-benchmark.json``. This form
-also accepts AIPerf, AgentX and Inference Perf profiles. Each benchmark
-attempt uses a fresh bundle directory. Deployment-side captures and
-deterministic replays that verify physical GPUs require a deployment reference
-or a RunPlan.

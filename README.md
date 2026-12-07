@@ -3,26 +3,33 @@
 [![Image build](https://github.com/albertoperdomo2/benchflow/actions/workflows/build-images.yaml/badge.svg)](https://github.com/albertoperdomo2/benchflow/actions/workflows/build-images.yaml)
 [![Documentation build](https://github.com/albertoperdomo2/benchflow/actions/workflows/docs.yaml/badge.svg)](https://github.com/albertoperdomo2/benchflow/actions/workflows/docs.yaml)
 
-BenchFlow runs repeatable LLM inference benchmarks on OpenShift. An experiment selects a model and deployment, benchmark and metrics profiles. The CLI resolves those choices into a RunPlan that you can inspect, submit to Tekton or use for one operation. Serving platforms include llm-d, RHOAI and direct vLLM.
+BenchFlow benchmarks LLM inference endpoints and turns the results into reports. You can use it from a laptop with an existing server, or run a managed experiment on OpenShift. An experiment combines a model with deployment, benchmark and metrics profiles. Tekton runs the resolved plan on llm-d, RHOAI or direct vLLM.
 
-## Start with local results
+## Check an existing endpoint
 
-Install BenchFlow from a checkout with Python 3.12 or newer. Import a GuideLLM result and open the generated HTML file.
+Install the CLI from a checkout with Python 3.12 or newer. Give it the base URL of a reachable OpenAI-compatible server to list its advertised model IDs.
 
 ```bash
 python -m pip install .
-bflow bundle init ./benchmarks.json --tool guidellm -o ./baseline
-bflow report run ./baseline
+bflow benchmark check --target-url http://127.0.0.1:8000
 ```
 
-The report is in `baseline/reports/run.html`. The tutorial includes a downloadable example. You can also publish this directory to MLflow, recover a historical run as a bundle, compare workloads, or plot collected Prometheus metrics. [Local quickstart](docs/site/getting-started/local-results.rst) · [MLflow and comparison guide](docs/site/guides/publish.rst)
-
-## Benchmark an existing endpoint
-
-From a machine with GuideLLM installed and network access to the server, supply its served model name and a benchmark profile. The resulting directory works with the same report and MLflow commands.
+Add `--model <served-id>` to verify one small text completion. To measure load, install the profile's benchmark tool on the calling machine. This example uses GuideLLM 0.7.3 and the named model's Hugging Face tokenizer.
 
 ```bash
 bflow benchmark run --target-url http://127.0.0.1:8000 --model Qwen/Qwen3-0.6B --benchmark-profile guidellm-smoke --bundle ./run
+bflow report run ./run
+```
+
+Open `run/reports/run.html` offline. To publish the bundle, set `MLFLOW_TRACKING_URI` to your store and run `bflow mlflow publish ./run --experiment inference`. [MLflow and comparison guide](docs/site/guides/publish.rst)
+
+## Start with local results
+
+If you already have native GuideLLM measurements, import them into a fresh bundle and build the report directly. The quickstart includes a downloadable results file. [Laptop quickstart and sample data](docs/site/getting-started/local-results.rst)
+
+```bash
+bflow bundle init ./benchmarks.json --tool guidellm -o ./baseline
+bflow report run ./baseline
 ```
 
 ## Start with an experiment

@@ -4,9 +4,26 @@ from pathlib import Path
 
 from ..contracts import ExecutionContext, ResolvedRunPlan, ValidationError
 from ..kube.executors import TargetCommand, select_executor
-from ..model import download_model
-from ..contracts.models import model_storage_relative_path
+from ..model import download_model, download_model_files
+from ..contracts.models import ModelSpec, ModelStorageSpec, model_storage_relative_path
 from ..remote_jobs import remote_run_plan_json
+
+
+def download_local_model(
+    name: str, *, models_storage_path: Path, skip_if_exists: bool = True
+) -> Path:
+    from huggingface_hub.utils import HFValidationError, validate_repo_id
+
+    try:
+        validate_repo_id(name)
+    except HFValidationError as exc:
+        raise ValidationError(f"Invalid Hugging Face model ID: {exc}") from exc
+    return download_model_files(
+        ModelSpec(name),
+        ModelStorageSpec(),
+        models_storage_path=models_storage_path,
+        skip_if_exists=skip_if_exists,
+    )
 
 
 def download_cached_model(

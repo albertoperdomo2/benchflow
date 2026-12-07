@@ -52,7 +52,13 @@ def test_quickstarts_from_the_public_site(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("KUBECONFIG", str(tmp_path / "no-cluster"))
     shutil.copy(SITE / "getting-started/benchmarks.json", "benchmarks.json")
-    _run_cli_block(_block("getting-started/local-results.rst", "bash"))
+    _run_cli_block(
+        _block(
+            "getting-started/local-results.rst",
+            "bash",
+            section="Plot a saved benchmark",
+        )
+    )
     assert (tmp_path / "baseline/reports/run.html").stat().st_size > 1000
     Path("smoke.yaml").write_text(
         _block("getting-started/first-experiment.rst", "yaml")
@@ -92,7 +98,7 @@ def test_existing_endpoint_quickstart_uses_the_local_runner(tmp_path, monkeypatc
     monkeypatch.setenv("KUBECONFIG", str(tmp_path / "no-cluster"))
     monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
     monkeypatch.delenv("BENCHFLOW_TARGET_JOB", raising=False)
-    source = "guides/lifecycle.rst"
+    source = "getting-started/local-results.rst"
     heading = "Benchmark an existing endpoint"
     invoked = []
 

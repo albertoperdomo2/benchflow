@@ -130,6 +130,9 @@ def test_endpoint_inherited_profile_partial_output_and_local_publication(
 
     extra = tmp_path / "profiles"
     extra.mkdir()
+    (extra / "deployment.yaml").write_text(
+        "kind: DeploymentProfile\nmetadata: {name: other-team}\nextends: missing-deployment\nspec: {}\n"
+    )
     (extra / "local.yaml").write_text(
         yaml.safe_dump(
             {
@@ -248,3 +251,59 @@ def test_standalone_refuses_an_existing_release_or_redirected_metadata(tmp_path)
     (redirected / "metadata").symlink_to(outside, target_is_directory=True)
     assert main(_arguments(redirected, "guidellm-smoke")) == 1
     assert not any(outside.iterdir())
+
+
+def test_check_runs_without_a_plan_profile_bundle_or_load_generator(
+    tmp_path, monkeypatch, capsys
+):
+    from io import BytesIO
+    import urllib.request
+
+    calls = []
+
+    def serve(request, **_):
+        calls.append((request.get_method(), request.full_url, request.data))
+        data = (
+            {"data": [{"id": MODEL}]}
+            if request.data is None
+            else {"choices": [{"text": "hello"}]}
+        )
+
+        class Reply(BytesIO):
+            status = 200
+
+        return Reply(json.dumps(data).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", serve)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("KUBECONFIG", str(tmp_path / "absent"))
+    monkeypatch.setenv("BENCHFLOW_PROFILES_PATH", str(tmp_path / "absent"))
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://unreachable.invalid")
+    args = ["benchmark", "check", "--target-url", f"{ENDPOINT}/proxy/v1/"]
+    assert main(args) == 0
+    assert capsys.readouterr().out.splitlines() == [MODEL]
+    assert [(method, url) for method, url, _ in calls] == [
+        ("GET", f"{ENDPOINT}/proxy/v1/models")
+    ]
+    assert main([*args, "--model", MODEL]) == 0
+    assert "Text completion succeeded" in capsys.readouterr().out
+    assert calls[-1][:2] == ("POST", f"{ENDPOINT}/proxy/v1/completions")
+    assert json.loads(calls[-1][2])["model"] == MODEL
+    assert not list(tmp_path.iterdir())
+
+
+def test_same_endpoint_accepts_versioned_url_at_service_boundary(tmp_path, monkeypatch):
+    from benchflow.config.inputs import resolve_endpoint_benchmark
+    from benchflow.contracts import BenchmarkOutcome
+    from benchflow.toolbox import benchmark
+
+    endpoint = resolve_endpoint_benchmark(ENDPOINT + "/v1/", MODEL, "guidellm-smoke")
+    root = tmp_path / "run"
+
+    def complete(_plan, *, target_url, **_):
+        assert target_url == ENDPOINT
+        return BenchmarkOutcome("2026-01-01T10:00:00Z", "2026-01-01T10:00:01Z")
+
+    monkeypatch.setattr(benchmark, "_execute_local", complete)
+    benchmark.run_plan_benchmark(endpoint, bundle=root, target_url=ENDPOINT + "/v1")
+    assert load_bundle(root).outcome == "succeeded"

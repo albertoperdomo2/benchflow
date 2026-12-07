@@ -45,7 +45,10 @@ def run_benchmark(
         def before_warmup():
             run_fixed_gpu_preflight(plan, output_dir / "replay" / "gpu-preflight.json")
 
-    environment = {**os.environ, **_configure_benchmark_runtime(), **plan.benchmark.env}
+    environment = dict(os.environ)
+    if not isinstance(plan, EndpointBenchmark):
+        environment.update(_configure_benchmark_runtime())
+    environment.update(plan.benchmark.env)
     environment["GUIDELLM_OUTPUT_DIR"] = str(output_dir)
     if on_load_generator_launch is not None:
         on_load_generator_launch()

@@ -1,3 +1,4 @@
+from ..waiting import check_endpoint
 from .artifacts import collect_plan_artifacts
 from .benchmark import (
     run_plan_benchmark,
@@ -13,6 +14,7 @@ from .platform import (
 )
 
 __all__ = [
+    "check_endpoint",
     "collect_plan_artifacts",
     "collect_plan_metrics",
     "download_cached_model",
