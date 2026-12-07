@@ -8,11 +8,14 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-from .measurements import metric_figure
+from .measurements import LoadMeasurement, metric_figure
+from .sources import ComparisonRun
+from ..benchmarks.registry import TOOLS
+from ..benchmarks.readers.forge import forge_run_roots
 
 from ..benchmarks.comparability import validate_runs_compatibility
 from ..benchmarks.metrics import (
-    METRIC_HISTORY_PATH,
+    metric_history_path,
     read_metric_history,
 )
 from ..bundle import BundleManifest, load_bundle
@@ -22,14 +25,6 @@ from ..json_io import read_object
 from ..contracts import ValidationError
 from ..plotting import REPORT_COLOR_PALETTE
 from .output import check_html_output
-
-
-_TOOLS = {
-    "guidellm": "GuideLLM",
-    "aiperf": "AIPerf",
-    "agentx": "AgentX",
-    "inference-perf": "Inference Perf",
-}
 
 
 def _read_profile_evidence(path: Path, manifest: BundleManifest) -> dict:
@@ -86,7 +81,7 @@ def _workload_params(root: Path, manifest: BundleManifest) -> list[dict[str, Any
                 sort_keys=True,
             )
         return [params]
-    if manifest.tool != "guidellm":
+    if TOOLS[manifest.tool].report_kind == "aiperf":
         from .aiperf import _comparison_dataset_label, _comparison_model_name
 
         summaries = AIPERF_READER.files(location)
@@ -127,63 +122,30 @@ def _workload_params(root: Path, manifest: BundleManifest) -> list[dict[str, Any
     return profiles or [params]
 
 
-def report_compare(
-    bundles: tuple[Path, ...], output: Path, *, forge_workload: str | None = None
-) -> Path:
-    """Render a local HTML comparison from same-tool bundles.
-
-    GuideLLM, AIPerf and AgentX plots show measured samples by their original
-    metric key and step. Raw summaries supply the same series used for publication.
-    Forge uses its workload-aware comparison renderer on local artifact trees.
-    """
+def _comparison_runs(bundles: tuple[Path, ...]) -> list[ComparisonRun]:
     if not bundles:
         raise ValidationError("Choose local benchmark bundles to compare")
-    roots = [path.resolve() for path in bundles]
+    roots = []
+    for path in bundles:
+        root = path.resolve()
+        children = []
+        if not (root / "bundle.json").exists():
+            children = forge_run_roots(root)
+            if root not in children:
+                for candidate in sorted(root.glob("*/bundle.json")):
+                    child = candidate.parent
+                    if child not in children and load_bundle(child).tool == "forge":
+                        children.append(child)
+        roots.extend(children or [root])
     if len(set(roots)) != len(roots):
         raise ValidationError("Choose distinct bundle directories to compare")
     manifests = [load_bundle(root) for root in roots]
-    tools = {manifest.tool for manifest in manifests}
-    if len(tools) != 1:
-        raise ValidationError(
-            f"Comparison requires one benchmark tool, found {', '.join(sorted(tools))}"
-        )
-    tool = tools.pop()
-    if tool == "forge":
-        from . import forge
-
-        if len({root.name for root in roots}) != len(roots):
-            raise ValidationError(
-                "Forge uses directory names as version labels. Choose distinct names."
-            )
-        check_html_output(output)
-        return forge.generate_report(
-            local_runs_dirs=roots,
-            forge_workload=forge_workload,
-            output_file=output,
-        )
-    if tool not in _TOOLS:
-        raise ValidationError(f"Local comparison reports do not support {tool!r}")
-    if forge_workload is not None:
-        raise ValidationError("--forge-workload applies only to Forge bundles")
-    if len(roots) < 2:
-        raise ValidationError("Choose at least two bundles to compare")
-
-    profiles = []
-    base_labels = [
-        manifest.version_label or root.name for root, manifest in zip(roots, manifests)
-    ]
-    label_counts = Counter(base_labels)
-    labels: set[str] = set()
-    series = defaultdict(list)
-    for index, (root, manifest) in enumerate(zip(roots, manifests)):
-        grouped = defaultdict(list)
-        for sample in read_metric_history(root, manifest):
-            grouped[sample.key].append(sample)
-        if not grouped:
-            raise ValidationError(f"No recorded benchmark measurements in {root}")
-        profiles.extend(_workload_params(root, manifest))
-        base = base_labels[index]
-        if label_counts[base] > 1 and base != root.name:
+    names = [m.version_label or root.name for root, m in zip(roots, manifests)]
+    counts = Counter(names)
+    labels = set()
+    runs = []
+    for root, m, base in zip(roots, manifests, names, strict=True):
+        if counts[base] > 1 and base != root.name:
             base = f"{base} ({root.name})"
         label = base
         suffix = 2
@@ -191,17 +153,32 @@ def report_compare(
             label = f"{base} ({suffix})"
             suffix += 1
         labels.add(label)
-        color = REPORT_COLOR_PALETTE[index % len(REPORT_COLOR_PALETTE)]
-        archived = (root / METRIC_HISTORY_PATH).is_file()
-        for key, samples in grouped.items():
-            series[key].append((label, color, archived, samples))
+        runs.append(ComparisonRun(root, m, label))
+    return runs
 
-    if not any(len(traces) > 1 for traces in series.values()):
+
+def _baseline_label(runs, baseline, *, allow_csv_version=False):
+    if not baseline:
+        return runs[0].label
+    exact = [run.label for run in runs if run.label == baseline]
+    matches = exact or [run.label for run in runs if run.matches_baseline(baseline)]
+    if allow_csv_version and not matches:
+        return baseline
+    if len(matches) != 1:
         raise ValidationError(
-            "The bundles have no recorded benchmark metrics in common"
+            f"Choose one baseline from: {', '.join(run.label for run in runs)}"
         )
+    return matches[0]
+
+
+def _workload_details(runs):
+    profiles = [
+        params for run in runs for params in _workload_params(run.root, run.manifest)
+    ]
     try:
-        model, profile = validate_runs_compatibility([{"params": p} for p in profiles])
+        model, description = validate_runs_compatibility(
+            [{"params": p} for p in profiles]
+        )
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
     for key in (
@@ -222,21 +199,172 @@ def report_compare(
             raise ValidationError(
                 f"Data profile mismatch for {key}: {', '.join(sorted(values))}"
             )
+    details = [f"Model {escape(str(model))}" if model else "Model unavailable"]
+    if datasets := sorted({str(p["dataset"]) for p in profiles if p.get("dataset")}):
+        details.append(f"Dataset {escape(datasets[0])}")
+    if description:
+        details.append(f"Data profile {escape(description)}")
+    return model, details
 
+
+def _metric_details(runs, kind):
+    series = defaultdict(list)
+    key_runs = defaultdict(set)
+    partial_requests = False
+    for i, run in enumerate(runs):
+        grouped = defaultdict(list)
+        archived = metric_history_path(run.root, run.manifest).is_file()
+        path = run.evidence("benchmark")
+        if kind == "guidellm" and path and not archived:
+            labels = {
+                "concurrency": "Target concurrency (requests)",
+                "request_rate": "Target request rate (requests/s)",
+                "max_concurrency": "Maximum concurrency (requests)",
+                "load_step": "Benchmark index",
+            }
+            for file in GUIDELLM_READER.files(path):
+                try:
+                    for axis, load, values in GUIDELLM_READER.measurements(
+                        file, partial=run.partial
+                    ):
+                        for key, value in values.items():
+                            grouped[key, labels[axis]].append(
+                                LoadMeasurement(value, load)
+                            )
+                except ValidationError:
+                    if not run.partial:
+                        raise
+        else:
+            for sample in read_metric_history(run.root, run.manifest):
+                grouped[sample.key, "Recorded metric step"].append(sample)
+        if not grouped:
+            if (
+                kind == "aiperf"
+                and run.partial
+                and path
+                and (path / "profile_export.jsonl").is_file()
+            ):
+                partial_requests = True
+                continue
+            raise ValidationError(f"No recorded benchmark measurements in {run.root}")
+        color = REPORT_COLOR_PALETTE[i % len(REPORT_COLOR_PALETTE)]
+        for (key, axis), samples in grouped.items():
+            series[key, axis].append((run.label, color, archived, samples))
+            key_runs[key].add(run.label)
+    if (
+        len(runs) > 1
+        and series
+        and not partial_requests
+        and not any(len(identities) > 1 for identities in key_runs.values())
+    ):
+        raise ValidationError(
+            "The bundles have no recorded benchmark metrics in common"
+        )
+    axes_per_metric = Counter(key for key, _ in series)
+    figures = []
+    for key, axis in sorted(series):
+        figure = metric_figure(key, series[key, axis], axis_title=axis)
+        if axes_per_metric[key] > 1:
+            figure.update_layout(title=f"{escape(key)} · {axis}")
+        figures.append(figure)
+    return figures
+
+
+def _metric_panels(runs, profile):
+    from .html import render_metric_panel
+    from .metric_profiles import build_metric_panel, parse_report_metrics_spec
+
+    if profile is None:
+        return []
+    archives = [(run.label, run.evidence("metrics")) for run in runs]
+    panels = [
+        build_metric_panel(spec=spec, archives=archives)
+        for spec in parse_report_metrics_spec(profile).metrics
+    ]
+    if not any(panel.traces for panel in panels):
+        raise ValidationError(
+            "The selected report profile has no matching series in the collected metrics"
+        )
+    return [render_metric_panel(panel, i) for i, panel in enumerate(panels, 1)]
+
+
+def report_compare(
+    bundles: tuple[Path, ...],
+    output: Path,
+    *,
+    forge_workload: str | None = None,
+    baseline: str | None = None,
+    profile: dict | None = None,
+    additional_csv: tuple[Path, ...] = (),
+) -> Path:
+    """Compare local native results with one explicit baseline and optional archived telemetry."""
     from .html import render_report_html
 
+    runs = _comparison_runs(bundles)
+    tools = {run.manifest.tool for run in runs}
+    if len(tools) != 1:
+        raise ValidationError(
+            f"Comparison requires one benchmark tool, found {', '.join(sorted(tools))}"
+        )
+    name = tools.pop()
+    tool = TOOLS.get(name)
+    if tool is None:
+        raise ValidationError(f"Local comparison reports do not support {name!r}")
+    kind = tool.report_kind
+    if forge_workload is not None and kind != "forge":
+        raise ValidationError("--forge-workload applies only to Forge bundles")
+    if additional_csv and kind not in {"guidellm", "forge"}:
+        raise ValidationError(
+            "--additional-csv applies only to GuideLLM and Forge comparisons"
+        )
+    if len(runs) < 2 and kind != "forge" and not additional_csv:
+        raise ValidationError("Choose at least two bundles to compare")
     check_html_output(output)
-    subtitle = ["Each point is a recorded measurement at its original metric step."]
-    subtitle.append(f"Model {escape(str(model))}" if model else "Model unavailable")
-    datasets = sorted({str(p["dataset"]) for p in profiles if p.get("dataset")})
-    if datasets:
-        subtitle.append(f"Dataset {escape(datasets[0])}")
-    if profile:
-        subtitle.append(f"Data profile {escape(profile)}")
+    if kind == "forge":
+        from .forge import forge_content
+
+        figures, sections = forge_content(
+            runs, forge_workload, baseline, additional_csv=additional_csv
+        )
+        details = [f"Workload {escape(forge_workload)}"] if forge_workload else []
+    else:
+        selected = _baseline_label(
+            runs, baseline, allow_csv_version=bool(additional_csv)
+        )
+        model, details = _workload_details(runs)
+        details.append(f"Baseline {escape(selected)}")
+        metrics = _metric_details(runs, kind)
+        figures, sections = [], []
+        if kind == "guidellm":
+            from .guide_comparison import comparison_content, native_inputs
+
+            figures, sections = comparison_content(
+                native_inputs(runs),
+                selected,
+                model=model,
+                additional_csv=additional_csv,
+                history_labels=[run.label for run in runs],
+            )
+        elif kind == "aiperf":
+            from .aiperf_comparison import comparison_content
+
+            figures, sections = comparison_content(runs, selected)
+        figures.extend(metrics)
+        if not figures and not sections:
+            raise ValidationError(
+                "No recorded benchmark measurements in the selected bundles"
+            )
+        details.extend(
+            f"{escape(run.label)} outcome {escape(run.manifest.outcome)}"
+            for run in runs
+            if run.partial
+        )
+    sections.extend(_metric_panels(runs, profile))
     render_report_html(
-        title=f"{_TOOLS[tool]} metric comparison",
-        subtitle_lines=subtitle,
-        figures=[metric_figure(key, series[key]) for key in sorted(series)],
+        title=f"{tool.label} metric comparison",
+        subtitle_lines=details,
+        figures=figures,
+        raw_sections=sections,
         output_path=output,
     )
     return output

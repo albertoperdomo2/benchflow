@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
@@ -14,10 +15,11 @@ from uuid import uuid4
 import yaml
 
 from . import kueue
-from .cluster import CommandError, require_any_command, run_command
+from .cluster import CommandError, require_any_command, run_command, use_kubeconfig
 from .contracts import ExecutionContext, ResolvedRunPlan, ValidationError
 from .contracts.deployment import DeploymentRef
 from .kube import target_plan
+from .kube.namespaces import TARGET_REGISTRATION_NAME, TARGET_REGISTRATION_NAMESPACE
 from .loaders import load_run_plan_data
 from .contracts.models import sanitize_name
 from .node_exclusive import (
@@ -29,7 +31,11 @@ from .node_exclusive import (
     reserve_nodes,
 )
 from .plans import scope_execution_release
-from .platform_state import platform_prepare_lock, setup_key_for_plan
+from .platform_state import (
+    base_setup_key_for_plan,
+    platform_prepare_lock,
+    setup_key_for_plan,
+)
 from .platforms import platform_for
 from .toolbox.platform import cleanup_lmcache, setup_platform, teardown_platform
 
@@ -130,12 +136,50 @@ def _save(owner, ref, path=None):
     _write_ref(path, ref)
 
 
+def _direct_credentials(plan):
+    target = plan.target_cluster
+    if target.kubeconfig and not target.kubeconfig_secret:
+        return str(Path(target.kubeconfig).expanduser().resolve())
+    return ""
+
+
+def _reference_context(reference):
+    path = Path(reference)
+    if path.is_file():
+        hint = json.loads(path.read_text()).get("owner_kubeconfig")
+        if hint and Path(hint).is_file():
+            return use_kubeconfig(hint)
+    # A relocated reference uses the operator's current target context.
+    return nullcontext()
+
+
+def _verify_unmanaged(plan):
+    # Read a known resource on the physical target. Changing the kubeconfig
+    # filename, current context or workload namespace cannot bypass admission.
+    with target_plan(plan):
+        try:
+            marker = _get(
+                "configmap", TARGET_REGISTRATION_NAME, TARGET_REGISTRATION_NAMESPACE
+            )
+        except CommandError as exc:
+            raise CommandError(
+                f"Cannot verify target registration. Direct mutations need get on "
+                f"ConfigMap {TARGET_REGISTRATION_NAMESPACE}/{TARGET_REGISTRATION_NAME}: {exc}"
+            ) from exc
+    if marker is not None:
+        data = marker.get("data") or {}
+        raise ValidationError(
+            f"This target is registered with Kueue as {data.get('target', '?')!r} in control namespace "
+            f"{data.get('control', '?')!r}. Use an onboarded execution namespace on the control cluster. "
+            f"For platform commands select --cluster {data.get('target', '?')}. For deploy apply "
+            "set spec.target_cluster.kubeconfig_secret in the Experiment or pass its resolved RunPlan."
+        )
+    return False
+
+
 def _registered(plan):
-    if plan.target_cluster.kubeconfig and not (
-        plan.target_cluster.kubeconfig_secret or plan.target_cluster.name
-    ):
-        # A direct target has no registration on this management cluster.
-        return False
+    if _direct_credentials(plan):
+        return _verify_unmanaged(plan)
     name = kueue.cluster_name_from_plan(plan)
     result = _api(
         "get", "clusterqueue", name, "--ignore-not-found", "-o", "name", check=False
@@ -145,12 +189,12 @@ def _registered(plan):
             "doesn't have a resource type" in result.stderr
             or "no matches for kind" in result.stderr
         ):
-            return False
+            return _verify_unmanaged(plan)
         raise CommandError(result.stderr or result.stdout)
     if result.stdout.strip():
         kueue.ensure_queue_registration(plan.execution.namespace, name)
         return True
-    return False
+    return _verify_unmanaged(plan)
 
 
 def _standalone_workload(plan, owner, name, action):
@@ -183,7 +227,9 @@ def _standalone_workload(plan, owner, name, action):
         requested_gpu_count=count,
         priority=plan.execution.priority,
         execution_labels=labels,
-        execution_annotations={kueue.SETUP_KEY_ANNOTATION: setup_key_for_plan(plan)},
+        execution_annotations={
+            kueue.SETUP_KEY_ANNOTATION: _operation_key(plan, action)
+        },
     )
     doc["metadata"].update(name=name, ownerReferences=[_owner_reference(owner)])
     doc["metadata"].setdefault("finalizers", []).append(kueue.OWNER_WORKLOAD_FINALIZER)
@@ -267,17 +313,33 @@ def _lookup(reference, namespace):
     return owner, actual
 
 
-def plan_for_reference(ref: Path | str, *, namespace="benchflow") -> ResolvedRunPlan:
-    owner, state = _lookup(ref, namespace)
-    plan = load_run_plan_data(json.loads(owner["data"]["run-plan.json"]))
+def plan_for_reference(ref: Path | str, *, namespace=None) -> ResolvedRunPlan:
+    with _reference_context(ref):
+        owner, state = _lookup(ref, namespace)
+    plan = _owner_plan(owner, state)
     return _placement_plan(plan, state)
 
 
+def _owner_plan(owner, ref):
+    plan = load_run_plan_data(json.loads(owner["data"]["run-plan.json"]))
+    if ref.owner_kubeconfig:
+        # A relocated snapshot can use the operator's current target context.
+        # The immutable owner digest still has to match the snapshot.
+        target_path = (
+            ref.owner_kubeconfig if Path(ref.owner_kubeconfig).is_file() else ""
+        )
+        plan = replace(
+            plan, target_cluster=replace(plan.target_cluster, kubeconfig=target_path)
+        )
+    return plan
+
+
 def confirm_ready(reference, namespace=None):
-    owner, ref = _lookup(reference, namespace)
-    if ref.phase == "Applied":
-        ref.phase = "Serving"
-        _save(owner, ref, Path(reference) if Path(reference).is_file() else None)
+    with _reference_context(reference):
+        owner, ref = _lookup(reference, namespace)
+        if ref.phase == "Applied":
+            ref.phase = "Serving"
+            _save(owner, ref, Path(reference) if Path(reference).is_file() else None)
 
 
 def _placement_plan(plan, ref):
@@ -355,6 +417,7 @@ def _scoped_request(plan, record: Path, execution_name="", preview=None):
                 original_digest,
                 scope,
                 execution=execution_name,
+                owner_kubeconfig=_direct_credentials(scoped),
             )
         try:
             _write_ref(record, ref, new=True)
@@ -442,25 +505,30 @@ def _deployment_lock(plan, owner):
 
 
 def apply_deployment(plan, *, reference: Path, execution_name=""):
+    with use_kubeconfig(_direct_credentials(plan)):
+        return _apply_deployment(
+            plan, reference=reference, execution_name=execution_name
+        )
+
+
+def _apply_deployment(plan, *, reference: Path, execution_name: str):
     output = reference.parent / "rendered-manifests"
     preview = output / "preview.json"
+    record = None
+    reviewed = None
+    if preview.is_file():
+        record = DeploymentRef(**json.loads(preview.read_text()))
+        if not record.manifest_digest:
+            raise ValidationError("The deployment preview is unfinished")
+        reviewed = _read_manifests(output / "preview.yaml", record.manifest_digest)
+    managed = _registered(plan)
     plan, ref = _scoped_request(plan, reference, execution_name, preview)
     if ref.phase in {"Deleted", "Deleting"}:
         raise ValidationError(
             f"Deployment {ref.release} was deleted or is being deleted"
         )
-    reviewed = None
-    if preview.is_file():
-        record = DeploymentRef(**json.loads(preview.read_text()))
-        if (
-            ref.scope != record.scope
-            or ref.plan_digest != record.plan_digest
-            or not record.manifest_digest
-        ):
-            raise ValidationError(
-                "The preview is unfinished or belongs to a different deployment"
-            )
-        reviewed = _read_manifests(output / "preview.yaml", record.manifest_digest)
+    if record and (ref.scope != record.scope or ref.plan_digest != record.plan_digest):
+        raise ValidationError("The preview belongs to a different deployment")
     doc = {
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -487,7 +555,7 @@ def apply_deployment(plan, *, reference: Path, execution_name=""):
         return ref
     if ref.phase in {"Deleting", "Deleted"}:
         raise ValidationError(f"Deployment {ref.release} is being deleted")
-    if _registered(plan):
+    if managed:
         if execution_name:
             workload = kueue.reservation_workload_by_execution_name(
                 ref.namespace, execution_name
@@ -589,13 +657,14 @@ def apply_deployment(plan, *, reference: Path, execution_name=""):
                 )
             entry["uid"] = meta["uid"]
             control.run(_save, owner, ref, reference)
+            platform.after_create(scoped, doc)
     ref.phase = "Applied"
     _save(owner, ref, reference)
     return ref
 
 
 def _delete_owned(owner, ref, path=None, *, as_runner=False):
-    plan = load_run_plan_data(json.loads(owner["data"]["run-plan.json"]))
+    plan = _owner_plan(owner, ref)
     ref.phase = "Deleting"
     _save(owner, ref, path)
     with (
@@ -633,6 +702,7 @@ def _delete_owned(owner, ref, path=None, *, as_runner=False):
                 "--ignore-not-found",
                 "--wait=true",
                 "--timeout=10m",
+                "--cascade=foreground",
             )
         # LMCache is keyed by this release. A failed cleanup holds its quota until retry.
         cleanup_lmcache(scoped)
@@ -673,15 +743,21 @@ def _delete_owned(owner, ref, path=None, *, as_runner=False):
     )
 
 
-def delete_deployment(ref, *, namespace="benchflow"):
+def delete_deployment(ref, *, namespace=None):
     path = Path(ref)
     if path.is_file() and json.loads(path.read_text()).get("phase") == "Deleted":
         return
-    owner, state = _lookup(ref, namespace)
-    _delete_owned(owner, state, path if path.is_file() else None)
+    with _reference_context(ref):
+        owner, state = _lookup(ref, namespace)
+        _delete_owned(owner, state, path if path.is_file() else None)
 
 
 def finalize_deployment(plan, *, reference: Path, execution_name: str):
+    with use_kubeconfig(_direct_credentials(plan)):
+        return _finalize_deployment(plan, reference, execution_name)
+
+
+def _finalize_deployment(plan, reference, execution_name):
     if not plan.stages.deploy:
         return
     if not reference.is_file():
@@ -698,12 +774,37 @@ def finalize_deployment(plan, *, reference: Path, execution_name: str):
     owner, ref = _lookup(reference, plan.execution.namespace)
     if ref.execution != execution_name:
         raise ValidationError(f"Deployment {ref.release} belongs to another execution")
-    if plan.stages.cleanup or not ref.resources:
-        _delete_owned(owner, ref, reference)
-    else:
-        _enroll_workload(owner, ref, transfer=True)
-        ref.phase = "Retained"
-        _save(owner, ref, reference)
+    _finish_deployment(plan, owner, ref, reference)
+
+
+def _finish_deployment(plan, owner, ref, path=None, *, as_runner=False):
+    """Transfer only a complete serving deployment. Hold quota on API errors."""
+    if ref.phase == "Retained":
+        return True
+    retain = not plan.stages.cleanup and ref.phase in {"Serving", "Applied", "Applying"}
+    if retain:
+        with target_plan(plan, as_runner=as_runner) as scoped:
+            # Intents are journaled before creation. Recover lost responses by UID
+            # and label rather than treating an intent list as a deployed model.
+            for entry in ref.resources:
+                obj = _get(entry["kind"], entry["name"], entry["namespace"]) or {}
+                meta = obj.get("metadata", {})
+                if (
+                    meta.get("labels", {}).get(OBJECT) != owner["metadata"]["uid"]
+                    or (entry.get("uid") and entry["uid"] != meta.get("uid"))
+                    or meta.get("deletionTimestamp")
+                ):
+                    retain = False
+                    break
+            if retain:
+                retain = bool(ref.resources) and platform_for(scoped).is_serving(scoped)
+    if not retain:
+        _delete_owned(owner, ref, path, as_runner=as_runner)
+        return False
+    _enroll_workload(owner, ref, transfer=True)
+    ref.phase = "Retained"
+    _save(owner, ref, path)
+    return True
 
 
 def list_deployments(namespace):
@@ -740,13 +841,31 @@ def platform_status(plan):
         )
 
 
-def _act_on_platform(action, plan, holder, *, as_runner=False):
-    with target_plan(plan, as_runner=as_runner) as scoped:
-        context = ExecutionContext(execution_name=holder)
-        if action == "setup":
-            return setup_platform(scoped, context=context)
-        teardown_platform(scoped, {}, context=context)
-        return {}
+def _act_on_platform(action, scoped, holder):
+    context = ExecutionContext(execution_name=holder)
+    if action == "setup":
+        return setup_platform(scoped, context=context)
+    teardown_platform(scoped, {}, context=context)
+    return {}
+
+
+def _operation_key(plan, action):
+    # Teardown drains every workload and removes the installed shared services.
+    # It does not configure a new model-specific cache or tracing setup.
+    return (
+        base_setup_key_for_plan(plan)
+        if action == "teardown"
+        else setup_key_for_plan(plan)
+    )
+
+
+def _operation_plan(data):
+    document = json.loads(data["run-plan.json"])
+    if document.get("kind") == "PlatformRequest":
+        from .platforms.request import PlatformRequest
+
+        return PlatformRequest.from_dict(document)
+    return load_run_plan_data(document)
 
 
 def _set_operation_phase(owner, phase, message=""):
@@ -757,27 +876,51 @@ def _set_operation_phase(owner, phase, message=""):
     )
 
 
-def _finish_platform_operation(owner):
+def _finish_platform_operation(owner, *, direct_kubeconfig=None):
     ns = owner["metadata"]["namespace"]
     name = owner["metadata"]["name"]
-    plan = load_run_plan_data(json.loads(owner["data"]["run-plan.json"]))
-    _set_operation_phase(owner, "Running")
-    try:
-        _act_on_platform(
-            owner["data"]["action"],
+    data = owner["data"]
+    plan = _operation_plan(data)
+    if (
+        not data["reservation"]
+        and direct_kubeconfig is not None
+        and _direct_credentials(plan)
+    ):
+        plan = replace(
             plan,
-            f"{name}-{uuid4().hex[:8]}",
-            as_runner=bool(owner["data"]["reservation"]),
+            target_cluster=replace(plan.target_cluster, kubeconfig=direct_kubeconfig),
         )
-    except Exception as exc:
-        _set_operation_phase(owner, "Retrying", str(exc))
-        raise
-    _set_operation_phase(owner, "Completed")
-    if owner["data"]["reservation"]:
+    control = copy_context()
+    with (
+        target_plan(plan, as_runner=bool(data["reservation"])) as scoped,
+        platform_prepare_lock(
+            require_any_command("oc", "kubectl"),
+            scoped.target_cluster.coordination_namespace,
+            holder_identity=name,
+            lease_name=f"{name}-worker",
+        ),
+    ):
+        # A previous controller or a second local client may have finished while
+        # this worker waited. Recheck under the target lease before making changes.
+        latest = control.run(_get, "configmap", name, ns)
+        if (
+            not latest
+            or latest["data"].get("generation") != data.get("generation")
+            or latest["data"]["phase"] == "Completed"
+        ):
+            return
+        control.run(_set_operation_phase, latest, "Running")
+        try:
+            _act_on_platform(data["action"], scoped, name)
+        except Exception as exc:
+            control.run(_set_operation_phase, latest, "Retrying", str(exc))
+            raise
+        control.run(_set_operation_phase, latest, "Completed")
+    if data["reservation"]:
         _api(
             "delete",
             "workload",
-            owner["data"]["reservation"],
+            data["reservation"],
             "-n",
             ns,
             "--ignore-not-found",
@@ -786,6 +929,13 @@ def _finish_platform_operation(owner):
 
 
 def platform_operation(plan, action, *, execution_name="", timeout=86400):
+    with use_kubeconfig(_direct_credentials(plan)):
+        return _platform_operation(
+            plan, action, execution_name=execution_name, timeout=timeout
+        )
+
+
+def _platform_operation(plan, action, *, execution_name, timeout):
     if action not in {"setup", "teardown"}:
         raise ValidationError(f"Unknown platform operation {action!r}")
     if execution_name:
@@ -801,7 +951,8 @@ def platform_operation(plan, action, *, execution_name="", timeout=86400):
                 raise ValidationError(
                     f"Execution {execution_name} has no admitted reservation"
                 )
-        return _act_on_platform(action, plan, execution_name)
+        with target_plan(plan) as scoped:
+            return _act_on_platform(action, scoped, execution_name)
     ns = plan.execution.namespace
     target = kueue.cluster_name_from_plan(plan)
     identity = _digest(
@@ -809,54 +960,76 @@ def platform_operation(plan, action, *, execution_name="", timeout=86400):
             target,
             plan.target_cluster.coordination_namespace,
             action,
-            setup_key_for_plan(plan),
+            _operation_key(plan, action),
         ]
     )[:24]
     name = f"bflow-platform-{identity}"
     managed = _registered(plan)
-    owner = _create_or_get(
-        {
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": {
-                "name": name,
-                "namespace": ns,
-                "labels": {ROLE: "platform-operation", ACTION: action},
-            },
-            "data": {
-                "run-plan.json": _dump(plan.to_dict()),
-                "action": action,
-                "phase": "Requested",
-                "reservation": f"{name}-hold" if managed else "",
-            },
-        }
-    )
+    # The slot is stable while work is active. Each later invocation starts a
+    # fresh generation, so a disconnected caller cannot leave behind a stale teardown result.
+    generation = uuid4().hex[:16]
+    request = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": name,
+            "namespace": ns,
+            "labels": {ROLE: "platform-operation", ACTION: action},
+        },
+        "data": {
+            "run-plan.json": _dump(plan.to_dict()),
+            "action": action,
+            "phase": "Requested",
+            "generation": generation,
+            "reservation": f"{name}-{generation}" if managed else "",
+        },
+    }
+    while True:
+        owner = _create_or_get(request)
+        if owner["data"]["phase"] != "Completed":
+            break
+        # The controller may have recorded completion before deleting the hold.
+        previous_reservation = owner["data"].get("reservation")
+        if previous_reservation:
+            _api(
+                "delete",
+                "workload",
+                previous_reservation,
+                "-n",
+                ns,
+                "--ignore-not-found",
+                "--wait=false",
+            )
+        owner["data"] = dict(request["data"])
+        result = _api("replace", "-f", "-", "-o", "json", document=owner, check=False)
+        if not result.returncode:
+            owner = json.loads(result.stdout)
+            break
+        if (
+            "conflict" not in result.stderr.lower()
+            and "has been modified" not in result.stderr.lower()
+        ):
+            raise CommandError(result.stderr or result.stdout)
+    generation = owner["data"].get("generation", "")
     reservation = owner["data"]["reservation"]
     if owner["data"]["phase"] != "Completed":
         if reservation:
             _standalone_workload(plan, owner, reservation, action)
         else:
-            _finish_platform_operation(owner)
+            _finish_platform_operation(
+                owner, direct_kubeconfig=plan.target_cluster.kubeconfig
+            )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status = _get("configmap", name, ns)
         if not status:
-            # Another watcher can acknowledge the completed operation.
-            return {"operation": name, "phase": "Completed"}
+            raise CommandError(
+                f"Platform operation {name} disappeared before completion could be confirmed"
+            )
         phase = status["data"]["phase"]
-        if phase == "Completed":
-            if reservation:
-                _api(
-                    "delete",
-                    "workload",
-                    reservation,
-                    "-n",
-                    ns,
-                    "--ignore-not-found",
-                    "--wait=false",
-                )
-            _api("delete", "configmap", name, "-n", ns, "--ignore-not-found")
-            return {"operation": name, "phase": phase}
+        # A new generation can replace ours only after completion on the target.
+        if status["data"].get("generation", "") != generation or phase == "Completed":
+            return {"operation": name, "phase": "Completed"}
         if phase == "Retrying":
             raise CommandError(
                 f"Platform {action} {name} is retrying: {status['data'].get('message')}"
@@ -899,7 +1072,7 @@ def recover_platform_operations(namespace, submit):
         workload = _get("workload", reservation, namespace)
         if workload is None:
             _standalone_workload(
-                load_run_plan_data(json.loads(data["run-plan.json"])),
+                _operation_plan(data),
                 owner,
                 reservation,
                 data["action"],
@@ -920,7 +1093,12 @@ def reconcile_owner_workload(namespace, workload):
         kueue.delete_reservation_workload(namespace, workload["metadata"]["name"])
         return False
     if OPERATION in labels:
-        return owner["data"]["phase"] != "Completed"
+        # A prior generation can still have a Workload awaiting finalization.
+        # It must never block or release the replacement generation.
+        return (
+            owner["data"]["reservation"] == workload["metadata"]["name"]
+            and owner["data"]["phase"] != "Completed"
+        )
     ref = _ref(owner)
     if (
         ref.phase in {"Deleted", "Deleting"}
@@ -933,10 +1111,5 @@ def reconcile_owner_workload(namespace, workload):
         run = _get("pipelinerun", ref.execution, namespace)
         if run is None or kueue._pipeline_run_finished(run):
             plan = load_run_plan_data(json.loads(owner["data"]["run-plan.json"]))
-            if plan.stages.cleanup or not ref.resources:
-                _delete_owned(owner, ref, as_runner=True)
-                return False
-            _enroll_workload(owner, ref, transfer=True)
-            ref.phase = "Retained"
-            _save(owner, ref)
+            return _finish_deployment(plan, owner, ref, as_runner=True)
     return True

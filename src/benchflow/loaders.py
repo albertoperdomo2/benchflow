@@ -10,6 +10,7 @@ from typing import Any
 
 from .llmd_layout import validate_repo_ref
 from .platforms.options import platform_options
+from .config.schema import validate_experiment_fields
 from .config.profiles import documents, file_document, read_mapping
 from .contracts.models import (
     resource_name,
@@ -184,6 +185,14 @@ def _positive_int(raw: Any, field_name: str) -> int | None:
     if parsed <= 0:
         raise ValidationError(f"{field_name} must be a positive integer")
     return parsed
+
+
+def _retention_seconds(value: object) -> int:
+    if isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)):
+        raise ValidationError(
+            "ttl_seconds_after_finished must be a nonnegative integer"
+        )
+    return int(value)
 
 
 def _optional_positive_int(raw: Any, field_name: str) -> int | None:
@@ -933,6 +942,8 @@ def load_experiment_data(raw: dict, path: Path | str = "experiment") -> Experime
     metadata = parse_metadata(raw)
     spec = raw.get("spec") or {}
 
+    validate_experiment_fields(spec)
+
     if set(spec.get("target_cluster") or {}) & {
         "name",
         "coordination_namespace",
@@ -954,8 +965,12 @@ def load_experiment_data(raw: dict, path: Path | str = "experiment") -> Experime
         ),
         namespace=resource_name(spec.get("namespace", "benchflow"), "spec.namespace"),
         _namespace_explicit="namespace" in spec,
-        service_account=str(spec.get("service_account", "benchflow-runner")),
-        ttl_seconds_after_finished=int(spec.get("ttl_seconds_after_finished", 3600)),
+        service_account=resource_name(
+            spec.get("service_account", "benchflow-runner"), "spec.service_account"
+        ),
+        ttl_seconds_after_finished=_retention_seconds(
+            spec.get("ttl_seconds_after_finished", 3600)
+        ),
         stages=StageSpec.from_dict(spec.get("stages")),
         mlflow=MlflowSpec.from_dict(spec.get("mlflow")),
         execution=ExecutionSpec.from_dict(spec.get("execution")),
@@ -1648,9 +1663,16 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
         metrics=metrics,
         stages=StageSpec.from_dict(raw.get("stages")),
         mlflow=MlflowSpec.from_dict(raw.get("mlflow")),
-        service_account=str(raw.get("service_account", "benchflow-runner")),
-        ttl_seconds_after_finished=int(raw.get("ttl_seconds_after_finished", 3600)),
+        service_account=resource_name(
+            raw.get("service_account", "benchflow-runner"), "service_account"
+        ),
+        ttl_seconds_after_finished=_retention_seconds(
+            raw.get("ttl_seconds_after_finished", 3600)
+        ),
     )
+
+    if plan.deployment.platform == "llm-d":
+        validate_repo_ref(plan.deployment.repo_ref)
 
     from .platforms.options import validate_features
 
@@ -1744,6 +1766,14 @@ def list_profile_entries(profiles_dir: Path | None = None) -> list[ProfileIndexE
     return entries
 
 
+# Resolve Experiment sources written before the direct-serving platform was renamed.
+_RENAMED_DEPLOYMENT_PROFILES = {
+    "rhaiis-raw-vllm": "vllm",
+    "rhaiis-glm-5-2-fp8-h200-node2": "vllm-glm-5-2-fp8-h200-node2",
+    "rhaiis-kimi-k3-tp8-dp4-ep32": "vllm-kimi-k3-tp8-dp4-ep32",
+}
+
+
 @dataclass(slots=True)
 class ProfileCatalog:
     deployments: dict[str, DeploymentProfile]
@@ -1771,6 +1801,8 @@ class ProfileCatalog:
         return cls(deployments=deployments, benchmarks=benchmarks, metrics=metrics)
 
     def require_deployment(self, name: str) -> DeploymentProfile:
+        if name not in self.deployments:
+            name = _RENAMED_DEPLOYMENT_PROFILES.get(name, name)
         try:
             return self.deployments[name]
         except KeyError as exc:

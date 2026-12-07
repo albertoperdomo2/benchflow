@@ -234,3 +234,31 @@ def test_generate_trace_distribution_report_skips_missing_traces(
     tmp_path: Path,
 ) -> None:
     assert generate_trace_distribution_report(artifacts_dir=tmp_path) is None
+
+
+def test_trace_report_uses_declared_bundle_paths(tmp_path):
+    from benchflow.bundle import BundleManifest, write_manifest
+
+    _write_trace_artifacts(tmp_path)
+    for old, new in (
+        ("traces", "capture"),
+        ("metadata.json", "metadata-copy.json"),
+        ("metadata", "plan"),
+    ):
+        (tmp_path / old).rename(tmp_path / new)
+    write_manifest(
+        tmp_path,
+        BundleManifest(
+            producer="external",
+            tool="aiperf",
+            evidence={
+                "traces": "capture",
+                "metadata.json": "metadata-copy.json",
+                "metadata": "plan",
+            },
+        ),
+    )
+    page = generate_trace_distribution_report(artifacts_dir=tmp_path).read_text()
+    assert "End-to-end latency" in page and "Empirical cumulative distribution" in page
+    assert "RHOAI 3.5 | H200 | TP 1 | PP 1 | R 1" in page
+    assert "rhoai-distributed-default-tracing" in page

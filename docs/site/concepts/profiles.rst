@@ -32,7 +32,8 @@ an inherited key. Only one parent is permitted. You can also set
 An explicit ``--profiles-dir`` selects the additional directory for that command.
 
 ``--set`` accepts YAML values under ``overrides``, ``model_overrides``, ``stages``,
-``mlflow``, ``execution`` and ``target``. Paths are relative to the experiment's
+``mlflow``, ``execution``, ``target`` and ``target_cluster``. You can also set
+``service_account`` or ``ttl_seconds_after_finished``. Paths are relative to the experiment's
 ``spec``. Quote values containing brackets or shell metacharacters. Escape a
 literal dot in a mapping key with a backslash. A saved RunPlan is immutable.
 

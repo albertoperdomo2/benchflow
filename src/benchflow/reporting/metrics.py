@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import plotly.graph_objects as go
-from plotly.offline import get_plotlyjs
+from .html import html_document
 
 from ..bundle import load_bundle
 from ..contracts import ValidationError
@@ -674,205 +674,7 @@ def _render_dashboard_html(
     run_cards_html = "".join(_run_card_html(item) for item in run_data)
     headline = "BenchFlow interactive Prometheus archive"
 
-    return f"""<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>BenchFlow Metrics Viewer</title>
-    <style>
-      :root {{
-        --bg: #ffffff;
-        --panel: #ffffff;
-        --panel-border: #000000;
-        --ink: #222222;
-        --muted: #666666;
-        --accent: #666666;
-        --shadow: none;
-      }}
-      * {{ box-sizing: border-box; }}
-      body {{
-        margin: 0;
-        min-height: 100vh;
-        color: var(--ink);
-        background: var(--bg);
-        font-family: Arial, sans-serif;
-      }}
-      .page {{
-        max-width: 1640px;
-        margin: 0 auto;
-        padding: 1.1rem 1.1rem 2.5rem;
-      }}
-      .hero {{
-        padding: 0 0 0.7rem;
-      }}
-      h1 {{
-        margin: 0;
-        font-size: 1.35rem;
-        line-height: 1.1;
-        font-weight: 700;
-        text-align: center;
-      }}
-      .run-grid {{
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-        gap: 0.6rem;
-        margin-top: 0.8rem;
-      }}
-      .run-card {{
-        background: var(--panel);
-        border: 1px solid var(--panel-border);
-        border-radius: 0;
-        box-shadow: var(--shadow);
-        padding: 0.7rem 0.75rem;
-      }}
-      .run-card-header {{
-        display: flex;
-        align-items: center;
-        gap: 0.7rem;
-        margin-bottom: 0.55rem;
-      }}
-      .run-card-header h3 {{
-        margin: 0;
-        font-size: 0.9rem;
-        line-height: 1.25;
-      }}
-      .run-card-body {{
-        display: grid;
-        gap: 0.32rem;
-      }}
-      .run-card-row {{
-        display: flex;
-        justify-content: space-between;
-        gap: 1rem;
-        font-size: 0.84rem;
-      }}
-      .run-card-row span {{
-        color: var(--muted);
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-        font-size: 0.68rem;
-      }}
-      .run-card-row strong {{
-        font-weight: 600;
-        text-align: right;
-      }}
-      .dashboard-section {{
-        margin-top: 1rem;
-      }}
-      .section-heading {{
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        margin-bottom: 0.55rem;
-        color: var(--accent);
-        font-size: 0.82rem;
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-      }}
-      .panel-grid {{
-        display: grid;
-        grid-template-columns: 1fr;
-        gap: 0.7rem;
-      }}
-      .panel {{
-        background: var(--panel);
-        border: 1px solid var(--panel-border);
-        border-radius: 0;
-        box-shadow: var(--shadow);
-        overflow: hidden;
-      }}
-      .panel-header {{
-        padding: 0.55rem 0.7rem 0;
-      }}
-      .panel-header h3 {{
-        margin: 0;
-        font-size: 0.85rem;
-        line-height: 1.25;
-        text-align: center;
-      }}
-      .chart-body {{
-        padding: 0.08rem 0.16rem 0.5rem;
-      }}
-      .stat-panel {{
-        padding: 0.9rem;
-        display: flex;
-        flex-direction: column;
-        justify-content: center;
-        min-height: 156px;
-      }}
-      .stat-panel-compare {{
-        justify-content: flex-start;
-      }}
-      .stat-value {{
-        font-size: 1.9rem;
-        margin-top: 0.8rem;
-        line-height: 1.1;
-      }}
-      .stat-subtitle {{
-        margin-top: 0.5rem;
-        color: var(--muted);
-        font-size: 0.82rem;
-        line-height: 1.45;
-      }}
-      .stat-compare-grid {{
-        display: grid;
-        gap: 0.55rem;
-        margin-top: 0.9rem;
-      }}
-      .stat-compare-row {{
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 1rem;
-        padding-bottom: 0.45rem;
-        border-bottom: 1px solid rgba(17, 24, 39, 0.06);
-      }}
-      .stat-compare-row:last-child {{
-        border-bottom: none;
-        padding-bottom: 0;
-      }}
-      .stat-compare-label {{
-        display: flex;
-        align-items: center;
-        gap: 0.55rem;
-        font-size: 0.86rem;
-      }}
-      .stat-compare-value {{
-        font-size: 0.92rem;
-        font-weight: 600;
-      }}
-      .run-swatch {{
-        display: inline-block;
-        width: 0.78rem;
-        height: 0.78rem;
-        border-radius: 0;
-        box-shadow: none;
-        flex: none;
-      }}
-      .span-3 {{ grid-column: span 1; }}
-      .span-4 {{ grid-column: span 1; }}
-      .span-5 {{ grid-column: span 1; }}
-      .span-6 {{ grid-column: span 1; }}
-      .span-7 {{ grid-column: span 1; }}
-      .span-8 {{ grid-column: span 1; }}
-      .span-9 {{ grid-column: span 1; }}
-      .span-10 {{ grid-column: span 1; }}
-      .span-11 {{ grid-column: span 1; }}
-      .span-12 {{ grid-column: span 1; }}
-      @media (max-width: 720px) {{
-        .page {{ padding: 1rem 0.9rem 2rem; }}
-        h1 {{ font-size: 1.18rem; }}
-        .panel-grid {{ grid-template-columns: 1fr; }}
-        .span-3, .span-4, .span-5, .span-6, .span-7, .span-8, .span-9, .span-10, .span-11, .span-12 {{
-          grid-column: span 1;
-        }}
-      }}
-    </style>
-    <script>{get_plotlyjs()}</script>
-  </head>
-  <body>
+    body = f"""
     <main class="page">
       <section class="hero">
         <h1>{html.escape(headline)}</h1>
@@ -880,9 +682,8 @@ def _render_dashboard_html(
       </section>
       {"".join(section_html)}
     </main>
-  </body>
-</html>
 """
+    return html_document("BenchFlow Metrics Viewer", body, stylesheet="metrics")
 
 
 def write_dashboard_page(

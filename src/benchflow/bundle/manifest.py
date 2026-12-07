@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import fcntl
+import logging
 import os
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
-from ..benchmarks.readers import AIPERF_READER, GUIDELLM_READER, INFERENCE_PERF_READER
+from ..runtime_images import is_inference_sim_image
+from ..benchmarks.registry import TOOLS
 from ..contracts import BundleManifest, ValidationError
 from ..json_io import read_object, write_object
 
@@ -33,11 +35,13 @@ EVIDENCE_ROOTS = frozenset(
 )
 
 
-def _positive_int(value: object, key: str) -> int | None:
+def _hardware_count(value: object, key: str) -> int | None:
     if value is None:
         return None
-    if type(value) is not int or value < 1:
-        raise ValidationError(f"{key} must be a positive integer")
+    minimum = 0 if key == "gpu_count" else 1
+    if type(value) is not int or value < minimum:
+        qualifier = "nonnegative" if minimum == 0 else "positive"
+        raise ValidationError(f"{key} must be a {qualifier} integer")
     return value
 
 
@@ -48,6 +52,50 @@ def _strings(data: dict, key: str) -> dict[str, str]:
     ):
         raise ValidationError(f"{key} must be an object with scalar values")
     return {name: str(value) for name, value in mapping.items()}
+
+
+def _archived_physical_gpus(root: Path, evidence: dict) -> int | None:
+    def document(name: str) -> dict:
+        path = _bundle_file(root, name)
+        if path.is_file():
+            try:
+                return read_object(path)
+            except ValidationError:
+                # Best-effort hardware recovery also serves interrupted bundles.
+                return {}
+        return {}
+
+    plan = document(f"{evidence.get('metadata', 'metadata')}/run-plan.json")
+    runtime = _section(_section(plan, "deployment"), "runtime")
+    if is_inference_sim_image(runtime.get("image", "")):
+        return 0
+    count = document(evidence.get("metadata.json", "metadata.json")).get("gpu_count")
+    if type(count) is int and count >= 0:
+        return count
+    if isinstance(count, str) and count.strip().isascii() and count.strip().isdigit():
+        return int(count)
+    return None
+
+
+def evidence_path(root: Path, name: str, relative: object) -> Path:
+    if not name or not isinstance(relative, str):
+        raise ValidationError(f"Invalid evidence entry {name!r}")
+    path = PurePosixPath(relative)
+    if (
+        not path.parts
+        or path.is_absolute()
+        or ".." in path.parts
+        or "\x00" in relative
+        or "\\" in relative
+        or path.parts[0] in {"bundle.json", "publish.json"}
+    ):
+        raise ValidationError(f"Invalid relative evidence path {relative!r}")
+    source = root / path
+    if not source.resolve().is_relative_to(root) or not source.exists():
+        raise ValidationError(
+            f"Missing evidence or path outside the bundle: {relative}"
+        )
+    return source
 
 
 def _manifest(root: Path, data: dict) -> BundleManifest:
@@ -63,35 +111,43 @@ def _manifest(root: Path, data: dict) -> BundleManifest:
     if not isinstance(evidence, dict):
         raise ValidationError("bundle.json requires an evidence mapping")
     for name, relative in evidence.items():
-        if not name or not isinstance(relative, str):
-            raise ValidationError(f"Invalid evidence entry {name!r}")
-        path = PurePosixPath(relative)
-        if (
-            not path.parts
-            or path.is_absolute()
-            or ".." in path.parts
-            or "\x00" in relative
-            or "\\" in relative
-            or path.parts[0] in {"bundle.json", "publish.json"}
-        ):
-            raise ValidationError(f"Invalid relative evidence path {relative!r}")
-        source = root / path
-        if not source.resolve().is_relative_to(root) or not source.exists():
-            raise ValidationError(
-                f"Missing evidence or path outside the bundle: {relative}"
-            )
+        evidence_path(root, name, relative)
     optional = {}
     for key in ("model", "version_label", "accelerator", "outcome", "error_summary"):
         value = data.get(key)
         if value is not None and not isinstance(value, str):
             raise ValidationError(f"{key} must be a string")
         optional[key] = value
+    lifecycle = data.get("mlflow_lifecycle", {})
+    if (
+        not isinstance(lifecycle, dict)
+        or lifecycle.keys() - {"start_time_ms", "end_time_ms"}
+        or any(type(value) is not int or value < 0 for value in lifecycle.values())
+        or (lifecycle and "start_time_ms" not in lifecycle)
+    ):
+        raise ValidationError(
+            "mlflow_lifecycle requires nonnegative integer run timestamps in milliseconds"
+        )
+    if (
+        "end_time_ms" in lifecycle
+        and lifecycle["end_time_ms"] < lifecycle["start_time_ms"]
+    ):
+        raise ValidationError("MLflow run end precedes run start")
+    topology = {
+        key: _hardware_count(data.get(key), key)
+        for key in ("gpu_count", "replicas", "tp")
+    }
+    if _strings(data, "tags").get("runtime_kind") == "inference-sim":
+        topology["gpu_count"] = 0
+    elif topology["gpu_count"] is None:
+        topology["gpu_count"] = _archived_physical_gpus(root, evidence)
     return BundleManifest(
         producer=data["producer"],
         tool=data["tool"],
         evidence=dict(evidence),
+        mlflow_lifecycle=dict(lifecycle),
         **optional,
-        **{k: _positive_int(data.get(k), k) for k in ("gpu_count", "replicas", "tp")},
+        **topology,
         **{
             k: _strings(data, k)
             for k in ("measurement_window", "grafana", "params", "tags", "steps")
@@ -118,17 +174,35 @@ def _bundle_file(root: Path, relative: str) -> Path:
 
 
 def inspect_bundle(
-    root: Path, *, tool: str | None = None, fallback_tool: str | None = None
+    root: Path,
+    *,
+    tool: str | None = None,
+    fallback_tool: str | None = None,
+    partial: bool = False,
 ) -> BundleManifest:
     """Describe the pre-manifest BenchFlow layout without writing into it."""
     root = root.resolve()
     if not root.is_dir():
         raise ValidationError(f"Bundle directory does not exist: {root}")
-    metadata_file = _bundle_file(root, "metadata.json")
-    metadata = read_object(metadata_file) if metadata_file.is_file() else {}
-    plan_file = _bundle_file(root, "metadata/run-plan.json")
-    plan = read_object(plan_file) if plan_file.is_file() else {}
-    benchmark = _section(plan, "benchmark")
+
+    def document(relative: str) -> dict:
+        path = _bundle_file(root, relative)
+        if path.is_file():
+            try:
+                return read_object(path)
+            except ValidationError as exc:
+                if not partial:
+                    raise
+                logging.getLogger(__name__).warning(
+                    "Preserving unreadable partial evidence: %s", exc
+                )
+        return {}
+
+    metadata = document("metadata.json")
+    plan = document("metadata/run-plan.json")
+    endpoint = {} if plan else document("metadata/endpoint-benchmark.json")
+    endpoint_profile = _section(endpoint, "profile")
+    benchmark = _section(plan, "benchmark") or _section(endpoint_profile, "spec")
     tracking = _section(plan, "mlflow")
     deployment = _section(plan, "deployment")
     profiles = _section(plan, "profiles")
@@ -142,23 +216,27 @@ def inspect_bundle(
     for location in (root / "benchmark", root / "results", root):
         if not location.is_dir():
             continue
-        aiperf = AIPERF_READER.files(location)
-        guide = GUIDELLM_READER.files(location)
-        inference = INFERENCE_PERF_READER.files(location)
-        if aiperf or guide or inference:
-            tool = tool or (
-                "aiperf" if aiperf else "guidellm" if guide else "inference-perf"
-            )
-            if location == root and len(guide) > 1:
+        for name, entry in TOOLS.items():
+            if tool and tool in TOOLS and entry.reader is not TOOLS[tool].reader:
+                continue
+            files = entry.reader.files(location)
+            if not files:
+                continue
+            tool = tool or name
+            if location == root and len(files) > 1 and entry.report_kind == "guidellm":
                 raise ValidationError(
                     "Import split GuideLLM files with bflow bundle init"
                 )
-            evidence["benchmark"] = (
-                location.name
-                if location != root
-                else (aiperf or guide or inference)[0].relative_to(root).as_posix()
-            )
+            if entry.report_kind != "forge":
+                evidence["benchmark"] = (
+                    location.name
+                    if location != root
+                    else files[0].relative_to(root).as_posix()
+                )
             break
+        else:
+            continue
+        break
     if tool is None:
         if "01__test" in evidence or (root / "artifacts" / "01__test").is_dir():
             tool = "forge"
@@ -170,7 +248,9 @@ def inspect_bundle(
             tool = fallback_tool
         else:
             raise ValidationError(f"Cannot determine the benchmark tool for {root}")
-    model = metadata.get("model_name") or _section(plan, "model").get("name")
+    model = metadata.get("model_name") or _section(plan or endpoint, "model").get(
+        "name"
+    )
     if isinstance(model, list):
         model = model[0] if len(model) == 1 else None
     topology = {}
@@ -186,9 +266,13 @@ def inspect_bundle(
             and value.strip().isdigit()
         ):
             value = int(value.strip())
-        if type(value) is int and value > 0:
+        if type(value) is int and value >= (0 if key == "gpu_count" else 1):
             topology[key] = value
     tags = _strings(tracking, "tags")
+    if is_inference_sim_image(runtime.get("image", "")):
+        tags["runtime_kind"] = "inference-sim"
+    if profile_name := _section(endpoint_profile, "metadata").get("name"):
+        tags["benchmark_profile"] = profile_name
     for key in ("deployment", "benchmark", "metrics"):
         if profiles.get(key):
             tags.setdefault(f"{key}_profile", profiles[key])
@@ -196,8 +280,7 @@ def inspect_bundle(
     mode = metadata.get("mode") or deployment.get("mode")
     if platform and mode:
         tags.setdefault("deployment_type", f"{platform}-{mode}")
-    archive_path = _bundle_file(root, "metrics/archive_index.json")
-    archive = read_object(archive_path) if archive_path.is_file() else {}
+    archive = document("metrics/archive_index.json")
     window = {
         k: archive[f"benchmark_{k}_time"]
         for k in ("start", "end")
@@ -212,12 +295,16 @@ def inspect_bundle(
             "evidence": evidence,
             "model": model,
             "version_label": metadata.get("version") or tracking.get("version"),
-            "accelerator": metadata.get("accelerator"),
+            "accelerator": metadata.get("accelerator")
+            or tags.get("accelerator")
+            or _section(deployment, "options").get("accelerator"),
             **topology,
             "tags": tags,
             "measurement_window": window,
             "grafana": metadata.get("grafana") or {},
-            "params": {
+            "params": {"target": endpoint["endpoint"]}
+            if endpoint.get("endpoint")
+            else {
                 k: metadata[k]
                 for k in (
                     "namespace",
@@ -256,7 +343,9 @@ def locked_bundle(root: Path):
 def write_manifest(root: Path, manifest: BundleManifest) -> None:
     root = root.resolve()
     data = manifest.to_dict()
-    _manifest(root, data)
+    validated = _manifest(root, data)
+    if validated.gpu_count is not None:
+        data["gpu_count"] = validated.gpu_count
     write_object(root / "bundle.json", data)
 
 

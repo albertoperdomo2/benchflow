@@ -53,52 +53,65 @@ def publish_files(
 
     if INDEX in local:
         raise ValidationError(f"{INDEX} is reserved for the MLflow artifact path index")
-    mapped = {}
-    # Non-benchmark files retain their local path. When two outputs target the
-    # same legacy path, keep the benchmark file under its original benchmark/ path.
-    remote = {
-        key: path for key, path in local.items() if not key.startswith("benchmark/")
-    }
-    occupied = set(remote) | {"bundle.json", INDEX}
+    mapped: dict[str, str] = {}
+    remote = dict(local)
+    occupied = set(local) | {"bundle.json", INDEX}
     directories = {
         parent.as_posix() for key in occupied for parent in PurePosixPath(key).parents
-    }
-    for name, path in sorted(local.items()):
-        if not name.startswith("benchmark/"):
-            continue
-        relative = Path(name).relative_to("benchmark")
-        destination = name
-        if manifest.tool == "guidellm":
-            prefix = _benchmark_workspace_artifact_root(relative)
-            destination = (PurePosixPath(prefix) / relative).as_posix()
-            if (
-                destination in occupied
-                or destination in directories
-                or any(
-                    p.as_posix() in occupied for p in PurePosixPath(destination).parents
-                )
-            ):
-                destination = name
-        remote[destination] = path
+    } | empty_directories
+
+    def add_alias(destination: str, source: str) -> bool:
+        parents = {p.as_posix() for p in PurePosixPath(destination).parents}
+        if destination in occupied or destination in directories or parents & occupied:
+            return False
+        remote[destination] = local[source]
+        mapped[destination] = source
         occupied.add(destination)
-        directories.update(p.as_posix() for p in PurePosixPath(destination).parents)
-        if destination != name:
-            mapped[destination] = name
+        directories.update(parents)
+        return True
+
+    benchmark_root = Path(manifest.evidence.get("benchmark", "benchmark"))
+    benchmark_files = {}
+    for name in sorted(local):
+        source = Path(name)
+        if source == benchmark_root:
+            relative = Path(source.name)
+        elif source.is_relative_to(benchmark_root):
+            relative = source.relative_to(benchmark_root)
+        else:
+            continue
+        benchmark_files[relative.as_posix()] = name
+        if relative.name.startswith("."):
+            continue
+        if manifest.tool != "guidellm":
+            add_alias((Path("benchmark") / relative).as_posix(), name)
+        prefix = _benchmark_workspace_artifact_root(relative)
+        destination = (PurePosixPath(prefix) / relative).as_posix()
+        # AIPerf, AgentX and Inference Perf logged native benchmark/ paths
+        # directly. The workspace uploader added extension-based aliases for
+        # every tool. GuideLLM wrote its JSON and console logs at the aliases.
+        added = add_alias(destination, name)
+        if manifest.tool == "guidellm" and source.is_relative_to("benchmark"):
+            # Earlier receipts classified files below benchmark/ using their
+            # physical path even if the manifest selected one nested file.
+            physical = source.relative_to("benchmark")
+            if physical != relative:
+                old_alias = (
+                    PurePosixPath(_benchmark_workspace_artifact_root(physical))
+                    / physical
+                )
+                add_alias(old_alias.as_posix(), name)
+            if added:
+                del remote[name]
 
     # Pipeline runs historically published the two pre-warmup files both
     # under warmup/ and alongside the other JSON results and console logs.
     if manifest.tool == "guidellm":
         for filename in ("pre_warmup_output.json", "pre_warmup_output_console.log"):
-            source = f"benchmark/{filename}"
+            source = benchmark_files.get(filename)
             alias = f"warmup/{filename}"
-            if (
-                source in local
-                and alias not in occupied
-                and alias not in directories
-                and "warmup" not in occupied
-            ):
-                remote[alias] = local[source]
-                mapped[alias] = source
+            if source is not None:
+                add_alias(alias, source)
 
     index = scratch / "bundle-artifacts.json"
     json_file(
@@ -116,9 +129,13 @@ def publish_files(
     return remote
 
 
-def _historical_path(remote: str) -> str:
+def _historical_path(remote: str, sizes: dict[str, int]) -> str:
     path = artifact_path(remote)
     prefix, *tail = path.parts
+    if tail and prefix in {"results", "logs", "reports"}:
+        native = PurePosixPath("benchmark", *tail).as_posix()
+        if native in sizes:
+            return native
     if tail and prefix in {"results", "warmup"}:
         return PurePosixPath("benchmark", *tail).as_posix()
     if prefix == "replay":
@@ -163,20 +180,32 @@ def download_files(client, run_id: str, root: Path, cache: Path) -> None:
                 raise ValidationError(f"Invalid empty bundle directory {value!r}")
             (root / value).mkdir(parents=True, exist_ok=True)
         mapping = index["paths"]
+        benchmark = PurePosixPath("benchmark")
+        if "bundle.json" in sizes:
+            portable = read_object(fetch("bundle.json")).get("evidence")
+            if isinstance(portable, dict) and "benchmark" in portable:
+                benchmark = artifact_path(portable["benchmark"])
+                if benchmark.parts[0] in {"bundle.json", "publish.json"}:
+                    raise ValidationError(
+                        "Invalid benchmark evidence in MLflow bundle index"
+                    )
         for source, target in mapping.items():
+            target_path = artifact_path(target)
             if (
-                source not in sizes
-                or not isinstance(target, str)
-                or not target.startswith("benchmark/")
+                source in {"bundle.json", INDEX}
+                or source not in sizes
+                or target == INDEX
+                or not target_path.is_relative_to(benchmark)
             ):
                 raise ValidationError(f"Invalid MLflow bundle mapping for {source!r}")
-            artifact_path(target)
 
     for name in sorted(sizes):
         if name == INDEX:
             continue
         local = (
-            mapping.get(name, name) if mapping is not None else _historical_path(name)
+            mapping.get(name, name)
+            if mapping is not None
+            else _historical_path(name, sizes)
         )
         if artifact_path(local).parts[0] == "publish.json":
             raise ValidationError(
@@ -185,8 +214,12 @@ def download_files(client, run_id: str, root: Path, cache: Path) -> None:
         dest = root / local
         src = fetch(name)
         if dest.exists():
-            if not dest.is_file() or not filecmp.cmp(src, dest, shallow=False):
+            if dest.is_file() and filecmp.cmp(src, dest, shallow=False):
+                continue
+            # An unindexed run can have both a native console file and a
+            # different cluster log at the would-be alias. Keep both bytes.
+            if mapping is not None or name == local or (root / name).exists():
                 raise ValidationError(f"Conflicting MLflow artifacts map to {local!r}")
-            continue
+            dest = root / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         src.replace(dest)

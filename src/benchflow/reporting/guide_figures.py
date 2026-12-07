@@ -18,7 +18,7 @@ from ..reporting.guidellm import (
     select_ccdf_levels,
     temporal_bins,
 )
-from ..benchmark.load_axis import format_load_value
+from ..benchmarks.load_axis import format_load_value
 
 
 PLOTLY_CONFIG = {

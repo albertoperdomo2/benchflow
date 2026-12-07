@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import time
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from ..cluster import (
 )
 from ..llmd_layout import recipe_gateway_name as _llmd_recipe_gateway_name
 from ..llmd_epp import resolve_llmd_epp_identity
+from ..llmd_layout import LLMD_REVISION_ANNOTATION, router_release_name
 from ..features.pods import patch_runtime_pod
 from ..profiling.nsys import enabled as nsys_enabled
 from ..serving_diagnostics import (
@@ -254,14 +256,6 @@ def _llmd_router_chart_settings(
 
 def _llmd_recipe_gateway_dir(checkout_dir: Path) -> Path:
     return checkout_dir / "guides" / "recipes" / "gateway" / "istio"
-
-
-def _llmd_recipe_scheduler_release_name(plan: ResolvedRunPlan) -> str:
-    return f"gaie-{plan.deployment.release_name}"
-
-
-def _llmd_recipe_scheduler_release_name_for(release_name: str) -> str:
-    return f"gaie-{release_name}"
 
 
 def _llmd_router_epp_selectors_for_release(
@@ -927,8 +921,8 @@ def _patch_scheduler_values(
         secret_ref = value_from.get("secretKeyRef")
         if not isinstance(secret_ref, dict):
             continue
-        secret_ref["name"] = "huggingface-token"
-    _rewrite_huggingface_secret_refs(values)
+        secret_ref["name"] = plan.resources.hf_secret
+    _rewrite_huggingface_secret_refs(values, plan.resources.hf_secret)
 
     if plan.deployment.scheduler_image:
         image = epp.setdefault("image", {})
@@ -1058,18 +1052,19 @@ def _patch_inference_sim_modelserver(
     }
 
 
-def _rewrite_huggingface_secret_refs(value: Any) -> None:
+def _rewrite_huggingface_secret_refs(value: Any, secret: str) -> None:
     if isinstance(value, dict):
         secret_ref = value.get("secretKeyRef")
-        if isinstance(secret_ref, dict) and str(secret_ref.get("name") or "") == (
-            "llm-d-hf-token"
-        ):
-            secret_ref["name"] = "huggingface-token"
+        if isinstance(secret_ref, dict) and str(secret_ref.get("name") or "") in {
+            "llm-d-hf-token",
+            "huggingface-token",
+        }:
+            secret_ref["name"] = secret
         for child in value.values():
-            _rewrite_huggingface_secret_refs(child)
+            _rewrite_huggingface_secret_refs(child, secret)
     elif isinstance(value, list):
         for child in value:
-            _rewrite_huggingface_secret_refs(child)
+            _rewrite_huggingface_secret_refs(child, secret)
 
 
 def _apply_recipe_storage_offloading(
@@ -1290,7 +1285,7 @@ def _patch_recipe_modelserver_overlay(plan: ResolvedRunPlan, overlay_dir: Path) 
         secret_ref = value_from.get("secretKeyRef")
         if not isinstance(secret_ref, dict):
             continue
-        secret_ref["name"] = "huggingface-token"
+        secret_ref["name"] = plan.resources.hf_secret
         hf_token_rewritten = True
     effective_env = {
         "CUDA_VISIBLE_DEVICES": _cuda_visible_devices(runtime.tensor_parallelism),
@@ -1304,7 +1299,10 @@ def _patch_recipe_modelserver_overlay(plan: ResolvedRunPlan, overlay_dir: Path) 
             {
                 "name": "HF_TOKEN",
                 "valueFrom": {
-                    "secretKeyRef": {"name": "huggingface-token", "key": "HF_TOKEN"}
+                    "secretKeyRef": {
+                        "name": plan.resources.hf_secret,
+                        "key": "HF_TOKEN",
+                    }
                 },
             }
         )
@@ -1561,7 +1559,11 @@ def _pods_ready(
     ready = 0
     for item in items:
         statuses = item.get("status", {}).get("containerStatuses") or []
-        if statuses and all(bool(status.get("ready")) for status in statuses):
+        if (
+            not item.get("metadata", {}).get("deletionTimestamp")
+            and statuses
+            and all(bool(status.get("ready")) for status in statuses)
+        ):
             ready += 1
     return total > 0 and ready == total, ready, total
 
@@ -1585,13 +1587,13 @@ def _gateway_exists(namespace: str, release_name: str, kubectl_cmd: str) -> bool
             _llmd_recipe_gateway_name(release_name),
             "-n",
             namespace,
+            "--ignore-not-found",
             "-o",
             "name",
         ],
         capture_output=True,
-        check=False,
     )
-    return result.returncode == 0
+    return bool(result.stdout.strip())
 
 
 def _httproute_exists(
@@ -1599,7 +1601,7 @@ def _httproute_exists(
     release_name: str,
     kubectl_cmd: str,
 ) -> bool:
-    route_name = f"gaie-{release_name}"
+    route_name = router_release_name(release_name)
     result = run_command(
         [
             kubectl_cmd,
@@ -1608,13 +1610,13 @@ def _httproute_exists(
             route_name,
             "-n",
             namespace,
+            "--ignore-not-found",
             "-o",
             "name",
         ],
         capture_output=True,
-        check=False,
     )
-    if result.returncode == 0:
+    if result.stdout.strip():
         return True
 
     result = run_command(
@@ -1625,57 +1627,62 @@ def _httproute_exists(
             "-n",
             namespace,
             "-l",
-            "app.kubernetes.io/instance="
-            f"{_llmd_recipe_scheduler_release_name_for(release_name)}",
+            f"app.kubernetes.io/instance={router_release_name(release_name)}",
+            "--ignore-not-found",
             "-o",
             "name",
         ],
         capture_output=True,
-        check=False,
     )
-    return result.returncode == 0 and bool(str(result.stdout or "").strip())
+    return bool(result.stdout.strip())
+
+
+@dataclass(frozen=True)
+class _Readiness:
+    epp: tuple[bool, int, int]
+    model: tuple[bool, int, int]
+    gateway: bool
+    route: bool
+
+    @property
+    def ready(self):
+        return self.epp[0] and self.model[0] and self.gateway and self.route
+
+
+def readiness(plan: ResolvedRunPlan, kubectl: str) -> _Readiness:
+    namespace, release = plan.deployment.namespace, plan.deployment.release_name
+    standalone = plan.deployment.gateway == "standalone"
+    model_selector = f"{_BENCHFLOW_RELEASE_LABEL}={release},{_BENCHFLOW_GUIDE_LABEL}={_llmd_recipe_guide_name(plan)}"
+    selectors = _llmd_router_epp_selectors_for_release(
+        namespace, release, plan.deployment.gateway, kubectl
+    )
+    return _Readiness(
+        _pods_ready_any(namespace, selectors, kubectl),
+        _pods_ready(namespace, model_selector, kubectl),
+        standalone or _gateway_exists(namespace, release, kubectl),
+        standalone or _httproute_exists(namespace, release, kubectl),
+    )
 
 
 def _verify_deployment(plan: ResolvedRunPlan, timeout_seconds: int) -> None:
     kubectl = require_any_command("oc", "kubectl")
     namespace, release = plan.deployment.namespace, plan.deployment.release_name
     gateway = plan.deployment.gateway
-    model_selector = f"{_BENCHFLOW_RELEASE_LABEL}={release},{_BENCHFLOW_GUIDE_LABEL}={_llmd_recipe_guide_name(plan)}"
     deadline = time.monotonic() + timeout_seconds
     last_snapshot = None
     step(f"Waiting for llm-d deployment {release} in namespace {namespace}")
     while time.monotonic() < deadline:
-        selectors = _llmd_router_epp_selectors_for_release(
-            namespace, release, gateway, kubectl
-        )
-        epp_ready, epp_count, epp_total = _pods_ready_any(namespace, selectors, kubectl)
-        model_ready, model_count, model_total = _pods_ready(
-            namespace, model_selector, kubectl
-        )
-        gateway_ready = gateway == "standalone" or _gateway_exists(
-            namespace, release, kubectl
-        )
-        route_ready = gateway == "standalone" or _httproute_exists(
-            namespace, release, kubectl
-        )
-        snapshot = (
-            epp_count,
-            epp_total,
-            model_count,
-            model_total,
-            gateway_ready,
-            route_ready,
-        )
+        snapshot = readiness(plan, kubectl)
         if snapshot != last_snapshot:
             detail(
-                f"EPP {epp_count}/{epp_total} pods ready, model server {model_count}/{model_total} pods ready"
+                f"EPP {snapshot.epp[1]}/{snapshot.epp[2]} pods ready, model server {snapshot.model[1]}/{snapshot.model[2]} pods ready"
             )
             if gateway != "standalone":
                 detail(
-                    f"Gateway present: {gateway_ready}, HTTPRoute present: {route_ready}"
+                    f"Gateway present: {snapshot.gateway}, HTTPRoute present: {snapshot.route}"
                 )
             last_snapshot = snapshot
-        if epp_ready and model_ready and gateway_ready and route_ready:
+        if snapshot.ready:
             success(f"llm-d deployment {release} is ready")
             return
         time.sleep(10)
@@ -1727,7 +1734,7 @@ def _build_llmd(plan: ResolvedRunPlan, output: Path, checkout: Path) -> list[dic
     argv = [
         "helm",
         "template",
-        _llmd_recipe_scheduler_release_name(plan),
+        router_release_name(plan.deployment.release_name),
         chart,
         "--version",
         version,
@@ -1773,4 +1780,13 @@ def _build_llmd(plan: ResolvedRunPlan, output: Path, checkout: Path) -> list[dic
                 "helm.sh/hook"
             )
         )
+    # Services stay with the release, including a retained deployment collected
+    # later from another workspace. Stamp the revision actually used to render it.
+    for doc in docs:
+        if doc["kind"] == "Service":
+            meta = doc["metadata"]
+            meta.setdefault("labels", {})[_BENCHFLOW_RELEASE_LABEL] = (
+                plan.deployment.release_name
+            )
+            meta.setdefault("annotations", {})[LLMD_REVISION_ANNOTATION] = revision
     return docs + render_epp_pprof_rbac(plan)

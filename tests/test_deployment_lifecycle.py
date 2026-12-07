@@ -22,6 +22,7 @@ class Cluster:
         self.fail_kind = ""
         self.fail_delete = False
         self.writes = []
+        self.resource_deletes = []
 
     def object(self, kind, name, ns="benchflow"):
         return self.objects.get((kind.lower(), ns, name))
@@ -77,6 +78,7 @@ class Cluster:
             return CompletedProcess(args, 0, "", "")
         assert cmd == "delete", args
         if "--field-selector" in args:
+            self.resource_deletes.append(args)
             if self.fail_delete:
                 raise life.CommandError("simulated deletion failure")
             name = args[args.index("--field-selector") + 1].removeprefix(
@@ -98,13 +100,21 @@ def cluster(monkeypatch):
     state = Cluster()
     monkeypatch.setattr(life, "_api", state.api)
     monkeypatch.setattr(life, "_deployment_lock", lambda *_: nullcontext())
+    monkeypatch.setattr(life, "platform_prepare_lock", lambda *_, **kw: nullcontext())
     monkeypatch.setattr(life, "target_plan", lambda plan, **kwargs: nullcontext(plan))
 
     def no_live(*args, **kwargs):
         pytest.fail("A lifecycle test attempted a real cluster operation")
 
     monkeypatch.setattr("benchflow.cluster.run_command", no_live)
-    monkeypatch.setattr(life, "_registered", lambda plan: False)
+    monkeypatch.setattr(
+        "benchflow.kube.namespaces.current_namespace", lambda: "benchflow"
+    )
+    monkeypatch.setattr("benchflow.kube.namespaces.config_data", lambda *_: None)
+    monkeypatch.setattr(
+        "benchflow.platforms.run_command", lambda cmd, **_: state.api(*cmd[1:])
+    )
+    monkeypatch.setattr("benchflow.llmd_epp.run_json_command", no_live)
     monkeypatch.setattr(
         "benchflow.platform_state.load_cluster_platform_state", lambda *a: {}
     )
@@ -206,6 +216,12 @@ def test_pipeline_cancellation_holds_until_deleted_or_transferred(
     path = tmp_path / "deployment-ref.json"
     ref = life.apply_deployment(plan, reference=path, execution_name="run")
     assert ref.reservation == "original"
+    # The model started serving before cancellation, even though the wait task
+    # did not get to journal the Serving phase.
+    model = next(
+        resource for resource in ref.resources if resource["kind"] == "Deployment"
+    )
+    cluster.object(model["kind"], model["name"])["status"] = {"readyReplicas": 1}
     # Stop without running the finalizer. The controller reads the owner after cancellation.
     life._create_or_get(
         {
@@ -286,8 +302,22 @@ def test_exclusive_teardown_blocks_same_key_and_restarts_from_its_owner(
     life.recover_platform_operations("benchflow", lambda key, func, owner: func(owner))
     assert actions == ["teardown"]
     assert cluster.object("workload", reservation) is None
+    # No CLI acknowledged the completed operation. A later request, e.g.
+    # following a reinstall, must take a new exclusive hold and act again.
+    holds = []
+
+    def admit_and_reconcile(_):
+        hold = next(o for (k, _, _), o in cluster.objects.items() if k == "workload")
+        holds.append(hold["metadata"]["name"])
+        hold["status"] = {"conditions": [{"type": "Admitted", "status": "True"}]}
+        life.recover_platform_operations(
+            "benchflow", lambda key, func, owner: func(owner)
+        )
+
+    monkeypatch.setattr(life.time, "sleep", admit_and_reconcile)
     assert life.platform_operation(plan, "teardown")["phase"] == "Completed"
-    assert actions == ["teardown"]
+    assert actions == ["teardown", "teardown"]
+    assert holds and holds[0] != reservation
 
 
 def test_onboarded_preview_and_apply_use_the_same_reviewed_manifests(
@@ -528,3 +558,480 @@ def test_deploy_list_uses_control_registry_from_current_workload_context(
         "team-a",
         "team-b",
     }
+
+
+@pytest.mark.parametrize("finalized_by", ["controller", "pipeline"])
+@pytest.mark.parametrize("partial", [True, False])
+def test_unready_or_partial_run_cleans_owned_objects_before_releasing_gpu(
+    cluster, plan, tmp_path, monkeypatch, finalized_by, partial
+):
+    """Retaining a healthy model never transfers quota to an unfinished apply."""
+    plan = replace(plan, stages=replace(plan.stages, cleanup=False))
+    hold = life._create_or_get(
+        {
+            "apiVersion": kueue.KUEUE_API_VERSION,
+            "kind": "Workload",
+            "metadata": {
+                "name": "original",
+                "namespace": "benchflow",
+                "labels": {kueue.EXECUTION_NAME_LABEL: "run"},
+            },
+            "status": {"conditions": [{"type": "Admitted", "status": "True"}]},
+        }
+    )
+    monkeypatch.setattr(life, "_registered", lambda _p: True)
+    monkeypatch.setattr(
+        kueue, "reservation_workload_by_execution_name", lambda *_: hold
+    )
+    path = tmp_path / "deployment-ref.json"
+    if partial:
+        cluster.fail_kind = "Deployment"
+        with pytest.raises(life.CommandError, match="applying"):
+            life.apply_deployment(plan, reference=path, execution_name="run")
+    else:
+        life.apply_deployment(plan, reference=path, execution_name="run")
+    if finalized_by == "pipeline":
+        life.finalize_deployment(plan, reference=path, execution_name="run")
+    else:
+        assert not life.reconcile_owner_workload(
+            "benchflow", cluster.object("workload", "original")
+        )
+    assert not life.list_deployments("benchflow")
+    assert not cluster.object("workload", "original")
+    assert not any(
+        kind in {"persistentvolumeclaim", "service", "deployment"}
+        for kind, _, _ in cluster.objects
+    )
+    assert cluster.resource_deletes and all(
+        "--cascade=foreground" in argv for argv in cluster.resource_deletes
+    )
+    assert next(
+        i
+        for i, (op, key) in enumerate(cluster.writes)
+        if op == "delete" and key[0] == "persistentvolumeclaim"
+    ) < next(
+        i
+        for i, (op, key) in enumerate(cluster.writes)
+        if op == "delete" and key[0] == "workload"
+    )
+
+
+def test_rhoai_prerequisites_are_ready_before_model_creation(
+    cluster, tmp_path, monkeypatch
+):
+    from benchflow.platforms import RhoaiPlatform
+    from benchflow.rhoai_mooncake import mooncake_master_name
+
+    plan = single_plan(
+        Path("experiments/smoke/qwen3-06b-rhoai-distributed-default-smoke.yaml")
+    )
+    model = plan.deployment.target.resource_kind
+
+    def rendered(self, plan, out):
+        return [
+            {
+                "apiVersion": api,
+                "kind": kind,
+                "metadata": {"name": name, "namespace": ns},
+            }
+            for api, kind, name, ns in (
+                (
+                    "gateway.networking.k8s.io/v1",
+                    "Gateway",
+                    "route",
+                    "openshift-ingress",
+                ),
+                (
+                    "apps/v1",
+                    "Deployment",
+                    mooncake_master_name(plan),
+                    plan.deployment.namespace,
+                ),
+                (
+                    "serving.kserve.io/v1alpha1",
+                    model,
+                    plan.deployment.release_name,
+                    plan.deployment.namespace,
+                ),
+            )
+        ]
+
+    monkeypatch.setattr(RhoaiPlatform, "documents", rendered)
+    monkeypatch.setattr(RhoaiPlatform, "prepare_apply", lambda *_: None)
+    events = []
+
+    def wait_gateway(binary, *, name, namespace, timeout_seconds):
+        assert cluster.object("gateway", name, namespace)
+        events.append("gateway")
+
+    monkeypatch.setattr(
+        "benchflow.rhoai_gateway.wait_for_rhoai_gateway_ready", wait_gateway
+    )
+
+    def rollout(argv):
+        assert argv[1:3] == ["rollout", "status"] and cluster.object(
+            "deployment", argv[3].split("/")[1]
+        )
+        assert not any(k == model.lower() for k, _, _ in cluster.objects)
+        events.append("master")
+        if events == ["gateway", "master"]:
+            raise life.CommandError("Mooncake rollout pending")
+
+    monkeypatch.setattr("benchflow.platforms.run_command", rollout)
+    path = tmp_path / "deployment-ref.json"
+    with pytest.raises(life.CommandError, match="Mooncake"):
+        life.apply_deployment(plan, reference=path)
+    assert not any(k == model.lower() for k, _, _ in cluster.objects)
+    ref = life.apply_deployment(plan, reference=path)
+    assert cluster.object(model, ref.release)
+    assert events == ["gateway", "master", "gateway", "master"]
+
+
+def test_direct_target_owns_journal_and_relocated_reference_uses_verified_target(
+    cluster, plan, tmp_path, monkeypatch
+):
+    from benchflow import cluster as commands
+    from benchflow.kube import target_plan
+
+    credentials = tmp_path / "target.kubeconfig"
+    credentials.write_text("test target without any live server")
+    target = str(credentials.resolve())
+    plan = replace(
+        plan,
+        target_cluster=replace(plan.target_cluster, kubeconfig=target),
+    )
+    reference = tmp_path / "operator" / "deployment-ref.json"
+    target_is_current = False
+
+    def target_api(*args, **kwargs):
+        selected = commands._selected_kubeconfig.get()
+        assert selected == target or (target_is_current and selected is None), (
+            "A direct target journal or workload was accessed through the unrelated management context",
+            args,
+        )
+        return cluster.api(*args, **kwargs)
+
+    monkeypatch.setattr(life, "_api", target_api)
+    monkeypatch.setattr(life, "target_plan", target_plan)
+    receipt = life.apply_deployment(plan, reference=reference)
+    assert receipt.owner_kubeconfig == target
+    assert "test target without" not in reference.read_text()
+    assert life.plan_for_reference(reference).deployment.release_name == receipt.release
+    assert commands._selected_kubeconfig.get() is None
+
+    credentials.unlink()
+    target_is_current = True
+    assert life.plan_for_reference(reference).target_cluster.kubeconfig == ""
+    life.delete_deployment(reference)
+    assert json.loads(reference.read_text())["phase"] == "Deleted"
+    assert not cluster.object("configmap", life._owner_name(receipt.release))
+
+
+def test_profile_platform_commands_select_direct_target_and_journal_no_benchmark(
+    cluster, tmp_path, monkeypatch
+):
+    from click.testing import CliRunner
+    from benchflow import cluster as commands
+    from benchflow.commands.deployment import platform_group
+    from benchflow.kube import target_plan
+    from benchflow.platform_state import setup_key_for_plan
+    from benchflow.platforms.request import PlatformRequest
+
+    credentials = tmp_path / "target"
+    credentials.write_text("local test credential")
+    target = str(credentials.resolve())
+    calls = []
+
+    def direct_api(*args, **kwargs):
+        assert commands._selected_kubeconfig.get() == target
+        return cluster.api(*args, **kwargs)
+
+    def act(action, request, holder):
+        assert commands._selected_kubeconfig.get() == target
+        assert request.target_cluster.coordination_namespace == "platform-ns"
+        assert request.metadata.name == "rhoai-distributed-default"
+        calls.append((action, setup_key_for_plan(request)))
+
+    def status(binary, ns):
+        assert commands._selected_kubeconfig.get() == target
+        return {"installed_key": calls[-1][1], "namespace": ns}
+
+    monkeypatch.setattr(life, "_api", direct_api)
+    monkeypatch.setattr(life, "target_plan", target_plan)
+    monkeypatch.setattr(life, "_act_on_platform", act)
+    monkeypatch.setattr("benchflow.platform_state.load_cluster_platform_state", status)
+    runner = CliRunner()
+    args = [
+        "--deployment-profile",
+        "rhoai-distributed-default",
+        "--metrics-profile",
+        "detailed-tracing",
+        "--target-kubeconfig",
+        target,
+        "--namespace",
+        "platform-ns",
+    ]
+    assert (
+        runner.invoke(
+            platform_group, ["setup", *args], catch_exceptions=False
+        ).exit_code
+        == 0
+    )
+    operation = next(iter(cluster.objects.values()))
+    saved = json.loads(operation["data"]["run-plan.json"])
+    assert "benchmark" not in saved and "stages" not in saved
+    assert saved["kind"] == "PlatformRequest"
+    assert PlatformRequest.from_dict(saved).to_dict() == saved
+    result = runner.invoke(platform_group, ["status", *args], catch_exceptions=False)
+    assert json.loads(result.output) == {
+        "installed_key": "rhoai:RHOAI-3.5.0|tracing:otel-jaeger",
+        "namespace": "platform-ns",
+    }
+    assert (
+        runner.invoke(
+            platform_group, ["teardown", *args], catch_exceptions=False
+        ).exit_code
+        == 0
+    )
+    assert [action for action, _ in calls] == ["setup", "teardown"]
+
+
+def test_profile_platform_recovery_uses_sealed_profile_after_disconnect(
+    cluster, tmp_path, monkeypatch
+):
+    from click.testing import CliRunner
+    from benchflow.commands.deployment import platform_group
+
+    profile = tmp_path / "private.yaml"
+    profile.write_text(
+        "apiVersion: benchflow.io/v1alpha1\nkind: DeploymentProfile\nmetadata: {name: tenant-rhoai}\n"
+        "spec: {platform: rhoai, mode: distributed-default, platform_version: RHOAI-4.1}\n"
+    )
+    monkeypatch.setattr(life, "_registered", lambda plan: True)
+    monkeypatch.setenv("KUBECONFIG", str(tmp_path / "offline"))
+    monkeypatch.setattr("benchflow.kube.namespaces.shutil.which", lambda binary: binary)
+
+    def registration(namespace, name):
+        assert (namespace, name) == ("team-runs", "benchflow-config")
+        return {
+            "target.east": json.dumps(
+                {
+                    "secret": "east-access",
+                    "coordination_namespace": "gpu-coord",
+                    "deployment_namespace": "team-models",
+                }
+            ),
+            "workload.east.team-models": json.dumps(
+                {
+                    "target_results_pvc": "target-archive",
+                    "target_service_account": "gpu-runner",
+                }
+            ),
+        }
+
+    monkeypatch.setattr("benchflow.kube.namespaces.config_data", registration)
+
+    def disconnect(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(life.time, "sleep", disconnect)
+    result = CliRunner().invoke(
+        platform_group,
+        [
+            "setup",
+            "--deployment-profile",
+            "tenant-rhoai",
+            "--profiles-dir",
+            str(tmp_path),
+            "--namespace",
+            "team-runs",
+            "--cluster",
+            "east",
+        ],
+    )
+    assert result.exit_code == 1 and "Aborted" in result.output, result.exception
+    profile.unlink()
+    job = next(
+        item for (kind, _, _), item in cluster.objects.items() if kind == "workload"
+    )
+    assert (
+        job["spec"]["podSets"][0]["template"]["spec"]["containers"][0]["resources"]
+        == {}
+    )
+    job["status"] = {"conditions": [{"type": "Admitted", "status": "True"}]}
+    actions = []
+
+    def recovered(action, request, holder):
+        assert request.target_cluster.name == "east"
+        assert request.target_cluster.kubeconfig_secret == "east-access"
+        assert request.resources.target_service_account == "gpu-runner"
+        assert request.execution.namespace == "team-runs"
+        assert request.target_cluster.coordination_namespace == "gpu-coord"
+        assert request.deployment.namespace == "team-models"
+        actions.append((action, request.deployment.platform_version))
+
+    monkeypatch.setattr(life, "_act_on_platform", recovered)
+    owner = deepcopy(
+        next(
+            item
+            for (kind, _, _), item in cluster.objects.items()
+            if kind == "configmap"
+        )
+    )
+    life.recover_platform_operations("team-runs", lambda key, func, owner: func(owner))
+    # A worker queued before completion must re-read this generation under its lease.
+    life._finish_platform_operation(owner)
+    assert actions == [("setup", "RHOAI-4.1")]
+    assert not cluster.object("workload", job["metadata"]["name"], "team-runs")
+
+
+def test_platform_profile_rejects_ambiguous_targets_and_requires_model_only_for_setup(
+    cluster, tmp_path
+):
+    from click.testing import CliRunner
+    from benchflow.commands.deployment import platform_group
+
+    runner = CliRunner()
+    credentials = tmp_path / "target"
+    credentials.touch()
+    args = ["--deployment-profile", "rhoai-lmcache-smoke"]
+    ambiguous = runner.invoke(
+        platform_group,
+        ["setup", *args, "--cluster", "east", "--target-kubeconfig", str(credentials)],
+    )
+    assert isinstance(ambiguous.exception, ValidationError)
+    assert "Choose either --cluster or --target-kubeconfig" in str(ambiguous.exception)
+    missing = runner.invoke(platform_group, ["setup", *args])
+    assert isinstance(missing.exception, ValidationError)
+    assert "requires --model" in str(missing.exception)
+    assert (
+        runner.invoke(
+            platform_group, ["status", *args], catch_exceptions=False
+        ).exit_code
+        == 0
+    )
+    unknown = runner.invoke(platform_group, ["status", *args, "--cluster", "missing"])
+    assert isinstance(unknown.exception, ValidationError)
+    assert "not registered" in str(unknown.exception)
+
+
+def test_standalone_lmcache_setup_preserves_cache_configuration_and_owner_isolation(
+    cluster, plan, tmp_path, monkeypatch
+):
+    from click.testing import CliRunner
+    from benchflow.commands.deployment import platform_group
+    from benchflow.config.inputs import resolve_inputs
+    from benchflow.lmcache import lmcache_documents
+    from benchflow.platform_state import setup_key_for_plan
+
+    (tmp_path / "cache.yaml").write_text(
+        "apiVersion: benchflow.io/v1alpha1\nkind: DeploymentProfile\nmetadata: {name: tenant-cache}\n"
+        "extends: rhoai-lmcache-smoke\nspec: {runtime: {image: registry.invalid/validated-lmcache:1}}\n"
+    )
+    model = "Qwen/Qwen3-0.6B"
+    (full,) = resolve_inputs(
+        profiles_dir=tmp_path,
+        model=model,
+        deployment_profile="tenant-cache",
+        benchmark_profile=plan.profiles.benchmark,
+    )
+    desired = setup_key_for_plan(full)
+    assert "|lmcache:" in desired
+    actual = []
+    monkeypatch.setattr(
+        life,
+        "setup_platform",
+        lambda scoped, **kw: actual.append(scoped),
+    )
+    result = CliRunner().invoke(
+        platform_group,
+        [
+            "setup",
+            "--deployment-profile",
+            "tenant-cache",
+            "--profiles-dir",
+            str(tmp_path),
+            "--model",
+            model,
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0
+    (standalone,) = actual
+    # LMCache intentionally starts a fresh cache when a different release takes
+    # ownership. Its DaemonSet must otherwise match the selected experiment.
+    assert setup_key_for_plan(standalone) != desired
+
+    def managed_services(request):
+        docs = lmcache_documents(request)
+        ds = next(doc for doc in docs if doc["kind"] == "DaemonSet")
+        owner = ds["spec"]["template"]["metadata"]["annotations"].pop(
+            "benchflow.io/cache-owner"
+        )
+        assert owner == request.deployment.release_name
+        return docs
+
+    assert managed_services(standalone) == managed_services(full)
+
+
+def test_registered_target_rejects_direct_mutations_and_preserves_owned_recovery(
+    cluster, plan, tmp_path, monkeypatch
+):
+    from benchflow.kube.namespaces import (
+        TARGET_REGISTRATION_NAME,
+        TARGET_REGISTRATION_NAMESPACE,
+    )
+
+    credentials = tmp_path / "direct"
+    credentials.write_text("test data")
+    direct = replace(
+        plan, target_cluster=replace(plan.target_cluster, kubeconfig=str(credentials))
+    )
+    existing = tmp_path / "existing" / "deployment-ref.json"
+    life.apply_deployment(direct, reference=existing)
+    life._create_or_get(
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": TARGET_REGISTRATION_NAME,
+                "namespace": TARGET_REGISTRATION_NAMESPACE,
+            },
+            "data": {
+                "target": "west",
+                "control": "experiment-control",
+                "coordination": "actual-gpu-ns",
+            },
+        }
+    )
+    other_namespace = replace(
+        direct,
+        target_cluster=replace(
+            direct.target_cluster, coordination_namespace="different"
+        ),
+    )
+    new = tmp_path / "blocked" / "deployment-ref.json"
+    before = len(cluster.writes)
+    for request in (direct, other_namespace, plan):
+        with pytest.raises(ValidationError, match="--cluster west"):
+            life.apply_deployment(request, reference=new)
+        for action in ("setup", "teardown"):
+            with pytest.raises(ValidationError, match="--cluster west"):
+                life.platform_operation(request, action)
+    assert len(cluster.writes) == before
+    assert not new.exists()
+    assert life.platform_status(direct) == {}
+    assert life.plan_for_reference(existing).deployment.release_name
+    life.delete_deployment(existing)
+    assert json.loads(existing.read_text())["phase"] == "Deleted"
+
+    monkeypatch.setattr(
+        life,
+        "_get",
+        lambda *args, **kw: (_ for _ in ()).throw(life.CommandError("Forbidden")),
+    )
+    with pytest.raises(
+        life.CommandError,
+        match="get on ConfigMap kube-public/benchflow-target-registration",
+    ):
+        life.platform_operation(direct, "setup")

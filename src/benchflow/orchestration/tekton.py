@@ -18,6 +18,7 @@ from ..cluster import (
     run_json_command,
 )
 from ..contracts import ExecutionSummary, ResolvedRunPlan, ValidationError
+from ..kube import MOUNTED_TARGET_KUBECONFIG
 from ..kueue import execution_labels_for_matrix, execution_labels_for_plan
 from ..platform_state import SETUP_KEY_ANNOTATION, setup_key_for_plan
 from .matrix_payloads import RUN_PLANS_ANNOTATION, RUN_PLANS_CONFIGMAP_PARAM
@@ -29,8 +30,21 @@ _ANSI_DIM = "\033[2m"
 _ANSI_GREEN = "\033[32m"
 _ANSI_RED = "\033[31m"
 _ANSI_CYAN = "\033[36m"
-_TARGET_KUBECONFIG_PATH = "/workspace/target-kubeconfig/kubeconfig"
 _DURATION_PART_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|us|µs|ns|h|m|s)")
+
+
+def pipeline_parameter(payload: dict[str, object], param_name: str) -> str:
+    params = (payload.get("spec", {}) or {}).get("params", []) or []
+    for param in params:
+        if str((param or {}).get("name") or "").strip() != param_name:
+            continue
+        return str((param or {}).get("value") or "").strip()
+    for param in (payload.get("status", {}).get("pipelineSpec") or {}).get(
+        "params", []
+    ):
+        if param.get("name") == param_name:
+            return str(param.get("default") or "").strip()
+    return ""
 
 
 def _common_labels(plan: ResolvedRunPlan, *, backend: str) -> dict[str, str]:
@@ -53,7 +67,7 @@ def _serialized_run_plan(plan: ResolvedRunPlan) -> str:
     payload = plan.to_dict()
     target_cluster = dict(payload.get("target_cluster") or {})
     if plan.target_cluster.kubeconfig_secret:
-        target_cluster["kubeconfig"] = _TARGET_KUBECONFIG_PATH
+        target_cluster["kubeconfig"] = MOUNTED_TARGET_KUBECONFIG
     payload["target_cluster"] = target_cluster
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 

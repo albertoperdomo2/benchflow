@@ -6,9 +6,7 @@ from pathlib import Path
 from typing import Any
 
 
-from ..benchmarks.readers.guidellm import (
-    extract_metrics_from_benchmark,
-)
+from ..benchmarks.readers import GUIDELLM_READER
 from ..ui import configure_logging, emit
 
 # Configure logging level from environment variable
@@ -613,10 +611,11 @@ def _run_and_process_benchmark(
     benchmark_args: dict[str, Any],
     output_dir: str,
     environment: dict[str, str] | None = None,
+    output_name: str = "benchmark_output.json",
 ) -> tuple:
     """Helper to run guidellm and process results."""
     Path(output_dir).mkdir(parents=True, exist_ok=True)
-    output_json = f"{output_dir}/benchmark_output.json"
+    output_json = str(Path(output_dir) / output_name)
 
     json_path, console_log_path = run_guidellm_cli(
         target=target,
@@ -626,15 +625,12 @@ def _run_and_process_benchmark(
         environment=environment,
     )
 
-    benchmarks = []
-    if Path(json_path).exists():
-        logger.info(f"Benchmark results saved to: {json_path}")
-        with open(json_path, "r") as f:
-            result_json = json.load(f)
-        benchmarks = result_json.get("benchmarks", [])
-        logger.info(f"Found {len(benchmarks)} benchmark results")
-    else:
-        raise FileNotFoundError(f"Benchmark output JSON not found: {json_path}")
+    benchmarks = GUIDELLM_READER.read(Path(json_path))["benchmarks"]
+    if not benchmarks or not all(benchmarks):
+        raise BenchmarkExecutionError(
+            f"Expected completed GuideLLM benchmark entries in {json_path}"
+        )
+    logger.info("Found %s benchmark results in %s", len(benchmarks), json_path)
 
     if not Path(console_log_path).exists():
         logger.warning(f"Console log not found: {console_log_path}")
@@ -780,46 +776,26 @@ def run_guidellm(
             on_measurement_start()
         logger.info(f"Running {len(load_values)} separate benchmark commands")
 
+        failures = []
         for load_value in load_values:
-            concurrency = int(load_value)
-            iteration_args = _guidellm_args_for_load(benchmark_args, concurrency)
-
-            logger.info(f"Starting benchmark for concurrency={concurrency}")
-            logger.info(f"  Parsed benchmark args: {iteration_args}")
-
-            output_json = f"{output_dir}/benchmark_output_rate_{concurrency}.json"
-            json_path, console_log_path = run_guidellm_cli(
-                target=target,
-                model=model,
-                benchmark_args=iteration_args,
-                output_path=output_json,
-                environment=environment,
+            try:
+                concurrency = int(load_value)
+                _run_and_process_benchmark(
+                    target=target,
+                    model=model,
+                    benchmark_args=_guidellm_args_for_load(benchmark_args, concurrency),
+                    output_dir=output_dir,
+                    environment=environment,
+                    output_name=f"benchmark_output_rate_{concurrency}.json",
+                )
+            except Exception as exc:
+                logger.exception("GuideLLM failed at concurrency %s", load_value)
+                failures.append(f"{load_value} ({str(exc) or type(exc).__name__})")
+        if failures:
+            raise BenchmarkExecutionError(
+                "multiturn benchmark failed for concurrency value(s): "
+                + ", ".join(failures)
             )
-
-            benchmarks = []
-            if Path(json_path).exists():
-                logger.info(f"Benchmark results saved to: {json_path}")
-                with open(json_path, "r") as f:
-                    result_json = json.load(f)
-                benchmarks = result_json.get("benchmarks", [])
-                logger.info(f"Found {len(benchmarks)} benchmark results")
-            else:
-                raise FileNotFoundError(f"Benchmark output JSON not found: {json_path}")
-
-            for i, benchmark in enumerate(benchmarks):
-                metrics = extract_metrics_from_benchmark(benchmark)
-                if metrics:
-                    logger.info(
-                        f"Benchmark {i + 1} metrics for concurrency={concurrency}: "
-                        f"{json.dumps(metrics, indent=2)}"
-                    )
-
-            if Path(console_log_path).exists():
-                logger.info(f"Console log saved to: {console_log_path}")
-
-        logger.info(
-            "Multiturn benchmarks completed. Visualization report generation skipped."
-        )
         return output_dir
 
     warmup_artifacts = _run_guidellm_pre_warmup(
@@ -834,7 +810,7 @@ def run_guidellm(
 
     if on_measurement_start is not None:
         on_measurement_start()
-    json_path, console_log_path, benchmarks = _run_and_process_benchmark(
+    json_path, _, _ = _run_and_process_benchmark(
         target=target,
         model=model,
         benchmark_args=benchmark_args,
@@ -843,13 +819,5 @@ def run_guidellm(
     )
 
     _audit_replay_run(prepared, json_path, warmup_artifacts)
-
-    for i, benchmark in enumerate(benchmarks):
-        metrics = extract_metrics_from_benchmark(benchmark)
-        if metrics:
-            logger.info(f"Benchmark {i + 1} metrics: {json.dumps(metrics, indent=2)}")
-
-    if Path(console_log_path).exists():
-        logger.info(f"Console log saved to: {console_log_path}")
 
     return json_path

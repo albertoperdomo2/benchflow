@@ -6,6 +6,7 @@ database in the current directory.
 
 .. code-block:: bash
 
+   unset MLFLOW_WORKSPACE MLFLOW_WORKSPACE_STORE_URI
    export MLFLOW_TRACKING_URI="sqlite:///$(pwd)/tracking.db"
    run_id=$(bflow mlflow publish ./baseline --experiment inference)
    bflow mlflow download "$run_id" -o ./recovered
@@ -22,11 +23,53 @@ tracking connection is closed.
 
 .. code-block:: bash
 
-   bflow report compare ./baseline ./candidate -o comparison.html
+   bflow report compare ./baseline ./candidate --baseline baseline -o comparison.html
+   bflow report compare ./baseline ./candidate --baseline baseline --profile cpu-kv-offload -o offload-comparison.html
    bflow report metrics ./baseline ./candidate -o infrastructure.html
-   bflow report metrics ./baseline --profile cpu-kv-offload -o offload.html
 
-Use comparable workloads from the same benchmark tool. GuideLLM, AIPerf and
-AgentX and Inference Perf comparisons preserve the recorded steps. For Forge, use each run's
-local artifact tree directly or import it first with ``bundle init --tool forge`` and optionally choose ``--forge-workload``. A metrics
-report reads saved Prometheus series and requires a collected metrics archive.
+Choose runs with comparable workloads from the same tool. GuideLLM uses
+the native load axis, including fractional request rates. AIPerf and AgentX
+reports include recorded session and request measurements. Use a report
+metrics profile to place the collected infrastructure panels in the same
+comparison. These panels require matching Prometheus series in the bundles.
+
+Historical runs that contain only MLflow metric histories use the stored
+integer steps and timestamps. Native fractional rates, hardware inventory and
+request distributions require evidence for those measurements. For Forge,
+supply a local artifact tree or import it with ``bundle init --tool forge``.
+Use ``--forge-workload`` to select a workload from that tree.
+
+Historical comparison CSVs
+--------------------------
+
+GuideLLM and Forge comparisons can include an existing historical results CSV.
+Pass one ``--additional-csv`` option per file. Use the same workload and units
+as the local runs. Each row supplies ``model``, ``version``, ``intended concurrency``,
+a measurement such as ``output_tok/sec``, and its recorded workload (for
+example ``prompt toks`` and ``output toks``). Set ``load axis`` to ``RPS``
+for a request-rate sweep. A CSV version label can serve as the baseline.
+
+.. code-block:: bash
+
+   bflow report compare ./baseline ./candidate --additional-csv historical.csv -o comparison.html
+
+Recover an execution during a tracking outage
+---------------------------------------------
+
+While the PipelineRun and its results claim exist, its execution namespace
+can supply the bundle independently of MLflow. The command starts a temporary
+reader with a read-only mount. It also works when the model ran on a separate
+target cluster.
+
+.. code-block:: bash
+
+   bflow experiment results RUN_NAME --namespace team-a -o ./recovered-run
+   bflow report run ./recovered-run
+   bflow mlflow publish ./recovered-run --experiment inference
+
+A snapshot taken while the execution is active is marked as running. Fetch
+again into a new directory after it finishes to publish the terminal outcome.
+For a matrix, inspect ``matrix.json`` for missing child indices and use the
+directory named for each available child.
+Once a run is published, ``mlflow download`` works with just its run ID and
+tracking credentials, including after the PipelineRun expires.

@@ -11,7 +11,7 @@ spec:
     pvc_name: models-storage
     cache_dir: /models
   runtime:
-    # Supply the compatible vLLM+LMCache image through --runtime-image.
+    # Supply the compatible vLLM+LMCache image through --set overrides.images.runtime=IMAGE.
     image: ""
     replicas: 1
     tensor_parallelism: 2

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import shutil
@@ -16,6 +17,8 @@ from .cluster import (
     create_manifest,
     is_transient_kubernetes_error,
     retry_transient_kubernetes_operation as _retry_transient_kubernetes_operation,
+    remaining_command_time,
+    command_deadline,
     require_any_command,
     require_command,
     run_command,
@@ -23,12 +26,15 @@ from .cluster import (
     use_kubeconfig,
 )
 from .contracts.models import ResolvedRunPlan, sanitize_name
-from .ui import detail
+from .ui import detail, warning
 
 DEFAULT_REMOTE_IMAGE = "ghcr.io/albertoperdomo2/benchflow:latest"
 REMOTE_RESULTS_MOUNT = "/benchmark-results"
 REMOTE_RESULTS_ROOT = f"{REMOTE_RESULTS_MOUNT}/remote-jobs"
 REMOTE_API_RETRY_TIMEOUT_SECONDS = 600
+# Large traces can outlast the ten-minute readiness wait. Bound the reader
+# independently so a disconnected client cannot leave a running Pod forever.
+READER_MAX_LIFETIME_SECONDS = 24 * 60 * 60
 
 _PASSTHROUGH_ENV = (
     "HF_HUB_DOWNLOAD_TIMEOUT",
@@ -203,6 +209,8 @@ def _create_remote_job(
             },
         },
     }
+    if budget := remaining_command_time():
+        manifest["spec"]["activeDeadlineSeconds"] = max(1, int(budget))
     with use_kubeconfig(plan.target_cluster.kubeconfig):
         _create_manifest_idempotently(
             yaml.safe_dump(manifest, sort_keys=False),
@@ -417,48 +425,80 @@ def wait_for_remote_job(
     raise CommandError(f"timed out waiting for remote job {job_name}")
 
 
-def _create_reader_pod(plan: ResolvedRunPlan, *, pod_name: str) -> None:
+@dataclass(frozen=True)
+class ResultsVolume:
+    namespace: str
+    claim: str
+    service_account: str
+    image: str
+    experiment: str
+    kubeconfig: str = ""
+    owner_reference: dict | None = None
+
+
+def _create_reader_pod(
+    volume: ResultsVolume, *, pod_name: str, read_only: bool
+) -> None:
+    lifetime = max(1, math.ceil(remaining_command_time(READER_MAX_LIFETIME_SECONDS)))
     manifest = {
         "apiVersion": "v1",
         "kind": "Pod",
         "metadata": {
             "name": pod_name,
-            "namespace": plan.deployment.namespace,
+            "namespace": volume.namespace,
             "labels": {
                 "app.kubernetes.io/name": "benchflow",
-                "benchflow.io/experiment": plan.metadata.name,
+                "benchflow.io/experiment": volume.experiment,
                 "benchflow.io/remote-job-kind": "reader",
             },
         },
         "spec": {
             "restartPolicy": "Never",
-            "serviceAccountName": plan.resources.target_service_account,
+            "activeDeadlineSeconds": lifetime,
+            "serviceAccountName": volume.service_account,
+            "automountServiceAccountToken": False,
             "containers": [
                 {
                     "name": "main",
-                    "image": _remote_image(),
-                    "command": ["sh", "-c", "sleep 600"],
-                    "volumeMounts": _results_volume_mounts(),
+                    "image": volume.image,
+                    "command": ["sleep", str(lifetime)],
+                    "volumeMounts": [
+                        {
+                            "name": "benchmark-results",
+                            "mountPath": REMOTE_RESULTS_MOUNT,
+                            "readOnly": read_only,
+                        }
+                    ],
                 }
             ],
-            "volumes": _results_volumes(plan),
+            "volumes": [
+                {
+                    "name": "benchmark-results",
+                    "persistentVolumeClaim": {
+                        "claimName": volume.claim,
+                        "readOnly": read_only,
+                    },
+                }
+            ],
         },
     }
-    with use_kubeconfig(plan.target_cluster.kubeconfig):
+    if volume.owner_reference:
+        manifest["metadata"]["ownerReferences"] = [volume.owner_reference]
+    with use_kubeconfig(volume.kubeconfig):
         _create_manifest_idempotently(
             yaml.safe_dump(manifest, sort_keys=False),
-            namespace=plan.deployment.namespace,
+            namespace=volume.namespace,
             kind="pod",
             name=pod_name,
         )
 
 
 def _wait_for_reader_pod(
-    plan: ResolvedRunPlan, *, pod_name: str, timeout_seconds: int = 600
+    volume: ResultsVolume, *, pod_name: str, timeout_seconds: int = 600
 ) -> None:
     kubectl_cmd = require_any_command("oc", "kubectl")
     deadline = time.time() + timeout_seconds
-    with use_kubeconfig(plan.target_cluster.kubeconfig):
+    with use_kubeconfig(volume.kubeconfig):
         while time.time() < deadline:
             payload = _retry_transient_kubernetes_operation(
                 lambda: run_json_command(
@@ -468,7 +508,7 @@ def _wait_for_reader_pod(
                         "pod",
                         pod_name,
                         "-n",
-                        plan.deployment.namespace,
+                        volume.namespace,
                         "-o",
                         "json",
                     ]
@@ -498,15 +538,15 @@ def _wait_for_reader_pod(
     raise CommandError(f"timed out waiting for remote reader pod {pod_name}")
 
 
-def _reader_supports_rsync(plan: ResolvedRunPlan, *, pod_name: str) -> bool:
+def _reader_supports_rsync(volume: ResultsVolume, *, pod_name: str) -> bool:
     kubectl_cmd = require_any_command("oc", "kubectl")
-    with use_kubeconfig(plan.target_cluster.kubeconfig):
+    with use_kubeconfig(volume.kubeconfig):
         result = run_command(
             [
                 kubectl_cmd,
                 "exec",
                 "-n",
-                plan.deployment.namespace,
+                volume.namespace,
                 pod_name,
                 "-c",
                 "main",
@@ -522,7 +562,7 @@ def _reader_supports_rsync(plan: ResolvedRunPlan, *, pod_name: str) -> bool:
 
 
 def _copy_remote_results_directory_with_rsync(
-    plan: ResolvedRunPlan,
+    volume: ResultsVolume,
     *,
     reader_pod: str,
     remote_path: str,
@@ -531,7 +571,7 @@ def _copy_remote_results_directory_with_rsync(
     require_command("oc")
     require_command("rsync")
     source = f"{reader_pod}:{remote_path.rstrip('/')}/"
-    with use_kubeconfig(plan.target_cluster.kubeconfig):
+    with use_kubeconfig(volume.kubeconfig):
         run_command(
             [
                 "rsync",
@@ -541,7 +581,7 @@ def _copy_remote_results_directory_with_rsync(
                 "--no-group",
                 "--blocking-io",
                 "--omit-dir-times",
-                f"--rsh=oc rsh -n {plan.deployment.namespace} -c main",
+                f"--rsh=oc rsh -n {volume.namespace} -c main",
                 source,
                 str(local_dir),
             ]
@@ -549,19 +589,19 @@ def _copy_remote_results_directory_with_rsync(
 
 
 def _copy_remote_results_directory_with_oc_cp(
-    plan: ResolvedRunPlan,
+    volume: ResultsVolume,
     *,
     reader_pod: str,
     remote_path: str,
     local_dir: Path,
 ) -> None:
     kubectl_cmd = require_any_command("oc", "kubectl")
-    with use_kubeconfig(plan.target_cluster.kubeconfig):
+    with use_kubeconfig(volume.kubeconfig):
         run_command(
             [
                 kubectl_cmd,
                 "cp",
-                f"{plan.deployment.namespace}/{reader_pod}:{remote_path}/.",
+                f"{volume.namespace}/{reader_pod}:{remote_path}/.",
                 str(local_dir),
             ]
         )
@@ -583,7 +623,7 @@ def _validated_remote_results_path(remote_path: str) -> str:
 
 
 def _delete_remote_path_from_reader(
-    plan: ResolvedRunPlan,
+    volume: ResultsVolume,
     *,
     reader_pod: str,
     remote_path: str,
@@ -592,13 +632,13 @@ def _delete_remote_path_from_reader(
     validated_path = _validated_remote_results_path(remote_path)
 
     def delete_once() -> None:
-        with use_kubeconfig(plan.target_cluster.kubeconfig):
+        with use_kubeconfig(volume.kubeconfig):
             run_command(
                 [
                     kubectl_cmd,
                     "exec",
                     "-n",
-                    plan.deployment.namespace,
+                    volume.namespace,
                     reader_pod,
                     "-c",
                     "main",
@@ -622,30 +662,31 @@ def _delete_remote_path_from_reader(
     )
 
 
-def copy_remote_results_directory(
-    plan: ResolvedRunPlan,
+def copy_results_volume(
+    volume: ResultsVolume,
     *,
     remote_path: str,
     local_dir: Path,
-    cleanup: bool = True,
+    cleanup: bool = False,
     before_cleanup: Callable[[], None] | None = None,
     allow_missing: bool = False,
 ) -> None:
     kubectl_cmd = require_any_command("oc", "kubectl")
-    reader_pod = generate_remote_job_name(plan, "reader")
+    reader_pod = f"benchflow-reader-{sanitize_name(volume.experiment, max_length=20)}-{secrets.token_hex(6)}"
     local_dir.mkdir(parents=True, exist_ok=True)
-    _create_reader_pod(plan, pod_name=reader_pod)
+    remaining_command_time()
     try:
-        _wait_for_reader_pod(plan, pod_name=reader_pod)
+        _create_reader_pod(volume, pod_name=reader_pod, read_only=not cleanup)
+        _wait_for_reader_pod(volume, pod_name=reader_pod)
         if allow_missing:
-            with use_kubeconfig(plan.target_cluster.kubeconfig):
+            with use_kubeconfig(volume.kubeconfig):
                 check = run_command(
                     [
                         kubectl_cmd,
                         "exec",
                         reader_pod,
                         "-n",
-                        plan.deployment.namespace,
+                        volume.namespace,
                         "-c",
                         "main",
                         "--",
@@ -668,7 +709,7 @@ def copy_remote_results_directory(
         if (
             rsync_available
             and oc_available
-            and _reader_supports_rsync(plan, pod_name=reader_pod)
+            and _reader_supports_rsync(volume, pod_name=reader_pod)
         ):
             attempted_rsync = True
             try:
@@ -677,7 +718,7 @@ def copy_remote_results_directory(
                 )
                 _retry_transient_kubernetes_operation(
                     lambda: _copy_remote_results_directory_with_rsync(
-                        plan,
+                        volume,
                         reader_pod=reader_pod,
                         remote_path=remote_path,
                         local_dir=local_dir,
@@ -700,7 +741,7 @@ def copy_remote_results_directory(
                 detail("reader pod does not have rsync, falling back to oc cp")
             _retry_transient_kubernetes_operation(
                 lambda: _copy_remote_results_directory_with_oc_cp(
-                    plan,
+                    volume,
                     reader_pod=reader_pod,
                     remote_path=remote_path,
                     local_dir=local_dir,
@@ -710,28 +751,64 @@ def copy_remote_results_directory(
         if before_cleanup:
             before_cleanup()
         kubectl_cmd = require_any_command("oc", "kubectl")
-        with use_kubeconfig(plan.target_cluster.kubeconfig):
+        with use_kubeconfig(volume.kubeconfig):
             if cleanup:
                 _delete_remote_path_from_reader(
-                    plan,
+                    volume,
                     reader_pod=reader_pod,
                     remote_path=remote_path,
                 )
     finally:
-        with use_kubeconfig(plan.target_cluster.kubeconfig):
-            run_command(
-                [
-                    kubectl_cmd,
-                    "delete",
-                    "pod",
-                    reader_pod,
-                    "-n",
-                    plan.deployment.namespace,
-                    "--ignore-not-found",
-                    "--wait=false",
-                ],
-                check=False,
+        # Allow one short cleanup request even when copying exhausted the evidence budget.
+        try:
+            with (
+                command_deadline(time.monotonic() + 5, cleanup=True),
+                use_kubeconfig(volume.kubeconfig),
+            ):
+                run_command(
+                    [
+                        kubectl_cmd,
+                        "delete",
+                        "pod",
+                        reader_pod,
+                        "-n",
+                        volume.namespace,
+                        "--ignore-not-found",
+                        "--wait=false",
+                    ],
+                    capture_output=True,
+                )
+        except CommandError as exc:
+            warning(
+                f"Reader Pod cleanup failed in {volume.namespace}. Delete pod/{reader_pod} when the API is available: {exc}"
             )
+
+
+def copy_remote_results_directory(
+    plan: ResolvedRunPlan,
+    *,
+    remote_path: str,
+    local_dir: Path,
+    cleanup: bool = True,
+    before_cleanup: Callable[[], None] | None = None,
+    allow_missing: bool = False,
+) -> None:
+    volume = ResultsVolume(
+        plan.deployment.namespace,
+        plan.resources.target_results_pvc,
+        plan.resources.target_service_account,
+        _remote_image(),
+        plan.metadata.name,
+        plan.target_cluster.kubeconfig,
+    )
+    copy_results_volume(
+        volume,
+        remote_path=remote_path,
+        local_dir=local_dir,
+        cleanup=cleanup,
+        before_cleanup=before_cleanup,
+        allow_missing=allow_missing,
+    )
 
 
 def run_remote_job(

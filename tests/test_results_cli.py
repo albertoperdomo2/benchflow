@@ -1,7 +1,9 @@
+import base64
 import json
 import re
 from pathlib import Path
 
+import numpy as np
 from click.testing import CliRunner
 
 from benchflow.cli import cli, main
@@ -65,7 +67,32 @@ def test_local_cli_round_trip(tmp_path, monkeypatch):
     _bflow("report", "run", restored, "-o", tmp_path / "regenerated.html")
     assert _series(tmp_path / "regenerated.html") == plots
     _bflow("report", "compare", bundle, restored, "-o", tmp_path / "compare.html")
-    assert any(len(figure) == 2 for figure in _series(tmp_path / "compare.html"))
+
+    def values(array):
+        if isinstance(array, dict):
+            return np.frombuffer(
+                base64.b64decode(array["bdata"]), dtype=array["dtype"]
+            ).tolist()
+        return array
+
+    figures = _series(tmp_path / "compare.html")
+    throughput = [
+        trace
+        for figure in figures
+        for trace in figure
+        if trace.get("xaxis") == "x"
+        and trace.get("yaxis") == "y"
+        and trace.get("type") == "scatter"
+    ]
+    assert len(throughput) == 2
+    assert {trace["name"].split(" | ")[1] for trace in throughput} == {
+        "original",
+        "restored",
+    }
+    assert all(
+        values(trace["x"]) == [4] and values(trace["y"]) == [8000]
+        for trace in throughput
+    )
 
 
 def test_metrics_command_plots_samples_from_a_local_archive(tmp_path, monkeypatch):

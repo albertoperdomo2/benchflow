@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .llmd_layout import router_release_name
 from .cluster import CommandError, run_json_command
 
 
@@ -25,7 +26,7 @@ def _chart_label_key(gateway_mode: str) -> str:
 
 
 def _fallback_selectors(release_name: str, gateway_mode: str) -> tuple[str, ...]:
-    epp_name = f"gaie-{release_name}-epp"
+    epp_name = f"{router_release_name(release_name)}-epp"
     selectors = [f"{_chart_label_key(gateway_mode)}={epp_name}"]
     for label_key in ("llm-d-router-gateway", "llm-d-router-standalone"):
         selector = f"{label_key}={epp_name}"
@@ -41,7 +42,7 @@ def resolve_llmd_epp_identity(
     kubectl_cmd: str,
 ) -> LlmdEppIdentity:
     """Resolve the Helm-truncated EPP Deployment and its pod selectors."""
-    helm_release_name = f"gaie-{release_name}"
+    helm_release_name = router_release_name(release_name)
     fallback_selectors = _fallback_selectors(release_name, gateway_mode)
     fallback = LlmdEppIdentity(
         helm_release_name=helm_release_name,
@@ -58,10 +59,12 @@ def resolve_llmd_epp_identity(
     for deployment in payload.get("items", []):
         metadata = deployment.get("metadata") or {}
         annotations = metadata.get("annotations") or {}
-        if (
-            annotations.get("meta.helm.sh/release-name") != helm_release_name
-            or annotations.get("meta.helm.sh/release-namespace") != namespace
-        ):
+        legacy_release = annotations.get("meta.helm.sh/release-name")
+        legacy = (
+            legacy_release in {helm_release_name, f"gaie-{release_name}"}
+            and annotations.get("meta.helm.sh/release-namespace") == namespace
+        )
+        if not legacy and metadata.get("name") != fallback.deployment_name:
             continue
         deployment_name = str(metadata.get("name") or "").strip()
         if not deployment_name:
@@ -82,7 +85,7 @@ def resolve_llmd_epp_identity(
             else fallback_selectors
         )
         return LlmdEppIdentity(
-            helm_release_name=helm_release_name,
+            helm_release_name=legacy_release if legacy else helm_release_name,
             deployment_name=deployment_name,
             selectors=selectors,
         )

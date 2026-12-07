@@ -79,18 +79,29 @@ def test_nvme_arms_match_controls_and_deploy_the_storage_path(nvme_cohort):
     ]
     rendered = render_rhoai_manifest(mooncake)
     pod = rendered["spec"]["template"]
+    assert pod["runtimeClassName"] == "nvidia-legacy"
     store = next(c for c in pod["containers"] if c["name"] == "mooncake-store")
+    restore_gib = 2 * tp * 4  # Headroom over all ranks' 4 GiB transfer buffers.
     assert store["resources"] == {
-        "requests": {"cpu": "8", "memory": f"{gib + 32}Gi"},
-        "limits": {"memory": f"{gib + 64}Gi"},
+        "requests": {"cpu": "8", "memory": f"{gib + restore_gib + 16}Gi"},
+        "limits": {"memory": f"{gib + restore_gib + 48}Gi"},
     }
     env = {e["name"]: e.get("value") for e in store["env"]}
+    assert env["NVIDIA_VISIBLE_DEVICES"] == "none"
+    assert env["NVIDIA_DRIVER_CAPABILITIES"] == "compute,utility"
+    assert "nvidia.com/gpu" not in store["resources"]["requests"]
+    assert "nvidia.com/gpu" not in store["resources"]["limits"]
     assert env["MOONCAKE_GLOBAL_SEGMENT_SIZE"] == f"{gib}GB"
     assert env["MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES"] == str(4 * 1024**4)
+    assert env["MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"] == str(restore_gib * 1024**3)
     assert "--device_names=" in store["args"][0]
     assert mooncake.deployment.release_name in store["args"][0]
+    assert "runtimeClassName" not in render_rhoai_manifest(native)["spec"]["template"]
     model = next(c for c in pod["containers"] if c["name"] != "mooncake-store")
     assert any(e["name"] == "MOONCAKE_PREFERRED_SEGMENT" for e in model["env"])
+    assert not any(
+        e["name"] == "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES" for e in model["env"]
+    )
     support = render_rhoai_mooncake_manifests(mooncake)
     cfg = json.loads(support[0]["data"]["mooncake_config.json"])
     assert cfg["enable_offload"] and cfg["global_segment_size"] == "0"
@@ -98,10 +109,69 @@ def test_nvme_arms_match_controls_and_deploy_the_storage_path(nvme_cohort):
     script = support[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
     assert "--enable_offload" in script and "--offload_on_evict" in script
     assert "--default_kv_lease_ttl=60000" in script
+    watermark = 0.9 if tp == 2 else 0.99
+    assert f"--eviction_high_watermark_ratio={watermark}" in script
     for metric in ("nvme_device_raw", "nvme_filesystem_raw", "nvme_container_io_raw"):
         assert metric in mooncake.metrics.queries
     assert "nvme7n1" in mooncake.metrics.queries["nvme_device_raw"]
     assert mooncake.metrics.query_step == "15s"
+
+
+def test_restore_buffer_override_survives_run_plan_and_changes_only_store(nvme_cohort):
+    (_, plan), _, _ = nvme_cohort
+    plan = deepcopy(plan)
+    value = plan.deployment.options["mooncake_store"].pop(
+        "offload_local_buffer_size_bytes"
+    )
+    original = render_rhoai_manifest(plan)
+    support = render_rhoai_mooncake_manifests(plan)
+    assert rhoai_mooncake_spec(plan).offload_local_buffer_size_bytes is None
+
+    plan.deployment.options["mooncake_store"]["offload_local_buffer_size_bytes"] = value
+    roundtrip = load_run_plan_data(asdict(plan))
+    assert rhoai_mooncake_spec(roundtrip).offload_local_buffer_size_bytes == value
+    rendered = render_rhoai_manifest(roundtrip)
+    store = next(
+        c
+        for c in rendered["spec"]["template"]["containers"]
+        if c["name"] == "mooncake-store"
+    )
+    env = {e["name"]: e.get("value") for e in store["env"]}
+    assert env["MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"] == str(value)
+    store["env"] = [
+        e
+        for e in store["env"]
+        if e["name"] != "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"
+    ]
+    assert rendered == original
+    assert render_rhoai_mooncake_manifests(roundtrip) == support
+
+
+@pytest.mark.parametrize(
+    "value", [None, 0, -1, True, 1.5, "16Gi", "17179869184", 2**63]
+)
+def test_restore_buffer_rejects_invalid_sizes(nvme_cohort, value):
+    (_, plan), _, _ = nvme_cohort
+    plan = deepcopy(plan)
+    plan.deployment.options["mooncake_store"]["offload_local_buffer_size_bytes"] = value
+    with pytest.raises(
+        ValidationError, match="offload_local_buffer_size_bytes must be"
+    ):
+        render_rhoai_manifest(plan)
+
+
+def test_restore_buffer_rejects_embedded_mode():
+    experiment = load_experiment(
+        ROOT / "experiments/rhoai/offloading/qwen36-native-mooncake-cpu.yaml"
+    )
+    plan = resolve_experiment_matrix(
+        experiment, ProfileCatalog.load(ROOT / "profiles")
+    )[-1]
+    plan.deployment.options["mooncake_store"]["offload_local_buffer_size_bytes"] = (
+        16 * 1024**3
+    )
+    with pytest.raises(ValidationError, match="only for standalone-store mode"):
+        render_rhoai_manifest(plan)
 
 
 @pytest.mark.parametrize("resources", [[], {"requests": []}, {"limits": {"memory": 3}}])
@@ -162,6 +232,51 @@ def test_kv_lease_rejects_invalid_values_before_rendering(mooncake_lease_plan, v
         ValidationError, match="kv_lease_ttl_ms must be a positive integer"
     ):
         load_run_plan_data(asdict(plan))
+
+
+@pytest.mark.parametrize("value", [0, 0.9, 1])
+def test_eviction_watermark_changes_only_master_and_survives_run_plan(
+    mooncake_lease_plan, value
+):
+    plan = mooncake_lease_plan
+    plan.deployment.options["mooncake_store"].pop("eviction_high_watermark_ratio", None)
+    original = render_rhoai_mooncake_manifests(plan)
+    model = render_rhoai_manifest(plan)
+    assert rhoai_mooncake_spec(plan).eviction_high_watermark_ratio is None
+    script = original[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    default_flag = " --eviction_high_watermark_ratio=0.99"
+    if rhoai_mooncake_spec(plan).is_nvme:
+        assert default_flag in script
+    else:
+        assert "--eviction_high_watermark_ratio" not in script
+
+    plan.deployment.options["mooncake_store"]["eviction_high_watermark_ratio"] = value
+    roundtrip = load_run_plan_data(asdict(plan))
+    assert rhoai_mooncake_spec(roundtrip).eviction_high_watermark_ratio == value
+    assert render_rhoai_manifest(roundtrip) == model
+    rendered = render_rhoai_mooncake_manifests(roundtrip)
+    script = rendered[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    override_flag = f" --eviction_high_watermark_ratio={float(value)}"
+    assert script.count("--eviction_high_watermark_ratio=") == 1
+    assert override_flag in script
+    script = (
+        script.replace(override_flag, default_flag)
+        if rhoai_mooncake_spec(roundtrip).is_nvme
+        else script.replace(override_flag, "")
+    )
+    rendered[2]["spec"]["template"]["spec"]["containers"][0]["args"][0] = script
+    assert rendered == original
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, -0.01, 1.01, True, False, "0.9", {}, [], float("nan"), float("inf")],
+)
+def test_eviction_watermark_rejects_invalid_values(mooncake_lease_plan, value):
+    plan = mooncake_lease_plan
+    plan.deployment.options["mooncake_store"]["eviction_high_watermark_ratio"] = value
+    with pytest.raises(ValidationError, match="eviction_high_watermark_ratio must be"):
+        render_rhoai_mooncake_manifests(plan)
 
 
 @pytest.fixture(params=[("qwen36", 2, 64), ("nemotron253", 8, 256)])
@@ -253,6 +368,7 @@ def test_hbm_baseline_has_no_external_cache_in_rendered_deployment(cohort):
     assert "mooncake_store" not in baseline.deployment.options
     assert render_rhoai_mooncake_manifests(baseline) == []
     pod = render_rhoai_manifest(baseline)["spec"]["template"]
+    assert "runtimeClassName" not in pod
     assert len(pod["containers"]) == 1
     assert not any(
         env["name"] == "MOONCAKE_CONFIG_PATH"
@@ -320,6 +436,7 @@ def test_master_placement_and_metrics_are_in_the_release_manifests(cohort, tmp_p
     }
     assert _connector(mooncake)["kv_connector"] == "MooncakeStoreConnector"
     manifest = render_rhoai_manifest(mooncake)
+    assert "runtimeClassName" not in manifest["spec"]["template"]
     assert manifest["spec"]["template"]["nodeSelector"] == pod["nodeSelector"]
     assert manifest["spec"]["template"]["containers"][0]["resources"]["limits"][
         "nvidia.com/gpu"

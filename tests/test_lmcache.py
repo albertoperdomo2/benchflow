@@ -432,8 +432,11 @@ def test_collect_includes_shared_cache_pods_metrics_and_manifests(
     }
     monkeypatch.setattr(artifacts, "require_any_command", lambda *_: "oc")
     monkeypatch.setattr(artifacts, "_collect_platform_state", lambda *_: 0)
-    monkeypatch.setattr(artifacts, "_collect_cephfs_diagnostics", lambda *_a, **_kw: {})
-    monkeypatch.setattr(artifacts, "collect_traces", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        "benchflow.features.collection.collect_cephfs_diagnostics",
+        lambda *_a, **_kw: {},
+    )
+    monkeypatch.setattr("benchflow.tracing.collect_traces", lambda *_a, **_kw: {})
     monkeypatch.setattr(artifacts, "run_json_command", lambda *_: {"items": [pod]})
     logs = []
     monkeypatch.setattr(
@@ -459,6 +462,7 @@ def test_collect_includes_shared_cache_pods_metrics_and_manifests(
         return SimpleNamespace(returncode=0, stdout=stdout)
 
     monkeypatch.setattr(artifacts, "run_command", command)
+    monkeypatch.setattr("benchflow.cluster.run_command", command)
     artifacts.collect_artifacts(
         plan, artifacts_dir=tmp_path, include_execution_logs=False
     )
@@ -606,6 +610,75 @@ def test_metrics_capture_final_cache_scrape_without_extending_benchmark(
             (tmp_path / "metrics/prometheus/cache_loads.json").read_text()
         )
         assert payload["data"]["result"][0]["values"][0][1] == "24"
+
+
+def test_evidence_deadline_keeps_available_metrics_and_skips_future_scrapes(
+    plan, monkeypatch, tmp_path
+):
+    from benchflow import cluster
+    from benchflow.metrics import prometheus
+
+    start = "2026-11-08T20:02:59Z"
+    end = "2026-11-08T20:03:30Z"
+    now = datetime.fromisoformat(end).timestamp() + 1
+    elapsed = [10.0]
+    monkeypatch.setattr(prometheus.time, "time", lambda: now)
+    monkeypatch.setattr(cluster.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(
+        prometheus.time,
+        "sleep",
+        lambda _: pytest.fail("waited for an unreachable scrape"),
+    )
+    monkeypatch.setattr(prometheus, "require_any_command", lambda *_: "offline")
+    monkeypatch.setattr(prometheus, "_resolved_scheduler_pod_regex", lambda *_: "test")
+    token = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+    old_exists, old_read = Path.exists, Path.read_text
+    monkeypatch.setattr(Path, "exists", lambda p: p == token or old_exists(p))
+    monkeypatch.setattr(
+        Path, "read_text", lambda p, **kw: "fake" if p == token else old_read(p, **kw)
+    )
+    plan = replace(
+        plan,
+        metrics=replace(
+            plan.metrics,
+            queries={"cache": "lmcache_mp_request_count", "cpu": "cpu"},
+            verify_tls=False,
+        ),
+    )
+    attempts = []
+
+    def request(url, *, timeout, context):
+        parameters = parse_qs(urlsplit(url.full_url).query)
+        attempts.append(parameters["query"])
+        assert timeout == 2 and parameters["timeout"] == ["2000ms"]
+        assert int(parameters["end"][0]) == now
+        elapsed[0] += 2
+        return StringIO('{"status":"success","data":{"result":[]}}')
+
+    monkeypatch.setattr(prometheus.urllib.request, "urlopen", request)
+    with (
+        cluster.command_deadline(12),
+        pytest.raises(cluster.CommandError, match="time budget exhausted"),
+    ):
+        prometheus.collect_metrics(
+            plan,
+            benchmark_start_time=start,
+            benchmark_end_time=end,
+            artifacts_dir=tmp_path,
+        )
+    assert attempts == [["lmcache_mp_request_count"]]
+    summary = json.loads((tmp_path / "metrics/metrics_summary.json").read_text())
+    assert set(summary["failures"]) == {"cache", "cpu"} and set(summary["queries"]) == {
+        "cache"
+    }
+    assert "Final scrapes" in summary["failures"]["cache"]
+    assert (tmp_path / "metrics/raw/cache.json").is_file()
+    assert (
+        json.loads((tmp_path / "metrics/archive_index.json").read_text())["metrics"][
+            "cache"
+        ]["sample_count"]
+        == 0
+    )
 
 
 @pytest.mark.parametrize(

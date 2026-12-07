@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import os
 import subprocess
 from pathlib import Path
@@ -9,10 +8,11 @@ from typing import Any, Callable
 
 import yaml
 
+from ..benchmarks.readers import INFERENCE_PERF_READER
 from ..cluster import CommandError, require_command
+from ..contracts.benchmark import BenchmarkSource, benchmark_endpoint
 from ..contracts.models import (
     InferencePerfBenchmarkSpec,
-    ResolvedRunPlan,
     ValidationError,
 )
 from ..ui import detail, step
@@ -20,16 +20,8 @@ from .common import (
     BenchmarkRunFailed,
 )
 
-_ARTIFACT_ROOT = "benchmark"
-_SUMMARY_FILENAME = "summary_lifecycle_metrics.json"
 
-
-def is_inference_perf_artifact_paths(paths: set[str]) -> bool:
-    """Recognize native Inference Perf lifecycle report artifacts."""
-    return any(path.endswith(f"reports/{_SUMMARY_FILENAME}") for path in paths)
-
-
-def _spec(plan: ResolvedRunPlan) -> InferencePerfBenchmarkSpec:
+def _spec(plan: BenchmarkSource) -> InferencePerfBenchmarkSpec:
     if plan.benchmark.tool != "inference-perf":
         raise ValidationError("Inference Perf runner requires tool: inference-perf")
     return plan.benchmark.inference_perf
@@ -65,7 +57,7 @@ def _mapping(value: Any, field_name: str) -> dict[str, Any]:
 
 
 def render_config(
-    *, plan: ResolvedRunPlan, target: str, artifact_dir: Path
+    *, plan: BenchmarkSource, target: str, artifact_dir: Path
 ) -> dict[str, Any]:
     """Resolve a native Inference Perf config with BenchFlow-owned wiring."""
     config = copy.deepcopy(_spec(plan).config)
@@ -122,19 +114,9 @@ def _run_command(command: list[str], *, env: dict[str, str], log_path: Path) -> 
         raise CommandError(f"{' '.join(command)} exited with status {exit_code}")
 
 
-def _load_summary(artifact_dir: Path) -> dict[str, Any] | None:
-    path = artifact_dir / "reports" / _SUMMARY_FILENAME
-    if not path.exists():
-        return None
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise BenchmarkRunFailed(f"Inference Perf summary is not a JSON object: {path}")
-    return payload
-
-
 def run_benchmark(
     *,
-    plan: ResolvedRunPlan,
+    plan: BenchmarkSource,
     target: str,
     output_dir: Path,
     on_load_generator_launch: Callable[[], None] | None = None,
@@ -142,7 +124,7 @@ def run_benchmark(
 ) -> None:
     require_command("inference-perf")
     artifact_dir = _artifact_dir(output_dir)
-    benchmark_target = target or plan.deployment.target.base_url
+    benchmark_target = target or benchmark_endpoint(plan)
     config = render_config(
         plan=plan, target=benchmark_target, artifact_dir=artifact_dir
     )
@@ -160,4 +142,10 @@ def run_benchmark(
     if on_measurement_start is not None:
         on_measurement_start()
     _run_command(command, env=environment, log_path=log_path)
-    _load_summary(artifact_dir)
+    summaries = INFERENCE_PERF_READER.files(artifact_dir)
+    if summaries:
+        INFERENCE_PERF_READER.read(summaries[0])
+    elif config.get("report", {}).get("request_lifecycle", {}).get("summary"):
+        raise BenchmarkRunFailed(
+            f"Inference Perf did not produce the requested lifecycle summary in {artifact_dir}"
+        )

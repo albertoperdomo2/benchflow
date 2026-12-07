@@ -4,7 +4,7 @@ from typing import Any
 
 from benchflow.reporting.processor import BenchmarkProcessor
 from benchflow.reporting.guidellm import summarize_benchmarks
-from benchflow.benchmark.runtime import extract_metrics_from_benchmark
+from benchflow.benchmarks.readers.guidellm import extract_metrics_from_benchmark
 
 
 def _metric_group(total: float, successful: float) -> dict[str, dict[str, Any]]:
@@ -128,3 +128,17 @@ def test_run_report_insights_use_only_total_aggregates() -> None:
     assert row["successful_prompt_toksps"] == 200.0 * 208.0
     assert row["ttft_p95_ms"] == 205.0
     assert row["itl_p99_ms"] == 206.0
+
+
+def test_invalid_native_counter_preserves_other_measured_fields():
+    metrics = extract_metrics_from_benchmark(
+        {
+            "metrics": {
+                "request_totals": {"total": {}, "successful": 3},
+                "requests_per_second": {"total": {"mean": 4.5}},
+            },
+        }
+    )
+    assert metrics["successful_requests"] == 3
+    assert metrics["throughput_requests_per_sec"] == 4.5
+    assert "total_requests" not in metrics and "error_rate" not in metrics

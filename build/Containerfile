@@ -49,9 +49,6 @@ RUN curl -fsSL "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/${OPEN
 
 WORKDIR /opt/benchflow
 
-COPY pyproject.toml .
-COPY src/ src/
-
 RUN if [ "${GUIDELLM_IMAGE_REPOSITORY}:${GUIDELLM_IMAGE_TAG}" = \
         "ghcr.io/vllm-project/guidellm:v0.7.3" ]; then \
         python -c \
@@ -80,7 +77,13 @@ RUN python -m venv /opt/benchflow/venvs/inference-perf \
         "inference-perf @ git+https://github.com/kubernetes-sigs/inference-perf.git@f6c714bb479fea4cedf1e088b04d81a4d0e76fa2" \
     && ln -s /opt/benchflow/venvs/inference-perf/bin/inference-perf /usr/local/bin/inference-perf
 
-RUN pip install --no-cache-dir .
+# Keep the tool environments and declared Python dependencies cached for source-only builds.
+COPY pyproject.toml .
+RUN python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"], sep="\n")' > /tmp/benchflow-requirements.txt \
+    && python -m pip install --no-cache-dir --timeout 120 -r /tmp/benchflow-requirements.txt \
+    && rm -f /tmp/benchflow-requirements.txt
+COPY src/ src/
+RUN python -m pip install --no-cache-dir --no-deps .
 
 LABEL org.opencontainers.image.description="BenchFlow is a Tekton-based LLM inference benchmarking tool for single-cluster and management-target cluster workflows."
 

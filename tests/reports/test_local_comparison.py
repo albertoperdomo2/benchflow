@@ -295,3 +295,467 @@ def test_local_forge_uses_existing_workload_report_offline(tmp_path, monkeypatch
     assert "release-a" in html and "release-b" in html
     with pytest.raises(ValidationError, match="No Forge tests found"):
         report_compare((a,), output, forge_workload="absent")
+
+
+def _native_guide(root, output_scale, **topology):
+    fixture = {
+        "args": {"backend_kwargs": {"model": "demo"}},
+        "benchmarks": [
+            {
+                "scheduler": {"strategy": {"type_": "poisson", "rate": rate}},
+                "metrics": {
+                    "output_tokens_per_second": {
+                        "total": {"mean": output_scale * throughput}
+                    },
+                    "tokens_per_second": {
+                        "total": {"mean": output_scale * throughput * 2}
+                    },
+                    "time_to_first_token_ms": {
+                        "total": {
+                            "median": 20,
+                            "count": 2,
+                            "percentiles": {"p01": 5, "p90": 25, "p99": 30},
+                        }
+                    },
+                    "request_latency": {
+                        "total": {"median": 1.5, "percentiles": {"p90": 2, "p99": 3}}
+                    },
+                    "request_totals": {
+                        "total": 10,
+                        "successful": 8,
+                        "incomplete": 2,
+                        "errored": 0,
+                    },
+                },
+                "requests": {
+                    "successful": [
+                        {"time_to_first_token_ms": 10},
+                        {"time_to_first_token_ms": 30},
+                    ]
+                },
+            }
+            for rate, throughput in [(0.25, 100), (0.75, 120)]
+        ],
+    }
+    _write(root / "native/benchmarks.json", fixture)
+    write_manifest(
+        root,
+        BundleManifest(
+            producer="external",
+            tool="guidellm",
+            model="demo",
+            evidence={"benchmark": "native"},
+            version_label=root.name,
+            **topology,
+        ),
+    )
+    return root
+
+
+def _data_on(figure, axis_title):
+    return [
+        trace
+        for trace in figure.data
+        if figure.layout["yaxis" + (trace.yaxis or "y")[1:]].title.text == axis_title
+    ]
+
+
+def test_guidellm_native_comparison_preserves_fractional_load_and_rich_panels(
+    tmp_path, charts
+):
+    a = _native_guide(tmp_path / "stable", 1, gpu_count=4)
+    b = _native_guide(tmp_path / "candidate", 2, gpu_count=4)
+    unknown = _native_guide(tmp_path / "unknown", 1)
+    output = report_compare(
+        (a, b, unknown), tmp_path / "comparison.html", baseline="candidate"
+    )
+    rich = next(
+        fig for fig in charts.values() if any(trace.type == "box" for trace in fig.data)
+    )
+    annotation_text = [a.text for a in rich.layout.annotations]
+    assert any("TTFT Spread" in text for text in annotation_text)
+    assert any("Throughput Efficiency by GPU" in text for text in annotation_text)
+    assert any("Completion" in text for text in annotation_text)
+    latency_spread = _data_on(rich, "P99/P50 Ratio")
+    assert len(latency_spread) == 3 and list(latency_spread[0].y) == [1.5, 1.5]
+    boxes = [trace for trace in rich.data if trace.type == "box"]
+    assert len(boxes) == 3
+    assert list(boxes[0].x) == ["0.25", "0.25", "0.75", "0.75"]
+    assert list(boxes[0].y) == [10, 30, 10, 30]
+    completed = _data_on(rich, "Request share (%)")
+    assert len(completed) == 9
+    assert [*completed[0].y] == [80, 80]
+    assert [*completed[1].y] == [20, 20]
+    assert [*completed[2].y] == [0, 0]
+    efficiency = [trace for trace in rich.data if trace.yaxis == "y2"]
+    assert len(efficiency) == 2
+    for trace in efficiency:
+        assert list(trace.y) == ([50, 60] if "candidate" in trace.name else [25, 30])
+    detail = charts["throughput/throughput_output_tokens_per_sec"]
+    assert detail.layout.xaxis.title.text == "Target request rate (requests/s)"
+    assert all(list(trace.x) == [0.25, 0.75] for trace in detail.data)
+    page = output.read_text()
+    assert "Raw Comparison Table" in page and "baseline version candidate" in page
+    assert "Δ -50.0%" in page and "Δ nan%" not in page
+
+
+@pytest.mark.parametrize("tool", ["aiperf", "agentx"])
+def test_aiperf_native_panels_session_deltas_and_selected_telemetry(
+    tmp_path, charts, monkeypatch, tool
+):
+    from benchflow.reporting import html
+
+    bundles = []
+    for name, value in (("current", 15), ("previous", 10)):
+        root = tmp_path / name
+        _write(
+            root / "native/profile_export_aiperf.json",
+            {
+                "request_count": 4,
+                "error_request_count": 0,
+                "request_throughput": {"avg": value},
+                "time_to_first_token": {"p50": value, "p95": value + 3},
+                "input_sequence_length": {"avg": 64, "p95": 68},
+                "output_sequence_length": {"avg": 16},
+                "prefill_throughput_per_user": {"avg": 23},
+                "output_token_throughput_per_user": {"avg": 13},
+            },
+        )
+        log = root / "archived-logs/aiperf.log"
+        log.parent.mkdir()
+        log.write_text(
+            "Phase profiling sending complete test sessions: sent=4, completed=1\n"
+            "Phase profiling complete test sessions: completed=2, cancelled=2\n"
+            "BranchOrchestrator stats: test spawned=6 completed=4 errored=2\n"
+        )
+        _write(
+            root / "collected/raw/hit_ratio.json",
+            [
+                {"timestamp": t, "value": v, "series": "worker"}
+                for t, v in ((1000, 0.5), (1060, 0.75))
+            ],
+        )
+        write_manifest(
+            root,
+            BundleManifest(
+                producer="external",
+                tool=tool,
+                evidence={
+                    "benchmark": "native",
+                    "metrics": "collected",
+                    "logs": "archived-logs",
+                },
+            ),
+        )
+        bundles.append(root)
+    panels = []
+    original = html.render_metric_panel
+
+    def capture(panel, index):
+        panels.append(panel)
+        return original(panel, index)
+
+    monkeypatch.setattr(html, "render_metric_panel", capture)
+    output = report_compare(
+        tuple(bundles),
+        tmp_path / "comparison.html",
+        baseline="previous",
+        profile={
+            "metrics": [
+                {
+                    "metric": "hit_ratio",
+                    "title": "Cache hit ratio",
+                    "yaxis": "Percent",
+                    "reference_lines": [{"y": 60, "label": "Target"}],
+                }
+            ]
+        },
+    )
+    requests = charts["Request level metrics"]
+    annotations = [a.text for a in requests.layout.annotations]
+    assert "TTFT P50" in annotations and "Input Sequence Length Avg" in annotations
+    assert [list(t.y) for t in _data_on(requests, "ms")[:2]] == [[15], [10]]
+    assert [list(t.y) for t in _data_on(requests, "tokens/s/user")] == [
+        [23],
+        [23],
+        [13],
+        [13],
+    ]
+    sessions = charts["Session level metrics"]
+    assert [list(t.y) for t in _data_on(sessions, "%")] == [[50], [50]]
+    assert [list(t.y) for t in _data_on(sessions, "branches")] == [
+        [6],
+        [6],
+        [4],
+        [4],
+        [2],
+        [2],
+    ]
+    page = output.read_text()
+    assert "Baseline comparison · previous" in page and "Δ +50.00%" in page
+    assert "Trace Data Profile" in page and "AIPerf Session Profile" in page
+    assert "Cache hit ratio" in page and "Target" in page
+    assert len(panels) == 1
+    assert len(panels[0].traces) == 2 and panels[0].yaxis_title == "Percent"
+    assert all(trace.x == [0, 1] and trace.y == [50, 75] for trace in panels[0].traces)
+
+
+@pytest.mark.parametrize("tool", ["guidellm", "aiperf", "agentx", "inference-perf"])
+def test_history_only_single_run_loads_declared_metadata(tmp_path, charts, tool):
+    from benchflow.reporting.run import report_run
+
+    key = "latency/request_latency_p95_ms"
+    _write(
+        tmp_path / "restored/evidence/mlflow-metrics.json",
+        [{"key": key, "value": 20.5, "step": 3, "timestamp": 12345}],
+    )
+    write_manifest(
+        tmp_path,
+        BundleManifest(
+            producer="external", tool=tool, evidence={"metadata": "restored/evidence"}
+        ),
+    )
+    html = report_run(tmp_path, tmp_path / "history.html").read_text()
+    chart = charts[key]
+    assert list(chart.data[0].x) == [3] and list(chart.data[0].customdata) == [12345]
+    assert (
+        list(chart.data[0].y) == [20.5]
+        and chart.layout.yaxis.title.text == "Milliseconds"
+    )
+    assert "No benchmark measurements" not in html
+
+
+def test_forge_parent_and_relocated_benchmark_use_recorded_version_labels(
+    tmp_path, charts
+):
+    parent = tmp_path / "collection"
+    a = _forge(parent / "work-a", "short")
+    b = _forge(parent / "work-b", "short")
+    for root, label in ((a, "published-A"), (b, "published-B")):
+        stage = root / "captured"
+        stage.mkdir()
+        (root / "01__test").rename(stage / "01__test")
+        write_manifest(
+            root,
+            BundleManifest(
+                producer="external",
+                tool="forge",
+                evidence={"benchmark": "captured"},
+                version_label=label,
+                tags={"benchflow_tag": "rc2"},
+            ),
+        )
+    output = report_compare((parent,), tmp_path / "named.html", baseline="published-B")
+    html = output.read_text()
+    assert "published-A" in html and "published-B" in html
+    assert "baseline version published-B-standalone-rc2" in html and "TP=—" in html
+    raw = tmp_path / "raw"
+    _forge(raw / "release-a", "short")
+    _forge(raw / "release-b", "short")
+    html = report_compare(
+        (raw,),
+        tmp_path / "parent.html",
+        forge_workload="short",
+        baseline=str(raw / "release-b"),
+    ).read_text()
+    assert "release-a" in html and "baseline version release-b-standalone" in html
+
+
+def test_repeated_forge_deployments_retain_separate_test_identities(tmp_path, charts):
+    import shutil
+
+    root = _forge(tmp_path / "release", "short")
+    test = root / "01__test/001__llmd__baseline"
+    shutil.copytree(test, test.with_name("002__llmd__repeat"))
+    output = report_compare(
+        (root,),
+        tmp_path / "comparison.html",
+        baseline="release-standalone (002__llmd__repeat)",
+    )
+    page = output.read_text()
+    assert "release-standalone (001__llmd__baseline)" in page
+    assert "baseline version release-standalone (002__llmd__repeat)" in page
+
+
+def test_partial_history_fallback_and_incompatible_axes(tmp_path, charts):
+    from benchflow.reporting.run import report_run
+
+    native = _native_guide(tmp_path / "native", 1)
+    partial = _archived(
+        tmp_path / "failed",
+        "guidellm",
+        [("throughput/throughput_output_tokens_per_sec", 2, 3.5, 2222)],
+    )
+    payload = _write(partial / "raw/benchmarks.json", {"benchmarks": []})
+    write_manifest(
+        partial,
+        BundleManifest(
+            producer="external",
+            tool="guidellm",
+            model="demo",
+            outcome="failed",
+            evidence={"benchmark": "raw", "metadata": "metadata"},
+        ),
+    )
+    assert "3.5" in report_run(partial, tmp_path / "empty-native.html").read_text()
+    assert list(
+        charts["throughput/throughput_output_tokens_per_sec"].data[0].customdata
+    ) == [2222]
+    payload.write_text("{", encoding="utf-8")
+    page = report_compare((native, partial), tmp_path / "combined.html").read_text()
+    assert "Raw Comparison Table" in page
+    assert list(
+        charts["throughput/throughput_output_tokens_per_sec · Recorded metric step"]
+        .data[0]
+        .customdata
+    ) == [2222]
+    other = _native_guide(tmp_path / "concurrent", 1)
+    artifact = other / "native/benchmarks.json"
+    data = json.loads(artifact.read_text())
+    for i, point in enumerate(data["benchmarks"], 1):
+        point["scheduler"]["strategy"] = {"streams": i, "type_": "concurrent"}
+    _write(artifact, data)
+    with pytest.raises(ValidationError, match="request rate and concurrency"):
+        report_compare((native, other), tmp_path / "mixed.html")
+
+
+def test_interrupted_aiperf_comparison_uses_individual_requests(tmp_path, charts):
+    runs = []
+    for name in ("before", "after"):
+        root = tmp_path / name
+        path = _write(
+            root / "native/profile_export.jsonl",
+            {"metrics": {"request_latency": {"value": 24.5}}},
+        )
+        with path.open("a", encoding="utf-8") as file:
+            file.write("\n{")
+        write_manifest(
+            root,
+            BundleManifest(
+                producer="external",
+                tool="aiperf",
+                outcome="failed",
+                evidence={"benchmark": "native"},
+            ),
+        )
+        runs.append(root)
+    page = report_compare(tuple(runs), tmp_path / "partial.html").read_text()
+    chart = charts["Request latency distribution"]
+    assert [(trace.name, list(trace.y)) for trace in chart.data] == [
+        ("before", [24.5]),
+        ("after", [24.5]),
+    ]
+    assert (
+        chart.layout.yaxis.title.text == "Milliseconds"
+        and "before outcome failed" in page
+    )
+
+
+def test_baseline_accepts_input_paths_even_when_directory_names_repeat(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    a = _archived(
+        tmp_path / "local" / "run",
+        "guidellm",
+        [("request_count", 0, 10, 120)],
+        version_label="local version",
+    )
+    b = _archived(
+        tmp_path / "download" / "run",
+        "guidellm",
+        [("request_count", 0, 20, 240)],
+        version_label="published version",
+    )
+    for selector, label in (
+        (str(b), "published version"),
+        ("local/run", "local version"),
+    ):
+        report = report_compare((a, b), tmp_path / "report.html", baseline=selector)
+        assert f"Baseline {label}" in report.read_text()
+    with pytest.raises(ValidationError, match="Choose one baseline"):
+        report_compare((a, b), tmp_path / "report.html", baseline="run")
+
+
+def test_historical_dashboard_csv_adds_filtered_rps_baseline_to_cli(tmp_path, charts):
+    from click.testing import CliRunner
+    from benchflow.cli import cli
+
+    native = _native_guide(tmp_path / "current", 1, gpu_count=4)
+    baseline = tmp_path / "historical.csv"
+    baseline.write_text(
+        "model,version,load axis,intended concurrency,output_tok/sec,gpu_count\n"
+        "demo,archived,RPS,0.25,50,4\ndemo,archived,RPS,0.75,60,4\n"
+        "different,wrong-workload,RPS,0.25,9999,4\n"
+    )
+    other = tmp_path / "previous.csv"
+    other.write_text(
+        "model,version,load axis,intended concurrency,output_tok/sec,gpu_count\n"
+        "demo,previous,RPS,0.25,75,4\n"
+    )
+    output = tmp_path / "combined.html"
+    result = CliRunner().invoke(
+        cli,
+        [
+            "report",
+            "compare",
+            str(native),
+            "--additional-csv",
+            str(baseline),
+            "--additional-csv",
+            str(other),
+            "--baseline",
+            "archived",
+            "-o",
+            str(output),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    page = output.read_text()
+    assert (
+        "baseline version archived" in page
+        and "Δ +100.0%" in page
+        and "wrong-workload" not in page
+    )
+    rich = next(
+        fig for fig in charts.values() if any(trace.type == "box" for trace in fig.data)
+    )
+    traces = {
+        trace.name.split(" | ")[1]: trace
+        for trace in rich.data
+        if trace.yaxis == "y" and trace.name != "Total throughput"
+    }
+    assert set(traces) == {"archived", "previous", "current"}
+    assert list(traces["archived"].x) == [0.25, 0.75] and list(
+        traces["archived"].y
+    ) == [50, 60]
+    with pytest.raises(ValidationError, match="Choose one baseline"):
+        report_compare((native,), output, additional_csv=(baseline,), baseline="absent")
+
+
+def test_historical_forge_csv_scopes_workload_and_retains_concurrency_units(
+    tmp_path, charts
+):
+    raw = _forge(tmp_path / "release", "short")
+    csv = tmp_path / "dashboard.csv"
+    csv.write_text(
+        "model,version,intended concurrency,prompt toks,output toks,output_tok/sec,accelerator\n"
+        "example,previous,2,40,8,15,H100\nexample,other-shape,2,400,80,900,H100\n"
+    )
+    output = report_compare(
+        (raw,), tmp_path / "forge.html", additional_csv=(csv,), baseline="previous"
+    )
+    page = output.read_text()
+    assert (
+        "baseline version previous" in page
+        and "other-shape" not in page
+        and "Δ +33.3%" in page
+    )
+    csv.write_text(
+        "model,version,intended concurrency,output_tok/sec\nexample,previous,2,70\n"
+    )
+    with pytest.raises(ValidationError, match="lacks columns"):
+        report_compare((raw,), output, additional_csv=(csv,))
+    a = _archived(tmp_path / "agent", "aiperf", [("request_count", 0, 10, 140)])
+    with pytest.raises(ValidationError, match="only to GuideLLM and Forge"):
+        report_compare((a,), output, additional_csv=(csv,))

@@ -239,3 +239,135 @@ spec:
     assert kv_events["endpoint"] == "$(KV_EVENTS_ENDPOINT)"
     assert kv_events["replay_endpoint"] == "$(KV_EVENTS_REPLAY_ENDPOINT)"
     assert kv_events["topic"] == "kv@$(POD_IP):$(POD_PORT)@Qwen/Qwen3-32B"
+
+
+def test_standalone_render_shares_router_name_and_credentials_with_target_probe(
+    tmp_path, monkeypatch
+):
+    """Use a local recipe and capture the Helm/Kustomize renderer inputs."""
+    from dataclasses import replace
+    from subprocess import CompletedProcess
+    from urllib.parse import urlparse
+    from benchflow.deploy import llmd
+    from benchflow.benchmark import common
+    from benchflow.kube.namespaces import configure_plan
+    from benchflow.plans import scope_execution_release
+    from benchflow.llmd_layout import LLMD_REVISION_ANNOTATION
+
+    plan = _precise_plan(tmp_path)
+    plan = replace(plan, deployment=replace(plan.deployment, _namespace_explicit=False))
+    plan = configure_plan(
+        plan,
+        config={
+            "resources": json.dumps({"hf_secret": "gated-weights"}),
+            "target.local": json.dumps(
+                {
+                    "deployment_namespace": "tenant-models",
+                    "coordination_namespace": "gpu-system",
+                }
+            ),
+        },
+    )
+    plan = scope_execution_release(plan, execution_name="parallel-child-a")
+    repo = tmp_path / "guide"
+    values = llmd._llmd_recipe_scheduler_values_path(repo, plan)
+    values.parent.mkdir(parents=True)
+    hf = {
+        "name": "HF_TOKEN",
+        "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}},
+    }
+    values.write_text(
+        yaml.safe_dump(
+            {
+                "router": {
+                    "epp": {
+                        "env": [hf],
+                        "pluginsConfigFile": "router.yaml",
+                        "pluginsCustomConfig": {"router.yaml": "plugins: []"},
+                    },
+                    "modelServers": {"matchLabels": {}},
+                }
+            }
+        )
+    )
+    overlay = llmd._llmd_recipe_modelserver_overlay_dir(repo, plan)
+    overlay.mkdir(parents=True)
+    (overlay / "kustomization.yaml").write_text("resources: []\nlabels: []\n")
+    (overlay / "patch-vllm.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "kind": "Deployment",
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [
+                                {"name": "modelserver", "args": [], "env": [hf]}
+                            ]
+                        }
+                    }
+                },
+            }
+        )
+    )
+    router = repo / "guides/recipes/router"
+    router.mkdir(parents=True)
+    (router / "base.values.yaml").write_text("{}")
+    (repo / "guides/env.sh").write_text(
+        "export ROUTER_STANDALONE_CHART=fake\nexport ROUTER_CHART_VERSION=v0.10.0\n"
+    )
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    monkeypatch.setattr(llmd, "clone_repo", lambda **_: revision)
+
+    def render(argv, **kwargs):
+        if argv[0] == "helm":
+            helm_release = argv[2]
+            # Upstream router chart contracts at v0.9 and v0.10.
+            service = helm_release[:40] + "-epp"
+            assert (
+                urlparse(plan.deployment.target.base_url).hostname
+                == f"{service}.tenant-models.svc.cluster.local"
+            )
+            assert helm_release.endswith(plan.deployment.release_name[-10:])
+            env = yaml.safe_load(values.read_text())["router"]["epp"]["env"]
+            assert (
+                next(item for item in env if item["name"] == "HF_TOKEN")["valueFrom"][
+                    "secretKeyRef"
+                ]["name"]
+                == "gated-weights"
+            )
+            return CompletedProcess(
+                argv,
+                0,
+                yaml.safe_dump({"kind": "Service", "metadata": {"name": service}}),
+                "",
+            )
+        assert argv[:2] == ["kustomize", "build"]
+        container = yaml.safe_load((overlay / "patch-vllm.yaml").read_text())["spec"][
+            "template"
+        ]["spec"]["containers"][0]
+        assert (
+            next(item for item in container["env"] if item["name"] == "HF_TOKEN")[
+                "valueFrom"
+            ]["secretKeyRef"]["name"]
+            == "gated-weights"
+        )
+        return CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(llmd, "run_command", render)
+    docs = llmd._build_llmd(plan, tmp_path, repo)
+    assert (tmp_path / "llm-d-revision.txt").read_text().strip() == revision
+    service = next(doc for doc in docs if doc["kind"] == "Service")
+    assert service["metadata"]["annotations"][LLMD_REVISION_ANNOTATION] == revision
+
+    def services(argv):
+        assert argv[1:3] == ["get", "services"] and plan.deployment.namespace in argv
+        return {"items": [service]}
+
+    monkeypatch.setattr(common, "require_any_command", lambda *_: "fake")
+    monkeypatch.setattr(common, "run_json_command", services)
+    assert (
+        common.benchmark_version_from_plan(
+            replace(plan, mlflow=replace(plan.mlflow, version=""))
+        )
+        == "llm-d-main-0123456"
+    )

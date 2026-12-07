@@ -1,9 +1,9 @@
 """Plot a recorded metric at its original steps and timestamps."""
 
 from html import escape
+from dataclasses import dataclass
 
 import plotly.graph_objects as go
-from ..benchmarks.readers import MetricSample
 
 
 _UNITS = {
@@ -50,20 +50,33 @@ def _unit(key: str) -> str:
     return _UNITS.get(key, "Recorded value")
 
 
+@dataclass(frozen=True)
+class LoadMeasurement:
+    value: float
+    load: float
+
+
 def metric_figure(
-    key: str, series: list[tuple[str, str, bool, list[MetricSample]]]
+    key: str, series, *, axis_title: str = "Recorded metric step"
 ) -> go.Figure:
     figure = go.Figure()
     for label, color, archived, samples in series:
-        samples.sort(key=lambda point: (point.step, point.timestamp))
+        native = isinstance(samples[0], LoadMeasurement)
+        if native:
+            samples = sorted(samples, key=lambda point: point.load)
+            coordinates = [point.load for point in samples]
+        else:
+            samples = sorted(samples, key=lambda point: (point.step, point.timestamp))
+            coordinates = [point.step for point in samples]
         figure.add_scatter(
             name=escape(label),
             mode="markers",
             marker={"color": color, "size": 9},
-            x=[point.step for point in samples],
+            x=coordinates,
             y=[point.value for point in samples],
             customdata=[point.timestamp for point in samples] if archived else None,
-            hovertemplate="Step %{x}<br>Value %{y}"
+            hovertemplate=axis_title
+            + " %{x}<br>Value %{y}"
             + ("<br>Timestamp %{customdata} ms" if archived else "")
             + "<extra>%{fullData.name}</extra>",
         )
@@ -71,7 +84,7 @@ def metric_figure(
         title=escape(key),
         template="plotly_white",
         height=370,
-        xaxis_title="Recorded metric step",
+        xaxis_title=axis_title,
         yaxis_title=_unit(key),
         showlegend=True,
     )

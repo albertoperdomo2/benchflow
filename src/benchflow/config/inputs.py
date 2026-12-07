@@ -4,110 +4,35 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import json
-import re
-from dataclasses import is_dataclass
 from pathlib import Path
-from types import UnionType
-from typing import Any, get_args, get_origin, get_type_hints
 
-import yaml
-
-from ..loaders import ProfileCatalog, load_experiment_data, load_run_plan_data
+from ..loaders import (
+    ProfileCatalog,
+    load_benchmark_profile,
+    load_experiment_data,
+    load_run_plan_data,
+)
 from ..matrix import resolve_experiment_matrix
+from ..contracts.benchmark import EndpointBenchmark
 from ..contracts.models import (
-    ExecutionSpec,
-    ExperimentTargetSpec,
-    MlflowSpec,
-    OverrideSpec,
+    ModelSpec,
     ResolvedRunPlan,
-    StageSpec,
     ValidationError,
     sanitize_name,
 )
-from .profiles import read_document
+from .profiles import named_document, read_document
+from .schema import patch_spec
 
 
-_PATCH_TYPES = {
-    "overrides": OverrideSpec,
-    "model_overrides": dict[str, OverrideSpec],
-    "stages": StageSpec,
-    "mlflow": MlflowSpec,
-    "execution": ExecutionSpec,
-    "target": ExperimentTargetSpec,
-}
-
-
-def _child_type(parent: Any, key: str, path: str) -> Any:
-    if parent is Any:
-        return Any
-    if get_origin(parent) is dict:
-        return get_args(parent)[1]
-    for candidate in (parent, *get_args(parent)):
-        if is_dataclass(candidate):
-            names = get_type_hints(candidate)
-            if key in names and not key.startswith("_"):
-                return names[key]
-        if get_origin(candidate) is dict:
-            return get_args(candidate)[1]
-    raise ValidationError(f"Unknown experiment field {path}")
-
-
-def _check_mapping(value: Any, expected: Any, path: str) -> None:
-    if expected is Any:
-        return
-    candidates = (
-        get_args(expected) if get_origin(expected) is UnionType else (expected,)
+def resolve_endpoint_benchmark(
+    endpoint: str, model: str, profile: str, *, profiles_dir: Path | None = None
+) -> EndpointBenchmark:
+    document = named_document(profile, "benchmark", profiles_dir)
+    return EndpointBenchmark(
+        endpoint.strip(),
+        ModelSpec(model.strip()),
+        load_benchmark_profile(document.path, raw=document.data),
     )
-    if isinstance(value, dict):
-        if not any(is_dataclass(t) or get_origin(t) is dict for t in candidates):
-            raise ValidationError(f"Expected a scalar value in {path}")
-        for key, child in value.items():
-            if not isinstance(key, str):
-                raise ValidationError(f"Expected string field names in {path}")
-            child_path = f"{path}.{key}"
-            _check_mapping(child, _child_type(expected, key, child_path), child_path)
-    elif isinstance(value, list):
-        item_types = [get_args(t)[0] for t in candidates if get_origin(t) is list]
-        if not item_types:
-            raise ValidationError(f"Expected a scalar or mapping in {path}")
-        for item in value:
-            _check_mapping(item, item_types[0], path)
-    elif value is None:
-        if type(None) not in candidates:
-            raise ValidationError(f"Expected a value for {path}")
-    elif all(
-        is_dataclass(t) or get_origin(t) in (dict, list) or t is type(None)
-        for t in candidates
-    ):
-        raise ValidationError(f"Expected a collection or mapping in {path}")
-    elif bool in candidates and type(value) is not bool:
-        raise ValidationError(f"Expected a boolean for {path}")
-    elif int in candidates and str not in candidates and type(value) is not int:
-        raise ValidationError(f"Expected an integer for {path}")
-
-
-def patch_spec(spec: dict, changes: tuple[str, ...]) -> None:
-    for change in changes:
-        key, sep, raw_value = change.partition("=")
-        parts = [part.replace("\\.", ".") for part in re.split(r"(?<!\\)\.", key)]
-        if not sep or len(parts) < 2 or not all(parts) or parts[0] not in _PATCH_TYPES:
-            raise ValidationError(
-                f"Unsupported --set path {key!r}. Choose a field under {', '.join(_PATCH_TYPES)}."
-            )
-        expected = _PATCH_TYPES[parts[0]]
-        for index, part in enumerate(parts[1:], 2):
-            expected = _child_type(expected, part, ".".join(parts[:index]))
-        try:
-            value = yaml.safe_load(raw_value)
-        except yaml.YAMLError as exc:
-            raise ValidationError(f"Invalid YAML value for {key!r}: {exc}") from exc
-        _check_mapping(value, expected, key)
-        node = spec
-        for part in parts[:-1]:
-            node = node.setdefault(part, {})
-            if not isinstance(node, dict):
-                raise ValidationError(f"Cannot set {key!r} through a non-mapping field")
-        node[parts[-1]] = value
 
 
 def resolve_inputs(

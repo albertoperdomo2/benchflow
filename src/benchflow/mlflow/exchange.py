@@ -19,7 +19,7 @@ from uuid import UUID, uuid4
 from mlflow.entities import Metric
 from mlflow.exceptions import MlflowException
 
-from ..benchmarks.metrics import METRIC_HISTORY_PATH, MetricSample, read_metric_history
+from ..benchmarks.metrics import MetricSample, metric_history_path, read_metric_history
 from ..bundle import inspect_bundle, load_bundle
 from ..bundle.manifest import locked_bundle, write_manifest
 from ..json_io import read_object, write_object
@@ -34,6 +34,7 @@ from .layout import download_files, json_file, publish_files
 
 
 PUBLICATION_TAG = "benchflow.publication_id"
+_PUBLICATION_VERSION = 2
 _STATUSES = {
     "succeeded": "FINISHED",
     "finished": "FINISHED",
@@ -82,6 +83,7 @@ def _receipt(path: Path, uri: str, experiment: str, start: int | None) -> dict:
             raise ValidationError(f"Invalid publication receipt {path}: {exc}") from exc
         return state
     state = {
+        "publication_version": _PUBLICATION_VERSION,
         "publication_id": str(uuid4()),
         "tracking_id": target,
         "experiment": experiment,
@@ -138,11 +140,11 @@ def _find_or_create_run(client, state: dict, tags: dict[str, str]):
 
 
 def _fingerprints(files: dict[str, Path]) -> dict[str, str]:
-    result = {}
-    for name, file in files.items():
+    digests = {}
+    for file in set(files.values()):
         with file.open("rb") as stream:
-            result[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    return result
+            digests[file] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {name: digests[file] for name, file in files.items()}
 
 
 def _publish_metrics(client, run, samples) -> None:
@@ -168,6 +170,13 @@ def _publish_metrics(client, run, samples) -> None:
             client.log_batch(run.info.run_id, metrics=list(batch))
 
 
+def _metric_digest(samples: list[MetricSample]) -> str:
+    rows = sorted(
+        (row.key, row.step, row.timestamp, row.value.hex()) for row in samples
+    )
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
 def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -> str:
     if (root / "bundle.json").is_symlink():
         raise ValidationError("The bundle manifest must be a regular file")
@@ -181,12 +190,23 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
     end = _milliseconds(manifest.measurement_window.get("end"))
     if start is not None and end is not None and end < start:
         raise ValidationError("Measurement end precedes measurement start")
+    # A tracking run can include setup and cleanup outside the benchmark window.
+    run_start = manifest.mlflow_lifecycle.get(
+        "start_time_ms", start if start is not None else end
+    )
+    run_end = manifest.mlflow_lifecycle.get("end_time_ms", end)
+    if run_start == 0 or run_end == 0:
+        raise ValidationError(
+            "The MLflow client treats a zero run timestamp as unspecified"
+        )
     receipt_path = root / "publish.json"
     files = publish_files(root, manifest, scratch)
     hashes = _fingerprints(files)
-    state = _receipt(
-        receipt_path, tracking_uri, experiment, start if start is not None else end
-    )
+    state = _receipt(receipt_path, tracking_uri, experiment, run_start)
+    if run_start is not None and run_start != state["start_time"]:
+        raise ValidationError(
+            "The bundle run start differs from its existing MLflow publication"
+        )
     missing = state["files"].keys() - hashes
     if missing:
         raise ValidationError(
@@ -194,29 +214,34 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
         )
     if (
         state.get("status") == status
+        and state.get("publication_version") == _PUBLICATION_VERSION
         and state["files"] == hashes
         and state.get("run_id")
     ):
         return state["run_id"]
 
-    samples = list(
-        read_metric_history(
-            root,
-            manifest,
-            default_timestamp=end if end is not None else state["start_time"],
-        )
-    )
-    history_digest = hashlib.sha256(
-        json.dumps(
-            sorted(
-                (row.key, row.step, row.timestamp, row.value.hex()) for row in samples
+    default_time = end if end is not None else state["start_time"]
+    samples = list(read_metric_history(root, manifest, default_timestamp=default_time))
+    history_digest = _metric_digest(samples)
+    saved_digest = state.get("metrics_digest", history_digest)
+    if saved_digest != history_digest:
+        # A v1 receipt may have committed the sweep at the common measurement
+        # end. Resume those exact rows, including after an ambiguous log_batch.
+        if (
+            manifest.tool == "guidellm"
+            and (
+                state.get("publication_version") is None
+                or state.get("legacy_metric_timestamps")
             )
-        ).encode()
-    ).hexdigest()
-    if state.get("metrics_digest", history_digest) != history_digest:
-        raise ValidationError(
-            "The bundle metric history differs from the history already published to this MLflow run"
-        )
+            and not metric_history_path(root, manifest).exists()
+        ):
+            samples = [replace(row, timestamp=default_time) for row in samples]
+            history_digest = _metric_digest(samples)
+            state["legacy_metric_timestamps"] = True
+        if saved_digest != history_digest:
+            raise ValidationError(
+                "The bundle metric history differs from the history already published to this MLflow run"
+            )
     params = {**manifest.params, "benchmark_tool": manifest.tool}
     for key, value in (
         ("model", manifest.model),
@@ -224,9 +249,12 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
         ("replicas", manifest.replicas),
         ("gpu_count", manifest.gpu_count),
         ("version", manifest.version_label),
+        ("accelerator", manifest.accelerator or manifest.tags.get("accelerator")),
     ):
         if value is not None:
             params.setdefault(key, str(value))
+    if manifest.tags.get("runtime_kind") == "inference-sim":
+        params["gpu_count"] = "0"
     tags = {
         "mlflow.source.name": "bflow",
         "mlflow.source.type": "LOCAL",
@@ -240,10 +268,13 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
         "deployment_type",
         "vllm_version",
         "guidellm_version",
+        "accelerator",
     ):
         if key in params:
             tags.setdefault(key, params[key])
     tags["benchflow.final_status"] = status
+    if manifest.error_summary:
+        tags.setdefault("benchflow.finalizer_reason", manifest.error_summary)
 
     _configure_resilient_artifact_uploads()
     client = create_mlflow_client(tracking_uri)
@@ -302,9 +333,11 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
         state["metrics_digest"] = history_digest
         write_object(receipt_path, state)
         _publish_metrics(client, run, samples)
-    if run.info.status != status or (end is not None and run.info.end_time != end):
-        client.set_terminated(run_id, status=status, end_time=end)
-    state.update(status=status, files=hashes)
+    if run.info.status != status or (
+        run_end is not None and run.info.end_time != run_end
+    ):
+        client.set_terminated(run_id, status=status, end_time=run_end)
+    state.update(status=status, files=hashes, publication_version=_PUBLICATION_VERSION)
     write_object(receipt_path, state)
     return run_id
 
@@ -325,7 +358,7 @@ def publish_bundle(root: Path, *, tracking_uri: str, experiment: str) -> str:
         )
 
 
-def _save_history(client, run, root: Path) -> None:
+def _save_history(client, run, path: Path) -> None:
     rows = []
     for key in sorted(run.data.metrics):
         for metric in client.get_metric_history(run.info.run_id, key):
@@ -333,10 +366,10 @@ def _save_history(client, run, root: Path) -> None:
             if not math.isfinite(metric.value):
                 row["value"] = str(metric.value)
             rows.append(row)
-    if rows:
-        path = root / METRIC_HISTORY_PATH
-        path.parent.mkdir(parents=True, exist_ok=True)
-        json_file(path, rows)
+    # An empty archive distinguishes an untracked native result from a new
+    # bundle whose metrics should be derived from its benchmark files.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    json_file(path, rows)
 
 
 def download_bundle(run_id: str, out: Path, *, tracking_uri: str) -> Path:
@@ -356,7 +389,6 @@ def download_bundle(run_id: str, out: Path, *, tracking_uri: str) -> Path:
         staged.mkdir()
         cache.mkdir()
         download_files(client, run_id, staged, cache)
-        _save_history(client, run, staged)
         tags = dict(run.data.tags)
         params = dict(run.data.params)
         if (staged / "bundle.json").exists():
@@ -365,7 +397,13 @@ def download_bundle(run_id: str, out: Path, *, tracking_uri: str) -> Path:
             tool = tags.get("benchmark_tool") or params.get("benchmark_tool")
             if not any(staged.iterdir()):
                 tool = tool or "unknown"
-            manifest = inspect_bundle(staged, tool=tool, fallback_tool="unknown")
+            manifest = inspect_bundle(
+                staged,
+                tool=tool,
+                fallback_tool="unknown",
+                partial=run.info.status in {"FAILED", "KILLED", "RUNNING"},
+            )
+        _save_history(client, run, metric_history_path(staged, manifest))
         outcome = {
             "FINISHED": "succeeded",
             "FAILED": "failed",
@@ -378,7 +416,7 @@ def download_bundle(run_id: str, out: Path, *, tracking_uri: str) -> Path:
                 getattr(manifest, key) is None
                 and value
                 and value.isdigit()
-                and int(value) > 0
+                and int(value) >= (0 if key == "gpu_count" else 1)
             ):
                 scale[key] = int(value)
         manifest = replace(
@@ -397,6 +435,14 @@ def download_bundle(run_id: str, out: Path, *, tracking_uri: str) -> Path:
             or tags.get("accelerator"),
             params={**manifest.params, **params},
             tags={**manifest.tags, **tags},
+            mlflow_lifecycle={
+                key: value
+                for key, value in (
+                    ("start_time_ms", run.info.start_time),
+                    ("end_time_ms", run.info.end_time),
+                )
+                if value is not None
+            },
             outcome=outcome,
             model=manifest.model or params.get("model") or tags.get("model"),
             version_label=manifest.version_label

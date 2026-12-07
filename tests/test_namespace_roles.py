@@ -186,6 +186,47 @@ def test_relocated_saved_plan_recovers_target_credential(plan, tmp_path):
         assert not path.exists()
 
 
+def test_registered_queue_uses_its_secret_over_an_unrelated_local_file(
+    plan, tmp_path, monkeypatch
+):
+    from benchflow import kube
+
+    unrelated = tmp_path / "different-cluster"
+    unrelated.write_text("wrong target")
+    plan = replace(
+        plan,
+        target_cluster=replace(
+            plan.target_cluster,
+            name="west",
+            kubeconfig_secret="gpu-west",
+            kubeconfig=str(unrelated),
+        ),
+    )
+    with patch.object(
+        kube.KubeContext, "json", return_value={"data": {"kubeconfig": "d2VzdA=="}}
+    ) as secret:
+        with target_plan(plan) as scoped:
+            selected = Path(scoped.target_cluster.kubeconfig)
+            assert selected.read_text() == "west"
+            with target_plan(scoped) as nested:
+                assert Path(nested.target_cluster.kubeconfig) == selected
+        assert not selected.exists()
+        secret.assert_called_once_with("get", "secret", "gpu-west")
+
+    # Tekton mounts this exact Secret in its workspace; the pod can use that
+    # binding directly without consulting management again.
+    pod = tmp_path / "serviceaccount"
+    pod.mkdir()
+    (pod / "namespace").write_text(plan.execution.namespace)
+    monkeypatch.setattr(kube, "_SERVICE_ACCOUNT", pod)
+    monkeypatch.setattr(kube, "MOUNTED_TARGET_KUBECONFIG", str(unrelated))
+    with patch.object(
+        kube.KubeContext, "json", side_effect=AssertionError("unexpected Secret lookup")
+    ):
+        with target_plan(plan) as scoped:
+            assert scoped is plan
+
+
 def test_controller_issues_only_the_named_local_runner_token(
     plan, tmp_path, monkeypatch
 ):
@@ -328,8 +369,17 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
                 ] = doc
 
         def _oc_json(self, op, kind, name, *args, **kwargs):
-            if kind == "namespace" and name == "kube-system":
-                return {"metadata": {"uid": self.cluster}}
+            if kind == "namespace":
+                return {
+                    "metadata": {
+                        "uid": self.cluster
+                        if name == "kube-system"
+                        else f"{self.cluster}-{name}"
+                    }
+                }
+            if kind == "configmap":
+                ns = args[args.index("-n") + 1]
+                return documents.get((self.cluster, ns, "ConfigMap", name), {})
             if kind == "secret":
                 return documents.get(
                     (self.cluster, self.options.namespace, "Secret", name), {}
@@ -341,6 +391,15 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
                 return CompletedProcess(
                     [], 0, Path(self.options.target_kubeconfig).read_text(), ""
                 )
+            if op == "create":
+                doc = json.loads(kwargs["input_text"])
+                meta = doc["metadata"]
+                key = (self.cluster, meta["namespace"], doc["kind"], meta["name"])
+                if key in documents:
+                    return CompletedProcess([], 1, "", "AlreadyExists")
+                meta["uid"] = f"{self.cluster}-{meta['name']}"
+                documents[key] = doc
+                return CompletedProcess([], 0, json.dumps(doc), "")
             if op == "apply":
                 root = Path(args[args.index("-f") + 1])
                 self._apply_documents(
@@ -348,6 +407,19 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
                     namespace=self.options.namespace,
                     description="",
                 )
+            elif op == "delete" and args[0] == "configmap":
+                ns = args[args.index("-n") + 1]
+                name = args[args.index("--field-selector") + 1].removeprefix(
+                    "metadata.name="
+                )
+                marker = documents[self.cluster, ns, "ConfigMap", name]
+                filters = dict(
+                    part.split("=", 1) for part in args[args.index("-l") + 1].split(",")
+                )
+                assert filters == marker["metadata"]["labels"]
+                assert "--cascade=foreground" in args
+                for kind in ("RoleBinding", "Role", "ConfigMap"):
+                    del documents[self.cluster, ns, kind, name]
             elif op == "delete":
                 kinds = {
                     "localqueue": "LocalQueue",
@@ -401,6 +473,41 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
     assert documents[
         "control", "local-coord", "Role", "benchflow-controller-node-leases"
     ]["rules"][0]["resources"] == ["leases"]
+    marker = roles.TARGET_REGISTRATION_NAME
+    ns = roles.TARGET_REGISTRATION_NAMESPACE
+    assert documents["target", ns, "ConfigMap", marker]["data"] == {
+        "target": "gpu",
+        "control": "control",
+        "control_uid": "control-control",
+        "coordination": "shared",
+    }
+    assert documents["target", ns, "ConfigMap", marker]["immutable"]
+    assert documents["target", ns, "Role", marker]["rules"] == [
+        {
+            "apiGroups": [""],
+            "resources": ["configmaps"],
+            "resourceNames": [marker],
+            "verbs": ["get"],
+        }
+    ]
+    assert (
+        documents["target", ns, "RoleBinding", marker]["subjects"][0]["name"]
+        == "system:authenticated"
+    )
+    assert (
+        documents["target", ns, "RoleBinding", marker]["metadata"]["ownerReferences"][
+            0
+        ]["uid"]
+        == documents["target", ns, "ConfigMap", marker]["metadata"]["uid"]
+    )
+    with pytest.raises(roles.ValidationError, match="already registered"):
+        roles.register_target(
+            "other-control",
+            "alias",
+            coordination="other-coord",
+            kubeconfig=tmp_config,
+            install=False,
+        )
     for execution, workload in [("team-a", "models-a"), ("team-b", "models-b")]:
         resources = NamespaceResources(
             results_pvc="local-data",
@@ -439,6 +546,22 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
             "measurements",
         ) in documents
         assert ("target", workload, "ServiceAccount", "gpu-runner") in documents
+        assert ("target", "", "Namespace", "istio-system") in documents
+        istio = documents[
+            "target",
+            "istio-system",
+            "RoleBinding",
+            f"benchflow-runner-admin-{workload}",
+        ]
+        assert istio["subjects"] == [
+            {"kind": "ServiceAccount", "name": "gpu-runner", "namespace": workload}
+        ]
+        assert any(
+            rule.get("resources") == ["clusterqueues"] and rule.get("verbs") == ["get"]
+            for rule in documents[
+                "control", "", "ClusterRole", "benchflow-execution-admission"
+            ]["rules"]
+        )
         assert (
             documents[
                 "control", execution, "RoleBinding", "benchflow-controller-execution"
@@ -502,6 +625,19 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
             == b"rotated"
         )
     roles.remove_target("control", "gpu")
+    for kind in ("ConfigMap", "Role", "RoleBinding"):
+        assert (
+            "target",
+            roles.TARGET_REGISTRATION_NAMESPACE,
+            kind,
+            marker,
+        ) not in documents
+        assert (
+            "control",
+            roles.TARGET_REGISTRATION_NAMESPACE,
+            kind,
+            marker,
+        ) in documents
     assert roles.inventory("control").keys() == {"local"}
     assert ("control", "team-b", "Secret", "gpu") not in documents
     assert ("target", "models-b", "PersistentVolumeClaim", "weights") in documents
@@ -688,3 +824,26 @@ def test_explicit_control_context_resets_nested_target_without_changing_parent(
         kube.KubeContext("execution").json("get", "configmap", "owner")
         run_command(["oc", "get", "pods"])
     assert seen == ["management", str(remote)]
+
+
+def test_external_url_and_metrics_release_stay_literal_through_submission(plan):
+    from benchflow.plans import scope_execution_release
+
+    release = plan.deployment.release_name
+    target = replace(
+        plan.deployment.target,
+        discovery="static",
+        base_url=f"https://example.org/{release}",
+        metrics_release_name=release,
+    )
+    plan = replace(
+        plan,
+        deployment=replace(plan.deployment, target=target),
+        stages=replace(plan.stages, deploy=False),
+    )
+    assert (
+        scope_execution_release(
+            plan, execution_name="a-real-execution"
+        ).deployment.target
+        == target
+    )

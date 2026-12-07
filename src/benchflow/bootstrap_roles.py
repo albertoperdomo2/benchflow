@@ -16,7 +16,13 @@ from . import bootstrap_grafana, bootstrap_kueue, bootstrap_operators
 from . import bootstrap_resources as assets
 from .cluster import CommandError, TARGET_KUBECONFIG_HOST_ALIASES_ANNOTATION
 from .install import BootstrapOptions, BootstrapContext
-from .kube.namespaces import CONFIG_NAME, NAMESPACES_NAME, TARGETS_NAME
+from .kube.namespaces import (
+    CONFIG_NAME,
+    NAMESPACES_NAME,
+    TARGETS_NAME,
+    TARGET_REGISTRATION_NAME,
+    TARGET_REGISTRATION_NAMESPACE,
+)
 from .kueue import (
     KUEUE_API_VERSION,
     REMOTE_CAPACITY_CONTROLLER_DEPLOYMENT,
@@ -245,6 +251,107 @@ def _refresh_controller_aliases(ctx) -> None:
         )
 
 
+def _claim_target(control, target, name, coordination):
+    """Claim this physical cluster for one admission authority before creating its queue."""
+    ns = TARGET_REGISTRATION_NAMESPACE
+    marker_name = TARGET_REGISTRATION_NAME
+    control_namespace = control.options.namespace
+    uid = control._oc_json("get", "namespace", control_namespace)["metadata"]["uid"]
+    data = {
+        "target": name,
+        "control": control_namespace,
+        "control_uid": uid,
+        "coordination": coordination,
+    }
+    doc = _doc("ConfigMap", marker_name, ns, data=data, immutable=True)
+    doc["metadata"]["labels"] = {
+        "benchflow.io/registration-owner": uid,
+        "benchflow.io/registered-target": name,
+    }
+    result = target._oc(
+        "create", "-f", "-", "-o", "json", input_text=json.dumps(doc), check=False
+    )
+    if result.returncode:
+        if (
+            "alreadyexists" not in result.stderr.lower()
+            and "already exists" not in result.stderr.lower()
+        ):
+            raise CommandError(result.stderr or result.stdout)
+        marker = target._oc_json("get", "configmap", marker_name, "-n", ns)
+        if marker.get("data") != data:
+            existing = marker.get("data") or {}
+            raise ValidationError(
+                f"This cluster is already registered as {existing.get('target', '?')!r} "
+                f"with control namespace {existing.get('control', '?')!r}. Remove that registration before changing it."
+            )
+    else:
+        marker = json.loads(result.stdout)
+    reader = _doc(
+        "Role",
+        marker_name,
+        ns,
+        rules=[
+            {
+                "apiGroups": [""],
+                "resources": ["configmaps"],
+                "resourceNames": [marker_name],
+                "verbs": ["get"],
+            }
+        ],
+    )
+    binding = _doc(
+        "RoleBinding",
+        marker_name,
+        ns,
+        roleRef={
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": marker_name,
+        },
+        subjects=[
+            {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "Group",
+                "name": "system:authenticated",
+            }
+        ],
+    )
+    for resource in (reader, binding):
+        resource["metadata"]["ownerReferences"] = [
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "name": marker_name,
+                "uid": marker["metadata"]["uid"],
+            }
+        ]
+    _apply(target, reader, binding)
+
+
+def _release_target(control, registration):
+    # The immutable marker and reader binding belong to the registration. A
+    # failed remote API call leaves the control credential intact for retry.
+    uid = control._oc_json("get", "namespace", control.options.namespace)["metadata"][
+        "uid"
+    ]
+    with TemporaryDirectory(prefix="bflow-unregister-") as work:
+        credential = _target_credential(control, registration, work)
+        target = _ctx(TARGET_REGISTRATION_NAMESPACE, kubeconfig=credential)
+        target._oc(
+            "delete",
+            "configmap",
+            "-n",
+            TARGET_REGISTRATION_NAMESPACE,
+            "-l",
+            f"benchflow.io/registration-owner={uid},benchflow.io/registered-target={registration['name']}",
+            "--field-selector",
+            f"metadata.name={TARGET_REGISTRATION_NAME}",
+            "--ignore-not-found",
+            "--cascade=foreground",
+            "--wait=true",
+        )
+
+
 def register_target(
     control: str,
     name: str,
@@ -282,6 +389,7 @@ def register_target(
             raise ValidationError(
                 f"This cluster is already registered as {registered!r}"
             )
+    _claim_target(ctx, target, name, coordination)
     target.ensure_namespace(coordination)
     if install:
         for component in TARGET:
@@ -696,13 +804,18 @@ def status(control: str) -> dict:
     for workload in reservations(control):
         meta = workload["metadata"]
         created = meta.get("creationTimestamp")
+        labels = meta.get("labels") or {}
         active.append(
             {
                 "name": meta["name"],
                 "namespace": meta.get("namespace"),
                 "queue": workload.get("spec", {}).get("queueName"),
-                "owner": (meta.get("labels") or {}).get("benchflow.io/deployment-owner")
-                or meta.get("ownerReferences", []),
+                "owner": labels.get("benchflow.io/deployment-owner")
+                or labels.get("benchflow.io/platform-operation")
+                or labels.get("benchflow.io/execution-name")
+                or next(
+                    (ref.get("name") for ref in meta.get("ownerReferences", [])), None
+                ),
                 "created": created,
                 "age_seconds": max(
                     0,
@@ -788,6 +901,13 @@ def remove_target(control: str, name: str) -> None:
                     "--ignore-not-found",
                 )
     ctx._oc("delete", "clusterqueue", name, "--ignore-not-found")
+    if not registered[name].get("marker_removed"):
+        _release_target(ctx, registered[name])
+        _patch(
+            ctx,
+            TARGETS_NAME,
+            {name: json.dumps({**registered[name], "marker_removed": True})},
+        )
     if registered[name]["secret"]:
         ctx._oc(
             "delete",

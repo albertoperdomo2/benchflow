@@ -2,6 +2,7 @@ import ast
 import html
 import json
 import logging
+from math import isfinite
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
@@ -10,16 +11,17 @@ import plotly.graph_objects as go
 import yaml
 from plotly.subplots import make_subplots
 
+from ..gpu_resources import reported_gpu_count
+from ..benchmarks.readers import GUIDELLM_READER
 from ..benchmarks.readers.guidellm import (
     _coerce_data_profile_value,
     _get_nested,
     parse_request_profile,
     _parse_request_data,
 )
-from ..benchmark.load_axis import (
-    benchmark_axis_label as _benchmark_axis_label,
-    extract_intended_load as _extract_intended_concurrency,
-)
+from ..benchmarks.load_axis import native_load
+from .html import html_document
+from ..contracts import ValidationError
 from ..plotting import REPORT_COLOR_PALETTE
 
 logger = logging.getLogger("benchmark_processor")
@@ -111,6 +113,8 @@ def _comparison_axis_label(filtered_data: pd.DataFrame) -> str:
         normalized = filtered_data["load axis"].dropna().astype(str).str.upper()
         if (normalized == "RPS").any():
             return "RPS"
+        if (normalized == "BENCHMARK INDEX").all():
+            return "Benchmark index"
     return "Concurrency"
 
 
@@ -259,7 +263,7 @@ def _render_table_value(
         current = float(value)
     except (TypeError, ValueError):
         return base_text
-    if baseline == 0:
+    if not isfinite(baseline) or not isfinite(current) or baseline == 0:
         return base_text
     delta_pct = ((current - baseline) / baseline) * 100.0
     delta_text = f"Δ {delta_pct:+.1f}%"
@@ -310,8 +314,6 @@ def _render_comparison_table(
     table_df = filtered_data.copy()
     table_df["version"] = table_df["version"].fillna("unknown").astype(str)
     table_df["accelerator"] = table_df["accelerator"].fillna("unknown").astype(str)
-    table_df["replicas"] = table_df["replicas"].fillna(1)
-    table_df["TP"] = table_df["TP"].fillna(1)
     baseline_column = (
         "_composed_version" if "_composed_version" in table_df else "version"
     )
@@ -415,12 +417,13 @@ class BenchmarkProcessor:
         accelerator: str,
         model_name: str,
         version: str,
-        tp_size: int,
+        tp_size: int | None,
         runtime_args: str,
         compare_versions: Optional[List[str]] = None,
         config_path: Optional[str] = None,
         output_html: Optional[str] = None,
-        replicas: int = 1,
+        replicas: int | None = None,
+        gpu_count: int | None = None,
         data_profile: Optional[Dict[str, Any]] = None,
         prompt_tokens: Optional[int] = None,
         output_tokens: Optional[int] = None,
@@ -469,6 +472,7 @@ class BenchmarkProcessor:
         self.tp_size = tp_size
         self.runtime_args = runtime_args
         self.replicas = replicas
+        self.gpu_count = gpu_count
         self.output_html = output_html or "benchmark_report.html"
         self.repeat_section_legends = repeat_section_legends
         self.include_total_throughput = include_total_throughput
@@ -532,6 +536,15 @@ class BenchmarkProcessor:
         ) or _get_nested(benchmarks[0], "config", "requests", "data")
         return parse_request_profile(requests_data)
 
+    def _load_point(self, benchmark: dict, index: int) -> tuple[str, float]:
+        axis, value = native_load(
+            benchmark, index, Path(getattr(self, "json_path", ""))
+        )
+        label = {"request_rate": "RPS", "load_step": "Benchmark index"}.get(
+            axis, "Concurrency"
+        )
+        return label, value
+
     def process_benchmark_section(
         self, benchmark_run: Dict[str, Any], benchmark_index: int
     ) -> Dict[str, Any]:
@@ -564,10 +577,9 @@ class BenchmarkProcessor:
             config_prompt_tokens = token_info["prompt_tokens"]
             config_output_tokens = token_info["output_tokens"]
 
-        intended_concurrency = _extract_intended_concurrency(
+        load_axis, intended_concurrency = self._load_point(
             benchmark_run, benchmark_index
         )
-        load_axis = _benchmark_axis_label(benchmark_run, benchmark_index)
 
         metrics = benchmark_run.get("metrics", {})
 
@@ -581,26 +593,20 @@ class BenchmarkProcessor:
         measured_concurrency = total_metrics("request_concurrency").get("mean")
         measured_rps = total_metrics("requests_per_second").get("mean")
         output_tok_per_sec = _get_nested(
-            metrics, "output_tokens_per_second", "total", "mean", default=0
+            metrics, "output_tokens_per_second", "total", "mean"
         )
-        total_tok_per_sec = _get_nested(
-            metrics, "tokens_per_second", "total", "mean", default=0
-        )
+        total_tok_per_sec = _get_nested(metrics, "tokens_per_second", "total", "mean")
 
-        requests_made = _get_nested(
-            benchmark_run, "scheduler_metrics", "requests_made", default={}
-        )
-        request_totals = _get_nested(metrics, "request_totals", default={})
-        successful_reqs = request_totals.get(
-            "successful", requests_made.get("successful", 0)
-        )
-        incomplete_reqs = request_totals.get(
-            "incomplete", requests_made.get("incomplete", 0)
-        )
-        errored_reqs = request_totals.get("errored", requests_made.get("errored", 0))
-        total_reqs = request_totals.get(
-            "total", successful_reqs + incomplete_reqs + errored_reqs
-        )
+        counts = {}
+        for group in (
+            _get_nested(benchmark_run, "run_stats", "requests_made"),
+            _get_nested(benchmark_run, "scheduler_metrics", "requests_made"),
+            metrics.get("request_totals"),
+        ):
+            if isinstance(group, dict):
+                counts.update(
+                    {key: value for key, value in group.items() if value is not None}
+                )
 
         prompt_tok_metrics = sampled_total_metrics("prompt_token_count")
         output_tok_metrics = sampled_total_metrics("output_token_count")
@@ -647,10 +653,10 @@ class BenchmarkProcessor:
             "request_latency_median": request_latency_metrics.get("median"),
             "request_latency_min": request_latency_metrics.get("min"),
             "request_latency_max": request_latency_metrics.get("max"),
-            "successful_requests": successful_reqs,
-            "incomplete_requests": incomplete_reqs,
-            "errored_requests": errored_reqs,
-            "total_requests": total_reqs,
+            "successful_requests": counts.get("successful"),
+            "incomplete_requests": counts.get("incomplete"),
+            "errored_requests": counts.get("errored"),
+            "total_requests": counts.get("total"),
             "uuid": uuid,
             "ttft_mean": ttft_metrics.get("mean"),
             "ttft_p99": _get_nested(ttft_metrics, "percentiles", "p99"),
@@ -670,6 +676,7 @@ class BenchmarkProcessor:
             ),
             "runtime_args": self.runtime_args,
             "replicas": self.replicas,
+            "gpu_count": getattr(self, "gpu_count", None),
         }
 
         # Calculate TTFT P99/P50 ratio (latency spread indicator)
@@ -682,7 +689,7 @@ class BenchmarkProcessor:
 
         return row
 
-    def parse_guidellm_json(self) -> pd.DataFrame:
+    def parse_guidellm_json(self, *, payload: dict | None = None) -> pd.DataFrame:
         """
         Parse GuideLL JSON benchmark results.
 
@@ -691,13 +698,11 @@ class BenchmarkProcessor:
         """
         logger.info(f"Processing JSON file: {self.json_path}")
 
-        try:
-            with open(self.json_path) as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            raise FileNotFoundError(f"JSON file not found at {self.json_path}")
-        except json.JSONDecodeError:
-            raise ValueError(f"Could not decode JSON from {self.json_path}")
+        data = (
+            payload
+            if payload is not None
+            else GUIDELLM_READER.read(Path(self.json_path))
+        )
 
         if not data.get("benchmarks"):
             raise ValueError("JSON file does not contain a 'benchmarks' key")
@@ -722,7 +727,9 @@ class BenchmarkProcessor:
         logger.info(f"Extracted {len(df)} rows from JSON")
         return df
 
-    def parse_ttft_distribution_json(self) -> pd.DataFrame:
+    def parse_ttft_distribution_json(
+        self, *, payload: dict | None = None
+    ) -> pd.DataFrame:
         """
         Parse request-level TTFT samples from GuideLLM JSON.
 
@@ -731,13 +738,11 @@ class BenchmarkProcessor:
         """
         logger.info(f"Extracting TTFT distribution samples from {self.json_path}")
 
-        try:
-            with open(self.json_path) as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            raise FileNotFoundError(f"JSON file not found at {self.json_path}")
-        except json.JSONDecodeError:
-            raise ValueError(f"Could not decode JSON from {self.json_path}")
+        data = (
+            payload
+            if payload is not None
+            else GUIDELLM_READER.read(Path(self.json_path))
+        )
 
         benchmarks = data.get("benchmarks") or []
         if not benchmarks:
@@ -745,7 +750,7 @@ class BenchmarkProcessor:
 
         rows: list[dict[str, Any]] = []
         for benchmark_index, benchmark_run in enumerate(benchmarks):
-            intended_concurrency = _extract_intended_concurrency(
+            load_axis, intended_concurrency = self._load_point(
                 benchmark_run, benchmark_index
             )
             successful_requests = _get_nested(
@@ -768,9 +773,7 @@ class BenchmarkProcessor:
                         "TP": self.tp_size,
                         "replicas": self.replicas,
                         "intended concurrency": intended_concurrency,
-                        "load axis": _benchmark_axis_label(
-                            benchmark_run, benchmark_index
-                        ),
+                        "load axis": load_axis,
                         "ttft_ms": ttft_ms,
                     }
                 )
@@ -805,6 +808,7 @@ class BenchmarkProcessor:
             "output toks",
             "TP",
             "measured concurrency",
+            "gpu_count",
             "intended concurrency",
             "load axis",
             "measured rps",
@@ -876,12 +880,6 @@ class BenchmarkProcessor:
         if prompt_toks is None or output_toks is None:
             with open(self.json_path) as f:
                 data = json.load(f)
-
-            # Use 1000 as absolute fallback
-            if prompt_toks is None:
-                prompt_toks = 1000
-            if output_toks is None:
-                output_toks = 1000
 
             if data.get("benchmarks"):
                 benchmark = data["benchmarks"][0]
@@ -1131,9 +1129,9 @@ class BenchmarkProcessor:
         if "model" in model_config:
             filtered = filtered[filtered["model"] == model_config["model"]]
 
-        if "prompt_toks" in model_config:
+        if model_config.get("prompt_toks") is not None:
             filtered = filtered[filtered["prompt toks"] == model_config["prompt_toks"]]
-        if "output_toks" in model_config:
+        if model_config.get("output_toks") is not None:
             filtered = filtered[filtered["output toks"] == model_config["output_toks"]]
 
         accelerator_filter = self.config["filters"]["accelerators"]
@@ -1146,31 +1144,33 @@ class BenchmarkProcessor:
 
         return filtered
 
-    def generate_report(self) -> None:
-        """
-        Generate HTML report based on configuration with metrics grouped by type.
-        Max 3 columns, with throughput spanning full width.
-        """
-        logger.info("Generating HTML report")
-
+    def comparison_content(self) -> tuple[go.Figure, str]:
+        """Build the native comparison charts and its baseline table from the same rows."""
         all_data = self.combined_df
 
         if all_data.empty:
-            logger.error("No data available to plot")
-            return
+            raise ValidationError("No data available to plot")
 
         if "version" not in all_data.columns:
             all_data["version"] = "N/A"
         all_data["version"] = all_data["version"].fillna("N/A").astype(str)
 
-        if "replicas" not in all_data.columns:
-            all_data["replicas"] = 1
-        all_data["replicas"] = all_data["replicas"].fillna(1).astype(int)
+        for column in ("TP", "replicas"):
+            all_data[column] = all_data[column].map(_format_table_number)
 
         model_config = self.config["models"][0]
         colors = self.config["styling"]["colors"]
         markers = self.config["styling"]["markers"]
         filtered_data = self.filter_data_for_config(all_data, model_config).copy()
+        filtered_data["gpu_count"] = [
+            reported_gpu_count(count, tp, replicas)
+            for count, tp, replicas in filtered_data[
+                ["gpu_count", "TP", "replicas"]
+            ].itertuples(index=False, name=None)
+        ]
+        has_gpu_rows = (
+            pd.to_numeric(filtered_data["gpu_count"], errors="coerce").gt(0).any()
+        )
         axis_label = _comparison_axis_label(filtered_data)
         efficiency_axis_label = (
             "Output tok/s/RPS" if axis_label == "RPS" else "Output tok/s/concurrency"
@@ -1259,7 +1259,9 @@ class BenchmarkProcessor:
             row_heights = [1.8, 1.5, 1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.15]
 
         row_map: dict[int, int] = {}
-        if self.comparison_metric_panels:
+        if not has_gpu_rows:
+            del subplot_titles[1:3]
+        if self.comparison_metric_panels or not has_gpu_rows:
             section_spacer_before = (
                 {4, 7, 8, 9, 10} if has_ttft_distribution else {4, 6, 7, 8, 9}
             )
@@ -1269,7 +1271,12 @@ class BenchmarkProcessor:
                 zip(specs, row_heights, strict=True),
                 start=1,
             ):
-                if logical_row in section_spacer_before:
+                if not has_gpu_rows and logical_row in (2, 3):
+                    continue
+                if (
+                    self.comparison_metric_panels
+                    and logical_row in section_spacer_before
+                ):
                     mapped_specs.append([None, None, None])
                     mapped_row_heights.append(0.24)
                 mapped_specs.append(spec_row)
@@ -1333,8 +1340,6 @@ class BenchmarkProcessor:
                 "output_tok/sec",
                 "total_tok/sec",
                 "intended concurrency",
-                "TP",
-                "replicas",
                 "request_latency_median",
                 "successful_requests",
                 "incomplete_requests",
@@ -1349,21 +1354,22 @@ class BenchmarkProcessor:
                 "incomplete_requests",
                 "errored_requests",
             ]
-            filtered_data[request_count_columns] = filtered_data[
-                request_count_columns
-            ].fillna(0)
-            computed_total_requests = filtered_data[request_count_columns].sum(axis=1)
-            filtered_data["total_requests"] = filtered_data["total_requests"].where(
-                filtered_data["total_requests"].fillna(0) > 0,
-                computed_total_requests,
+            computed_total_requests = filtered_data[request_count_columns].sum(
+                axis=1, min_count=3
             )
-            gpu_count = filtered_data["TP"] * filtered_data["replicas"]
-            filtered_data["throughput_per_gpu"] = filtered_data["output_tok/sec"] / (
-                gpu_count.replace(0, pd.NA)
+            filtered_data["total_requests"] = filtered_data["total_requests"].fillna(
+                computed_total_requests
             )
+            gpu_count = pd.to_numeric(filtered_data["gpu_count"], errors="coerce")
+            filtered_data["throughput_per_gpu"] = filtered_data[
+                "output_tok/sec"
+            ] / gpu_count.where(gpu_count > 0)
             filtered_data["throughput_per_concurrency"] = filtered_data[
                 "output_tok/sec"
             ] / filtered_data["intended concurrency"].replace(0, pd.NA)
+            filtered_data["throughput_per_concurrency"] = filtered_data[
+                "throughput_per_concurrency"
+            ].where(filtered_data["load axis"].isin(["RPS", "Concurrency"]))
 
         # Collect all configurations for consistent coloring
         all_configs = set()
@@ -1379,7 +1385,7 @@ class BenchmarkProcessor:
         config_to_marker = {}
         for idx, cfg in enumerate(all_configs):
             accelerator, version, tp, replicas = cfg
-            label = f"{accelerator} | {version} | TP={int(tp)} | R={int(replicas)}"
+            label = f"{accelerator} | {version} | TP={tp} | R={replicas}"
             config_to_color[label] = colors[idx % len(colors)]
             config_to_marker[label] = markers[idx % len(markers)]
 
@@ -1440,8 +1446,10 @@ class BenchmarkProcessor:
                 ["accelerator", "version", "TP", "replicas"]
             ):
                 accelerator, version, tp, replicas = group_key
-                label = f"{accelerator} | {version} | TP={int(tp)} | R={int(replicas)}"
+                label = f"{accelerator} | {version} | TP={tp} | R={replicas}"
 
+                if not group_data[metric_key].notna().any():
+                    continue
                 color = config_to_color[label]
                 marker = config_to_marker[label]
 
@@ -1505,7 +1513,7 @@ class BenchmarkProcessor:
                 ["accelerator", "version", "TP", "replicas"]
             ):
                 accelerator, version, tp, replicas = group_key
-                label = f"{accelerator} | {version} | TP={int(tp)} | R={int(replicas)}"
+                label = f"{accelerator} | {version} | TP={tp} | R={replicas}"
                 color = config_to_color[label]
                 marker = config_to_marker[label]
                 fig.add_trace(
@@ -1532,7 +1540,7 @@ class BenchmarkProcessor:
                 ["accelerator", "version", "TP", "replicas"]
             ):
                 accelerator, version, tp, replicas = group_key
-                label = f"{accelerator} | {version} | TP={int(tp)} | R={int(replicas)}"
+                label = f"{accelerator} | {version} | TP={tp} | R={replicas}"
                 color = config_to_color[label]
                 marker = config_to_marker[label]
                 fig.add_trace(
@@ -1554,6 +1562,10 @@ class BenchmarkProcessor:
 
         if has_ttft_distribution:
             distribution_data = self.ttft_distribution_df.copy()
+            for column in ("TP", "replicas"):
+                distribution_data[column] = distribution_data[column].map(
+                    _format_table_number
+                )
             numeric_concurrency = pd.to_numeric(
                 distribution_data["intended concurrency"], errors="coerce"
             )
@@ -1579,7 +1591,7 @@ class BenchmarkProcessor:
                 ["accelerator", "version", "TP", "replicas"]
             ):
                 accelerator, version, tp, replicas = group_key
-                label = f"{accelerator} | {version} | TP={int(tp)} | R={int(replicas)}"
+                label = f"{accelerator} | {version} | TP={tp} | R={replicas}"
                 color = config_to_color.get(label, colors[0])
                 show_legend = (
                     False
@@ -1656,14 +1668,14 @@ class BenchmarkProcessor:
                     ["accelerator", "version", "TP", "replicas"]
                 ):
                     accelerator, version, tp, replicas = group_key
-                    label = (
-                        f"{accelerator} | {version} | TP={int(tp)} | R={int(replicas)}"
-                    )
+                    label = f"{accelerator} | {version} | TP={tp} | R={replicas}"
                     offset_group = label
                     color = config_to_color[label]
                     for status_label, column, fill_style in completion_statuses:
+                        if not group_data[column].notna().any():
+                            continue
                         values = (
-                            group_data[column].fillna(0)
+                            group_data[column]
                             / group_data["total_requests"].replace(0, pd.NA)
                             * 100.0
                         )
@@ -1868,6 +1880,11 @@ class BenchmarkProcessor:
                 (9, 1, axis_label, "Request share (%)"),
             ]
 
+        axis_labels = [
+            (_plot_row(row), col, x_label, y_label)
+            for row, col, x_label, y_label in axis_labels
+            if has_gpu_rows or row not in (2, 3)
+        ]
         if metric_start_row is not None:
             for panel_index, panel in enumerate(self.comparison_metric_panels):
                 axis_labels.append(
@@ -1880,7 +1897,6 @@ class BenchmarkProcessor:
                 )
 
         for row, col, x_label, y_label in axis_labels:
-            row = _plot_row(row)
             fig.update_xaxes(title_text=x_label, row=row, col=col)
             fig.update_yaxes(title_text=y_label, row=row, col=col)
 
@@ -1988,11 +2004,14 @@ class BenchmarkProcessor:
                 }
             )
 
-        legend_positions = [
-            ("legend", _row_top(_plot_row(1))),
-            ("legend2", _row_top(_plot_row(2))),
-            ("legend3", _row_top(_plot_row(3))),
-        ]
+        legend_positions = [("legend", _row_top(_plot_row(1)))]
+        if has_gpu_rows:
+            legend_positions.extend(
+                [
+                    ("legend2", _row_top(_plot_row(2))),
+                    ("legend3", _row_top(_plot_row(3))),
+                ]
+            )
         if has_ttft_distribution:
             legend_positions.extend(
                 [
@@ -2017,7 +2036,7 @@ class BenchmarkProcessor:
             for legend_name, y_top in legend_positions:
                 _build_repeated_legend(legend_name, y_top)
 
-        model_short_name = model_config["model"].split("/")[-1]
+        model_short_name = (model_config.get("model") or self.model_name).split("/")[-1]
 
         if not filtered_data.empty:
             header_versions = (
@@ -2049,7 +2068,7 @@ class BenchmarkProcessor:
         data_profile_str = (
             " | ".join(data_profile_parts)
             if data_profile_parts
-            else f"Input Tokens: {model_config['prompt_toks']} | Output Tokens: {model_config['output_toks']}"
+            else f"Input tokens: {_format_table_number(model_config.get('prompt_toks'))} | Output tokens: {_format_table_number(model_config.get('output_toks'))}"
         )
 
         title_lines = [
@@ -2134,7 +2153,7 @@ class BenchmarkProcessor:
             annotations = [
                 _section_divider(
                     "<b>— Time To First Token (TTFT) —</b>",
-                    _plot_row(3),
+                    _plot_row(3 if has_gpu_rows else 1),
                     _plot_row(4),
                 ),
                 _section_divider(
@@ -2162,7 +2181,7 @@ class BenchmarkProcessor:
             annotations = [
                 _section_divider(
                     "<b>— Time To First Token (TTFT) —</b>",
-                    _plot_row(3),
+                    _plot_row(3 if has_gpu_rows else 1),
                     _plot_row(4),
                 ),
                 _section_divider(
@@ -2223,133 +2242,24 @@ class BenchmarkProcessor:
             tickfont=axis_tick_font,
         )
 
-        chart_html = fig.to_html(
-            full_html=False,
-            include_plotlyjs=self.include_plotlyjs,
-            config={"responsive": False},
-        )
         comparison_table_html = _render_comparison_table(
             filtered_data,
             axis_label=axis_label,
             baseline_version=self.baseline_version,
         )
-        full_html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{html.escape(model_short_name)} Performance Report</title>
-  <style>
-    body {{
-      margin: 0;
-      background: white;
-      color: #1f2a44;
-      font-family: Arial, sans-serif;
-    }}
-    .benchflow-report-shell {{
-      width: {plot_width}px;
-      margin: 0 auto;
-    }}
-    .benchflow-report-shell > div:first-child {{
-      width: {plot_width}px;
-      margin: 0;
-    }}
-    .benchflow-report-shell .plotly-graph-div {{
-      margin: 0;
-    }}
-    .benchflow-report-table-section {{
-      width: 100%;
-      margin: 24px 0 48px;
-    }}
-    .benchflow-report-table-details {{
-      background: white;
-    }}
-    .benchflow-report-table-details summary {{
-      padding: 10px 12px;
-      font-size: 20px;
-      font-weight: 700;
-      cursor: pointer;
-      list-style-position: inside;
-    }}
-    .benchflow-report-table-details[open] summary {{
-      border-bottom: none;
-    }}
-    .benchflow-report-table-section p {{
-      margin: 12px 0 14px;
-      font-size: 12px;
-      text-align: center;
-    }}
-    .benchflow-report-table-shell {{
-      overflow-x: auto;
-      padding: 0 10px 10px;
-    }}
-    .benchflow-report-table {{
-      width: 100%;
-      border-collapse: collapse;
-      table-layout: fixed;
-      font-size: 11px;
-      background: white;
-    }}
-    .benchflow-report-table th,
-    .benchflow-report-table td {{
-      border: 1px solid #1f2a44;
-      padding: 6px 7px;
-      vertical-align: top;
-    }}
-    .benchflow-report-table thead th {{
-      background: #f4f6f8;
-      font-weight: 700;
-      text-align: left;
-    }}
-    .benchflow-report-table th:first-child,
-    .benchflow-report-table td:first-child {{
-      word-break: break-word;
-      white-space: normal;
-    }}
-    .benchflow-report-table tbody td {{
-      text-align: right;
-    }}
-    .benchflow-report-table tbody td:first-child,
-    .benchflow-report-table tbody th {{
-      text-align: left;
-    }}
-    .benchflow-report-table-group th {{
-      background: #eef2f5;
-      font-size: 12px;
-      font-weight: 700;
-    }}
-    .benchflow-report-table tbody tr:nth-child(even) td {{
-      background: #fafbfc;
-    }}
-    .benchflow-report-delta {{
-      display: inline-block;
-      margin-top: 2px;
-      font-size: 10px;
-      font-weight: 700;
-    }}
-    .benchflow-report-delta-baseline,
-    .benchflow-report-delta-neutral {{
-      color: #667085;
-    }}
-    .benchflow-report-delta-good {{
-      color: #166534;
-    }}
-    .benchflow-report-delta-bad {{
-      color: #b42318;
-    }}
-  </style>
-</head>
-<body>
-<div class="benchflow-report-shell">
-{chart_html}
-{comparison_table_html}
-</div>
-</body>
-</html>
-"""
-        Path(self.output_html).write_text(full_html, encoding="utf-8")
-        logger.info(f"Report saved to {self.output_html}")
-        total_plots = 18 if has_ttft_distribution else 17
-        logger.info(
-            f"Report contains {total_rows} rows × 3 columns with {total_plots} total plots"
+        return fig, comparison_table_html
+
+    def generate_report(self) -> None:
+        figure, table = self.comparison_content()
+        chart = figure.to_html(
+            full_html=False, include_plotlyjs=False, config={"responsive": False}
         )
+        model = self.config["models"][0]["model"].split("/")[-1]
+        body = f"<main class='report-shell'>{chart}{table}</main>"
+        document = html_document(
+            f"{model} Performance Report", body, include_plotlyjs=self.include_plotlyjs
+        )
+        output = Path(self.output_html)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(document, encoding="utf-8")
+        logger.info("Report saved to %s", output)

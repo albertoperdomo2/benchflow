@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 from ..bundle import load_bundle, write_manifest
 from ..bundle.manifest import EVIDENCE_ROOTS, locked_bundle
-from ..cluster import CommandError, resolve_target_base_url
+from ..cluster import CommandError, remaining_command_time, resolve_target_base_url
 from ..contracts import ResolvedRunPlan, ValidationError
 from ..json_io import read_object, write_object
 from ..remote_jobs import (
@@ -164,7 +164,9 @@ class TargetJobExecutor(Executor):
                     job_name=job,
                     args=args(remote),
                     mount_results_pvc=True,
-                    timeout_seconds=None,
+                    timeout_seconds=remaining_command_time(
+                        3600 if job_kind in {"artifacts", "metrics"} else None
+                    ),
                 )
             except (CommandError, KeyboardInterrupt) as exc:
                 failure = exc

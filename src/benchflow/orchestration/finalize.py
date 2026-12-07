@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Callable
 
-from ..cluster import CommandError
+from ..cluster import CommandError, command_deadline
 from ..contracts import ResolvedRunPlan
 from ..mlflow import publish_bundle
 from ..reporting import report_run
@@ -15,7 +16,13 @@ from ..toolbox.metrics import collect_plan_metrics
 from ..toolbox.run_bundle import now, prepare_bundle, record_step
 from ..ui import detail, warning
 from .matrix_results import publish_matrix_result
-from .tekton import TektonOrchestrator, _taskruns_for_step, cancellation_requested
+from .tekton import (
+    TektonOrchestrator,
+    _duration_ns,
+    _execution_timeouts,
+    _taskruns_for_step,
+    cancellation_requested,
+)
 
 
 def finish_deployment(plan, *, reference, execution_name):
@@ -39,8 +46,16 @@ def finalize(
     root = Path(bundle)
     errors: list[str] = []
 
-    def attempt(label: str, action: Callable):
+    # All recovery and collection share a budget. Keep the remaining finalizer
+    # time for releasing the reservation, recording the outcome and publication.
+    final_ns = _duration_ns(_execution_timeouts(plan.execution.timeout)["finally"])
+    evidence_deadline = time.monotonic() + (final_ns / 2e9 if final_ns else 900)
+
+    def attempt(label: str, action: Callable, *, evidence: bool = False):
         try:
+            if evidence:
+                with command_deadline(evidence_deadline):
+                    return action()
             return action()
         except Exception as exc:
             errors.append(f"{label}: {exc}")
@@ -50,6 +65,7 @@ def finalize(
     run = attempt(
         "read PipelineRun",
         lambda: TektonOrchestrator().get(plan.execution.namespace, execution_name),
+        evidence=True,
     )
     cancelled = cancellation_requested(run)
     failed_tasks = tasks_status == "Failed" or (
@@ -62,6 +78,7 @@ def finalize(
     attempt(
         "recover target jobs",
         lambda: recover_target_jobs(plan, root, cancel_running=True),
+        evidence=True,
     )
     manifest = attempt("read recovered evidence", lambda: prepare_bundle(plan, root))
     if (
@@ -77,6 +94,7 @@ def finalize(
                 lambda: _taskruns_for_step(
                     plan.execution.namespace, execution_name, "benchmark"
                 ),
+                evidence=True,
             )
             or []
         )
@@ -109,6 +127,7 @@ def finalize(
                 lambda: collect_plan_artifacts(
                     plan, bundle=root, execution_name=execution_name
                 ),
+                evidence=True,
             )
         if (
             plan.stages.benchmark
@@ -116,7 +135,11 @@ def finalize(
             and manifest
             and manifest.measurement_window.get("end")
         ):
-            attempt("collect metrics", lambda: collect_plan_metrics(plan, bundle=root))
+            attempt(
+                "collect metrics",
+                lambda: collect_plan_metrics(plan, bundle=root),
+                evidence=True,
+            )
         failed_tasks |= artifacts_status == "Failed" or metrics_status == "Failed"
 
     original_error = manifest.error_summary if manifest else None

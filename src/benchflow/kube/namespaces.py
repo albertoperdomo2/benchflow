@@ -7,6 +7,7 @@ import os
 import shutil
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar
 
 from ..cluster import require_any_command, run_command
 from ..contracts.models import (
@@ -16,9 +17,16 @@ from ..contracts.models import (
     resource_name,
 )
 
+if TYPE_CHECKING:
+    from ..platforms.request import PlatformRequest
+
+_Plan = TypeVar("_Plan", ResolvedRunPlan, "PlatformRequest")
+
 CONFIG_NAME = "benchflow-config"
 TARGETS_NAME = "benchflow-targets"
 NAMESPACES_NAME = "benchflow-namespaces"
+TARGET_REGISTRATION_NAME = "benchflow-target-registration"
+TARGET_REGISTRATION_NAMESPACE = "kube-public"
 
 
 def config_data(namespace: str, name: str) -> dict[str, str] | None:
@@ -61,12 +69,14 @@ def current_namespace() -> str:
 
 
 def configure_plan(
-    plan: ResolvedRunPlan, *, config: dict[str, str] | None = None
-) -> ResolvedRunPlan:
-    if plan.target_cluster.kubeconfig and not (
-        plan.target_cluster.kubeconfig_secret or plan.target_cluster.name
-    ):
-        # A direct target has no registration on this management cluster.
+    plan: _Plan,
+    *,
+    config: dict[str, str] | None = None,
+    configure_services: bool = True,
+) -> _Plan:
+    if plan.target_cluster.kubeconfig and not plan.target_cluster.kubeconfig_secret:
+        # A local file selects credentials directly. Mutations check the target's
+        # registration marker before treating it as unmanaged.
         return plan
     execution = plan.execution.namespace
     if config is None:
@@ -103,7 +113,7 @@ def configure_plan(
     target = json.loads(registration)
     resources = NamespaceResources.from_dict(json.loads(config.get("resources", "{}")))
     workload = plan.deployment.namespace
-    if workload == "benchflow" and not plan.deployment._namespace_explicit:
+    if not plan.deployment._namespace_explicit:
         workload = target.get("deployment_namespace") or workload
     binding = json.loads(config.get(f"workload.{name}.{workload}") or "{}")
     if not binding and workload != target["deployment_namespace"]:
@@ -121,22 +131,31 @@ def configure_plan(
         if plan.deployment.model_storage.pvc_name == "models-storage"
         else None
     )
+    updates = {}
+    if isinstance(plan, ResolvedRunPlan):
+        from ..plans import deployment_target
+
+        updates["target"] = deployment_target(
+            plan, namespace=workload, release_name=plan.deployment.release_name
+        )
     deployment = replace(
         plan.deployment,
         namespace=workload,
+        **updates,
         model_storage=replace(
             plan.deployment.model_storage,
             pvc_name=model_claim or plan.deployment.model_storage.pvc_name,
         ),
     )
-    from ..lmcache import configure_lmcache
+    if configure_services:
+        from ..lmcache import configure_lmcache
 
-    deployment = configure_lmcache(
-        deployment,
-        model_name=plan.model.name,
-        namespace=target["coordination_namespace"],
-        previous_namespace=plan.target_cluster.coordination_namespace,
-    )
+        deployment = configure_lmcache(
+            deployment,
+            model_name=plan.model.name,
+            namespace=target["coordination_namespace"],
+            previous_namespace=plan.target_cluster.coordination_namespace,
+        )
     return replace(
         plan,
         deployment=deployment,

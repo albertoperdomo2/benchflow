@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from ..load_axis import native_load
 from ...contracts import ValidationError
 from ...json_io import read_object
 from .base import MetricSample, ResultReader
@@ -80,14 +81,6 @@ def _get_nested(d: dict[str, Any], *keys: str, default: Any = None) -> Any:
     return d
 
 
-def _sequence_value(value: Any, index: int) -> Any:
-    if isinstance(value, list):
-        if index < len(value):
-            return value[index]
-        return value[0] if value else None
-    return value
-
-
 def _mlflow_step_from_value(value: Any) -> int | None:
     try:
         numeric = float(value)
@@ -109,64 +102,21 @@ def _mlflow_step_from_value(value: Any) -> int | None:
     return rounded
 
 
-def _extract_guidellm_load_step(
-    benchmark: dict[str, Any],
-    benchmark_index: int,
-    *,
-    rate_type: str,
-) -> tuple[int, str, Any] | None:
-    config = benchmark.get("config") or {}
-    args = benchmark.get("args") or {}
-    strategy = (
-        config.get("strategy")
-        or _get_nested(benchmark, "scheduler", "strategy")
-        or args.get("strategy")
-        or {}
-    )
-    profile = config.get("profile") or args.get("profile") or {}
-
-    if rate_type == "concurrent":
-        field_order = ("streams", "rate", "max_concurrency")
-    elif rate_type == "throughput":
-        field_order = ("max_concurrency", "streams", "rate")
-    else:
-        field_order = ("rate", "streams", "max_concurrency")
-
-    field_labels = {
-        "streams": "concurrency",
-        "rate": "request_rate",
-        "max_concurrency": "max_concurrency",
-    }
-
-    for field_name in field_order:
-        value = (
-            _sequence_value(strategy.get(field_name), benchmark_index)
-            if isinstance(strategy, dict)
-            else None
-        )
-        if value is None and isinstance(profile, dict):
-            value = _sequence_value(profile.get(field_name), benchmark_index)
-        step = _mlflow_step_from_value(value)
-        if step is not None:
-            return step, field_labels[field_name], value
-
-    return None
-
-
 def extract_metrics_from_benchmark(benchmark: dict[str, Any]) -> dict[str, Any]:
     metrics = {}
     try:
-        all_metrics = benchmark.get("metrics", {})
-        scheduler_metrics = benchmark.get("scheduler_metrics", {})
-        run_stats = benchmark.get("run_stats", {})
+        all_metrics = benchmark.get("metrics")
+        all_metrics = all_metrics if isinstance(all_metrics, dict) else {}
+        scheduler_metrics = _get_nested(benchmark, "scheduler_metrics", "requests_made")
+        run_stats = _get_nested(benchmark, "run_stats", "requests_made")
 
         # Older GuideLLM releases kept request totals under run_stats. A
         # partial run may only have one of the recorded counters.
         request_counts = {}
         for recorded in (
             all_metrics.get("request_totals"),
-            run_stats.get("requests_made"),
-            scheduler_metrics.get("requests_made"),
+            run_stats,
+            scheduler_metrics,
         ):
             if isinstance(recorded, dict):
                 request_counts.update(
@@ -274,8 +224,18 @@ def extract_metrics_from_benchmark(benchmark: dict[str, Any]) -> dict[str, Any]:
             ),
         }
 
-        # Add only non-None metrics
-        metrics = {k: v for k, v in metric_map.items() if v is not None}
+        # A partial export may leave a structured or null measurement among
+        # otherwise complete counters. Keep the numeric measurements independently.
+        metrics = {}
+        for key, value in metric_map.items():
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(number):
+                metrics[key] = number
 
         if metrics.get("total_requests", 0) > 0 and "failed_requests" in metrics:
             metrics["error_rate"] = (
@@ -300,31 +260,59 @@ class GuideLLMReader(ResultReader):
     filenames = ("benchmark_output.json", "benchmarks.json")
     split_pattern = "benchmark_output_rate_*.json"
 
-    def read(self, path: Path) -> dict:
+    def read(self, path: Path, *, partial: bool = False) -> dict:
         payload = read_object(path)
         if not isinstance(payload.get("benchmarks"), list):
             raise ValidationError(
                 f"GuideLLM results require a benchmarks array in {path}"
             )
+        if not partial and any(
+            not isinstance(bench, dict) for bench in payload["benchmarks"]
+        ):
+            raise ValidationError(f"Invalid GuideLLM benchmark entry in {path}")
+        args = payload.get("args")
+        if isinstance(args, dict):
+            for entry in payload["benchmarks"]:
+                if isinstance(entry, dict):
+                    settings = entry.get("args")
+                    entry["args"] = (
+                        {**args, **settings} if isinstance(settings, dict) else args
+                    )
         return payload
 
-    def samples(self, path: Path, timestamp: int) -> Iterator[MetricSample]:
-        benchmarks = self.read(path)["benchmarks"]
-        for index, benchmark in enumerate(benchmarks):
+    def _points(self, path: Path, partial: bool):
+        for index, benchmark in enumerate(
+            self.read(path, partial=partial)["benchmarks"]
+        ):
             if not isinstance(benchmark, dict):
-                raise ValidationError(f"Invalid benchmark entry in {path}")
-            metrics = extract_metrics_from_benchmark(benchmark)
-            if not metrics:
+                logger.warning(
+                    "Skipping malformed GuideLLM benchmark %s in %s", index, path
+                )
                 continue
-            load = _extract_guidellm_load_step(benchmark, index, rate_type="")
-            if path.stem.startswith("benchmark_output_rate_"):
-                rate = path.stem.removeprefix("benchmark_output_rate_")
-                if rate.isdigit():
-                    load = (int(rate), "concurrency", int(rate))
-            step, label, value = load or (0, "load_step", 0)
-            metrics[label] = value
-            for key, value in _metrics_for_mlflow(metrics).items():
-                yield MetricSample(key, float(value), step, timestamp)
+            metrics = extract_metrics_from_benchmark(benchmark)
+            if metrics:
+                label, coordinate = native_load(benchmark, index, path)
+                metrics[label] = coordinate
+                yield benchmark, label, coordinate, _metrics_for_mlflow(metrics)
+
+    def measurements(self, path: Path, *, partial: bool = False):
+        """Raw metric keys, values and coordinates, suitable for local plots."""
+        for _, label, coordinate, metrics in self._points(path, partial):
+            yield label, coordinate, metrics
+
+    def samples(
+        self, path: Path, timestamp: int, *, partial: bool = False
+    ) -> Iterator[MetricSample]:
+        for benchmark, _, load, metrics in self._points(path, partial):
+            step = _mlflow_step_from_value(load)
+            end = benchmark.get("end_time")
+            measured_at = (
+                int(end * 1000)
+                if type(end) in (float, int) and 0 < end < 2**63 / 1000
+                else timestamp
+            )
+            for key, value in metrics.items():
+                yield MetricSample(key, float(value), step, measured_at)
 
 
 def _coerce_data_profile_value(raw: Any) -> Any:

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from ..accelerator import discover_plan_accelerator
-from ..cluster import CommandError, require_any_command
+from ..cluster import CommandError, require_any_command, run_json_command
 from ..contracts.models import ResolvedRunPlan
-from ..platform_state import load_cluster_platform_state
+from ..llmd_layout import LLMD_REVISION_ANNOTATION
 from ..setup.rhoai import (
     discover_rhoai_mlflow_version,
     normalize_rhoai_platform_version,
@@ -33,13 +33,33 @@ def benchmark_version_from_plan(plan: ResolvedRunPlan) -> str:
         if repo_ref == "main":
             try:
                 kubectl_cmd = require_any_command("oc", "kubectl")
-                cluster_state = load_cluster_platform_state(
-                    kubectl_cmd, plan.deployment.namespace
+                release = plan.deployment.target.scoped_release_name(
+                    plan.deployment.release_name
                 )
-                setup_state = dict(cluster_state.get("setup_state") or {})
-                repo_head = str(setup_state.get("repo_head") or "").strip()
-                if repo_head:
-                    return f"llm-d-main-{repo_head[:7]}"
+                services = run_json_command(
+                    [
+                        kubectl_cmd,
+                        "get",
+                        "services",
+                        "-n",
+                        plan.deployment.namespace,
+                        "-l",
+                        f"benchflow.io/release={release}",
+                        "-o",
+                        "json",
+                    ]
+                )
+                revisions = {
+                    value
+                    for item in services.get("items", [])
+                    if (
+                        value := item.get("metadata", {})
+                        .get("annotations", {})
+                        .get(LLMD_REVISION_ANNOTATION)
+                    )
+                }
+                if len(revisions) == 1:
+                    return f"llm-d-main-{revisions.pop()[:7]}"
             except CommandError:
                 pass
             return "llm-d-main"

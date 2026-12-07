@@ -25,6 +25,8 @@ class OffloadOptions(TypedDict, total=False):
 
 class MooncakeOptions(TypedDict, total=False):
     mode: str
+    offload_local_buffer_size_bytes: int
+    eviction_high_watermark_ratio: float
     kv_lease_ttl_ms: int
     global_segment_size: str
     local_buffer_size: str

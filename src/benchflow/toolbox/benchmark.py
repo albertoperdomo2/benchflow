@@ -5,9 +5,10 @@ from pathlib import Path
 
 from ..benchmark import BenchmarkRunFailed, run_benchmark
 from ..captures import Captures, Phase, enabled_captures
-from ..contracts import BenchmarkOutcome, ResolvedRunPlan
+from ..contracts import BenchmarkOutcome, ResolvedRunPlan, ValidationError
+from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark
 from ..ui import detail, step
-from .run_bundle import now, record_step
+from .run_bundle import now, record_step, start_benchmark
 
 
 def _requires_target_capture(plan: ResolvedRunPlan) -> bool:
@@ -26,7 +27,7 @@ def requires_configuration(plan: ResolvedRunPlan, endpoint: str | None) -> bool:
 
 
 def _execute_local(
-    plan: ResolvedRunPlan,
+    plan: BenchmarkSource,
     *,
     target_url: str,
     output_dir: Path,
@@ -36,7 +37,9 @@ def _execute_local(
     started = now()
     output_dir.mkdir(parents=True, exist_ok=True)
     step(f"Running {plan.benchmark.tool} benchmark against {target_url}")
-    captures = Captures(plan, output_dir)
+    captures = Captures(
+        None if isinstance(plan, EndpointBenchmark) else plan, output_dir
+    )
     tags.update(captures.tags)
 
     def start_measurement() -> None:
@@ -80,7 +83,7 @@ def _execute_local(
 
 
 def run_plan_benchmark(
-    plan: ResolvedRunPlan,
+    plan: BenchmarkSource,
     *,
     bundle: Path,
     target_url: str = "",
@@ -88,13 +91,17 @@ def run_plan_benchmark(
 ) -> BenchmarkOutcome:
     from ..benchmarks.parameters import benchmark_parameters, benchmark_tags
     from ..bundle import load_bundle
-    from ..kube.executors import select_executor
-    from ..remote_jobs import remote_run_plan_json
-    from .platform import resolve_target_url
 
+    if (
+        isinstance(plan, EndpointBenchmark)
+        and target_url
+        and target_url != plan.endpoint
+    ):
+        raise ValidationError(
+            "The target URL differs from the saved endpoint benchmark input"
+        )
     root = Path(bundle).resolve()
     started = now()
-    endpoint = target_url or plan.deployment.target.base_url
     params = {}
     tags = (
         {"execution_name": execution_name, "mlflow.runName": execution_name}
@@ -102,19 +109,17 @@ def run_plan_benchmark(
         else {}
     )
     window = {"start": started}
-    record_step(plan, root, "benchmark", "running", outcome="running", window=window)
+    start_benchmark(plan, root, started)
     try:
-        executor = select_executor(
-            plan,
-            network=True,
-            endpoint=target_url or None,
-            target_api=_requires_target_capture(plan),
-        )
-
         # Discovery needs the target API. Only resolve it inside the selected worker.
         def local(scoped):
-            nonlocal endpoint, params
-            endpoint, _ = resolve_target_url(scoped, target_url=target_url)
+            nonlocal params
+            if isinstance(scoped, EndpointBenchmark):
+                endpoint = scoped.endpoint
+            else:
+                from .platform import resolve_target_url
+
+                endpoint, _ = resolve_target_url(scoped, target_url=target_url)
             params = benchmark_parameters(scoped, endpoint)
             return _execute_local(
                 scoped,
@@ -133,23 +138,35 @@ def run_plan_benchmark(
                 ),
             )
 
-        result = executor.run_bundle(
-            plan,
-            job_kind="benchmark",
-            bundle=root,
-            local=local,
-            evidence=("benchmark", "bundle.json"),
-            args=lambda remote: [
-                "benchmark",
-                "run",
-                "--run-plan-json",
-                remote_run_plan_json(plan),
-                "--bundle",
-                str(remote),
-                *(["--target-url", target_url] if target_url else []),
-                *(["--execution-name", execution_name] if execution_name else []),
-            ],
-        )
+        if isinstance(plan, EndpointBenchmark):
+            result = local(plan)
+        else:
+            from ..kube.executors import select_executor
+            from ..remote_jobs import remote_run_plan_json
+
+            executor = select_executor(
+                plan,
+                network=True,
+                endpoint=target_url or None,
+                target_api=_requires_target_capture(plan),
+            )
+            result = executor.run_bundle(
+                plan,
+                job_kind="benchmark",
+                bundle=root,
+                local=local,
+                evidence=("benchmark", "bundle.json"),
+                args=lambda remote: [
+                    "benchmark",
+                    "run",
+                    "--run-plan-json",
+                    remote_run_plan_json(plan),
+                    "--bundle",
+                    str(remote),
+                    *(["--target-url", target_url] if target_url else []),
+                    *(["--execution-name", execution_name] if execution_name else []),
+                ],
+            )
         if result is not None:
             window = {"start": result.start_time, "end": result.end_time}
         else:
@@ -172,6 +189,8 @@ def run_plan_benchmark(
         message = (
             remote.error_summary if remote.steps.get("benchmark") == "failed" else None
         )
+        if status == "failed" and plan.benchmark.tool == "guidellm":
+            params.setdefault("error", message or str(exc))
         record_step(
             plan,
             root,

@@ -1,27 +1,25 @@
 from __future__ import annotations
 
-import json
 import os
 import shlex
 import subprocess
 import tempfile
 import signal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import requests
 
+from ..benchmarks.readers import AIPERF_READER
 from ..cluster import CommandError, require_command
-from ..contracts.models import AiperfBenchmarkSpec, ResolvedRunPlan, ValidationError
+from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark, benchmark_endpoint
+from ..contracts.models import AiperfBenchmarkSpec, ValidationError
 from ..ui import detail, step
 from .common import (
     BenchmarkRunFailed,
 )
 from .cli_args import render_cli_args
-
-if TYPE_CHECKING:
-    pass
 
 
 def _configure_aiperf_runtime() -> dict[str, str]:
@@ -40,7 +38,7 @@ def _configure_aiperf_runtime() -> dict[str, str]:
     }
 
 
-def _aiperf_spec(plan: ResolvedRunPlan) -> AiperfBenchmarkSpec:
+def _aiperf_spec(plan: BenchmarkSource) -> AiperfBenchmarkSpec:
     if plan.benchmark.tool == "agentx":
         return plan.benchmark.agentx
     if plan.benchmark.tool != "aiperf":
@@ -164,19 +162,6 @@ def _run_subprocess(
         raise CommandError(f"{' '.join(argv)} exited with status {return_code}")
 
 
-def _load_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _summary_path(artifact_dir: Path) -> Path:
-    path = artifact_dir / "profile_export_aiperf.json"
-    if not path.exists():
-        raise BenchmarkRunFailed(
-            f"Benchmark did not produce {path.name} in {artifact_dir}"
-        )
-    return path
-
-
 def _validate_agentx_summary(summary: dict[str, Any]) -> None:
     metadata = summary.get("metadata") or {}
     valid = metadata.get("submission_valid")
@@ -193,7 +178,7 @@ def _validate_agentx_summary(summary: dict[str, Any]) -> None:
 
 def _build_command(
     *,
-    plan: ResolvedRunPlan,
+    plan: BenchmarkSource,
     target: str,
     artifact_dir: Path,
     dataset_path: Path,
@@ -201,9 +186,10 @@ def _build_command(
 ) -> list[str]:
     args = dict(aiperf.args)
     ui = str(args.pop("ui", "none"))
-    args.setdefault(
-        "endpoint_path", plan.deployment.target.path or "/v1/chat/completions"
+    target_path = (
+        None if isinstance(plan, EndpointBenchmark) else plan.deployment.target.path
     )
+    args.setdefault("endpoint_path", target_path or "/v1/chat/completions")
     args.setdefault("tokenizer", plan.model.name)
     command = [
         plan.benchmark.tool,
@@ -246,7 +232,7 @@ def _write_command_artifact(artifact_dir: Path, command: list[str]) -> Path:
 
 def run_benchmark(
     *,
-    plan: ResolvedRunPlan,
+    plan: BenchmarkSource,
     target: str,
     output_dir: Path,
     on_load_generator_launch: Callable[[], None] | None = None,
@@ -256,7 +242,7 @@ def run_benchmark(
     label = "AgentX" if tool == "agentx" else "AIPerf"
     require_command(tool)
     aiperf = _aiperf_spec(plan)
-    benchmark_target = target or plan.deployment.target.base_url
+    benchmark_target = target or benchmark_endpoint(plan)
     artifact_dir = _artifact_dir(output_dir)
     benchmark_env = _configure_aiperf_runtime()
     benchmark_env.update(os.environ)
@@ -300,6 +286,9 @@ def run_benchmark(
         env=benchmark_env,
         **({"timeout": aiperf.max_seconds} if tool == "agentx" else {}),
     )
-    summary = _summary_path(artifact_dir)
+    paths = AIPERF_READER.files(artifact_dir)
+    if not paths:
+        raise BenchmarkRunFailed(f"{label} did not produce a summary in {artifact_dir}")
+    summary = AIPERF_READER.read(paths[0])
     if tool == "agentx":
-        _validate_agentx_summary(_load_json(summary))
+        _validate_agentx_summary(summary)

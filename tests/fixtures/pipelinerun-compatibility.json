@@ -116,9 +116,13 @@
     "plans": 3
   },
   "experiments/rhoai/offloading/nemotron253-native-mooncake-nvme.yaml": {
-    "children_sha256": "cb84564642cb3e456c80813c077a0116461d86b04d49ae43faf31016baf5faaa",
-    "matrix_sha256": "ff9141d6f4d17a96139192254c9d1835d38ff4e2350ba80b53b981370719ad71",
+    "children_sha256": "2861a6f3cee7cd6f7186dcd2712ef0e2e48e9787e025549f2764576d4eeda579",
+    "matrix_sha256": "987d94d43fad16c58f5d5b6d18084e6c0a2707bb104e806bf2c680137eb31bd0",
     "plans": 2
+  },
+  "experiments/rhoai/offloading/qwen36-mooncake-nvme-rerun.yaml": {
+    "children_sha256": "d8de4011d3e7f4835aaa7594f14ec1aed76c01b2ed2a3de8a62be8d22d75edd0",
+    "plans": 1
   },
   "experiments/rhoai/offloading/qwen36-native-mooncake-cpu.yaml": {
     "children_sha256": "90aaad5fc5bfd96ae7cb33bd3a0876344109aed296852e9c597a1fdbbf3b23c3",
@@ -126,8 +130,8 @@
     "plans": 3
   },
   "experiments/rhoai/offloading/qwen36-native-mooncake-nvme.yaml": {
-    "children_sha256": "455a2151cc6fd073c2ce6d0074a970c72227d3e1d7e5651c83c9c054743f3811",
-    "matrix_sha256": "a64a8d72b2ca874de154f7114ecd2154f18427de2eb928ac7570c63ff028475f",
+    "children_sha256": "7b536715cabf2f6fc4359551ca08762586686f82634db384da5da7b6784e53b9",
+    "matrix_sha256": "e433a7df354ad29ce415ed8e7f8fa6381f42753f7e90cf003f87df29c1e61f44",
     "plans": 2
   },
   "experiments/rhoai/offloading/retrieval-parallelism.yaml": {
@@ -179,10 +183,6 @@
     "children_sha256": "fb82836afbf7c10d5e4cba692ea070aa7335fa989b96bbd1d669335f87064439",
     "matrix_sha256": "4851064d9b4b7ca6ddd0ee19daf9ccebf915ee28df031d4d9052830b1b09ff61",
     "plans": 15
-  },
-  "experiments/rhoai/tracing/qwen36-35b-vllm-027-traces-70pct.yaml": {
-    "children_sha256": "cb1d688e9332daa87bf65304742ba4399a455cb14fcd80f98e4296ea2427db56",
-    "plans": 1
   },
   "experiments/smoke/llm-d-inference-sim-smoke.yaml": {
     "children_sha256": "b468d5525176a18a6256e6c6d4bdcc02e262d884d1b92dc08aff42c965852284",
@@ -564,5 +564,9 @@
     "children_sha256": "f79edcede289b2d1bdf12e3a65ff72e8feee830839b0fdb0cc95d3783906f447",
     "matrix_sha256": "8dd3aab0021c89ff70e1bcaaac4c5518338303354f8b8776c885f5fb33acc01c",
     "plans": 2
+  },
+  "studies/experiments/rhoai/tracing/qwen36-35b-vllm-027-traces-70pct.yaml": {
+    "children_sha256": "cb1d688e9332daa87bf65304742ba4399a455cb14fcd80f98e4296ea2427db56",
+    "plans": 1
   }
 }

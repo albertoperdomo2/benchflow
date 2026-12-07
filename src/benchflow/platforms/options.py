@@ -6,14 +6,14 @@ import yaml
 
 from ..contracts.platform_options import LlmdOptions, MooncakeOptions, RhoaiOptions
 from ..contracts.models import ValidationError, _as_bool
-from ..rhoai_mooncake import kv_lease_ttl_ms
+from ..rhoai_mooncake import validate_mooncake_options
 
 
 def _options(schema, values, field):
     if not isinstance(values, dict):
         raise ValidationError(f"{field} must be a mapping")
     if schema is MooncakeOptions:
-        kv_lease_ttl_ms(values)
+        validate_mooncake_options(values)
     hints = get_type_hints(schema)
     unknown = sorted(set(values) - hints.keys())
     if unknown:
@@ -36,6 +36,8 @@ def _options(schema, values, field):
         scalar = next((t for t in options if is_typeddict(t)), hint)
         if is_typeddict(scalar):
             value = _options(scalar, value, name)
+        elif scalar is float and type(value) in (float, int):
+            value = float(value)
         elif scalar is bool:
             value = _as_bool(value, False)
         elif scalar is int and isinstance(value, str) and value.isdigit():

@@ -19,6 +19,7 @@ with an experiment if you want BenchFlow to reserve GPUs and run the workload.
    guides/cluster
    guides/lifecycle
    guides/publish
+   guides/upgrading
    guides/extending
 
 .. toctree::

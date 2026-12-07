@@ -19,6 +19,15 @@ def validate_repo_ref(repo_ref: str) -> None:
         raise ValidationError(f"llm-d requires v0.9.0 or newer; received {repo_ref!r}")
 
 
+def router_release_name(release: str) -> str:
+    """The router charts truncate Helm release names to 40 characters before '-epp'."""
+    name = f"gaie-{release}"
+    if len(name) <= 40:
+        return name
+    # Keep the execution suffix that distinguishes simultaneously serving children.
+    return f"{name[:29].rstrip('-')}-{name[-10:]}"
+
+
 def recipe_gateway_name(release_name: str) -> str:
     """Return the release-scoped Gateway name used by the llm-d recipe."""
     # Istio appends ``-istio`` to generated infrastructure names. Keep the
@@ -30,3 +39,6 @@ def recipe_gateway_name(release_name: str) -> str:
         prefix_length = max_release_length - len(suffix) - 1
         release_name = f"{release_name[:prefix_length].rstrip('-')}-{suffix}"
     return f"infra-{release_name}-inference-gateway"
+
+
+LLMD_REVISION_ANNOTATION = "benchflow.io/llm-d-revision"

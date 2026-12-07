@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..contracts.models import ResolvedRunPlan
+from ..contracts.benchmark import BenchmarkSource
 from .common import BenchmarkRunFailed, benchmark_version_from_plan
 
 
 def run_benchmark(
     *,
-    plan: ResolvedRunPlan,
+    plan: BenchmarkSource,
     target: str,
     output_dir: Path,
     on_load_generator_launch=None,

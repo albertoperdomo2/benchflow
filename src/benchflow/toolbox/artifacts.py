@@ -10,6 +10,7 @@ from pathlib import Path
 from ..artifacts import collect_artifacts, collect_execution_logs
 from ..cluster import (
     CommandError,
+    remaining_command_time,
     require_any_command,
     resolve_target_base_url,
     run_command,
@@ -57,7 +58,9 @@ def _capture_versions(plan: ResolvedRunPlan) -> dict[str, str]:
             plan.deployment.target, plan.deployment.namespace
         )
         response = requests.get(
-            f"{base_url.rstrip('/')}/version", timeout=3, verify=False
+            f"{base_url.rstrip('/')}/version",
+            timeout=remaining_command_time(3),
+            verify=False,
         )
         response.raise_for_status()
         value = response.json().get("version")
@@ -140,6 +143,7 @@ def collect_plan_artifacts(
                 "platform-state",
                 "profiling",
                 "runtime-artifacts",
+                "metrics",
                 "traces",
             ),
         )

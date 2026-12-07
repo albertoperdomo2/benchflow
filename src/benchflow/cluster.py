@@ -45,6 +45,34 @@ class CommandError(RuntimeError):
     """Raised when a required external command fails."""
 
 
+_command_deadline: ContextVar[float | None] = ContextVar(
+    "command_deadline", default=None
+)
+
+
+@contextmanager
+def command_deadline(deadline: float, *, cleanup: bool = False):
+    """Bound subprocesses and retry waits to a shared monotonic deadline."""
+    current = _command_deadline.get()
+    token = _command_deadline.set(
+        min(current, deadline) if current is not None and not cleanup else deadline
+    )
+    try:
+        yield
+    finally:
+        _command_deadline.reset(token)
+
+
+def remaining_command_time(default: float | None = None) -> float | None:
+    deadline = _command_deadline.get()
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CommandError("Evidence collection time budget exhausted")
+    return remaining if default is None else min(remaining, default)
+
+
 def is_transient_kubernetes_error(error: BaseException | str) -> bool:
     message = str(error).strip().lower()
     return any(marker in message for marker in _TRANSIENT_KUBERNETES_ERROR_MARKERS)
@@ -58,7 +86,7 @@ def retry_transient_kubernetes_operation(
     max_delay_seconds: float = 30,
 ) -> Any:
     """Retry a read-like Kubernetes operation across transient API failures."""
-    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    deadline = time.monotonic() + remaining_command_time(max(0.0, timeout_seconds))
     attempt = 0
     while True:
         attempt += 1
@@ -143,7 +171,12 @@ def run_command(
             text=True,
             capture_output=capture_output,
             check=check,
+            timeout=remaining_command_time(),
         )
+    except subprocess.TimeoutExpired as exc:
+        raise CommandError(
+            f"Evidence collection time budget exhausted while running {argv[0]}"
+        ) from exc
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.strip() if exc.stderr else ""
         stdout = exc.stdout.strip() if exc.stdout else ""

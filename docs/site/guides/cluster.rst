@@ -54,3 +54,11 @@ different names on different clusters.
 Successful onboarding creates the namespace configuration, runner access,
 queue and claims. Use ``bflow cluster --control-namespace bflow-system status``
 to inspect the registered target and active reservations.
+
+Registration records the target name, control namespace identity and
+coordination namespace in ``kube-public/benchflow-target-registration``.
+Standalone mutations check that identity before acquiring an owner. For an
+unregistered target, the operator using a direct kubeconfig needs permission
+to get that named ConfigMap. On registered targets the registration command
+installs the required scoped read access. See :doc:`upgrading` when upgrading
+an existing target.

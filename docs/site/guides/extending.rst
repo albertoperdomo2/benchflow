@@ -9,7 +9,10 @@ Add a benchmark
 ---------------
 
 Implement ``benchflow.benchmarks.runners.BenchmarkRunner`` for execution and
-declare the tool in the runner registry. A runner receives a resolved plan,
+register the runner, native reader, display label and report family in
+``benchflow.benchmarks.registry.TOOLS``. The import command, report dispatcher
+and native format detection use that same entry. Import-only formats can
+supply a reader without a runner. A runner receives a resolved plan,
 endpoint, output directory and callbacks for load and measurement start.
 Write native output and propagate the failure if a tool exits unsuccessfully.
 Keep any partial files available for finalization.
@@ -19,6 +22,22 @@ native files and yield metric samples for offline reports and publication.
 Give each sample its native name, load step and recorded timestamp. Add unit
 labels to the plotting layer. Choose a fixture from the real output format. Test
 import, reporting and the MLflow round trip using a local tracking store.
+
+Add a report or diagnostic
+--------------------------
+
+Native report modules read named evidence entries from the bundle. Build
+Plotly figures and table sections in the tool's reporting module. Pass those
+sections to ``benchflow.reporting.html`` to write the document, inline its
+styles and include Plotly once. Keep units, load coordinates and baseline
+selection in the native analysis. Test the plotted numbers with a small
+native fixture and the same bundle restored from MLflow.
+
+A new deployment diagnostic implements ``ArtifactCollector.collect`` in
+``benchflow.features.collection``. The platform supplies its collectors and
+each receives the same ``CollectionContext``, including the model pods, nodes,
+measurement window and output directory. Register its evidence path in the
+bundle and target transfer if it produces a new top-level directory.
 
 Extend a serving platform
 -------------------------

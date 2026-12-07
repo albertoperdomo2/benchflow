@@ -6,6 +6,7 @@ import base64
 import json
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,6 +32,20 @@ class KubeContext:
 
 
 _SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+MOUNTED_TARGET_KUBECONFIG = "/workspace/target-kubeconfig/kubeconfig"
+_resolved_credential = ContextVar("benchflow_resolved_credential", default=None)
+
+
+def _registered_file(plan) -> bool:
+    target = plan.target_cluster
+    identity = (plan.execution.namespace, target.kubeconfig_secret, target.kubeconfig)
+    if _resolved_credential.get() == identity:
+        return True
+    return (
+        target.kubeconfig == MOUNTED_TARGET_KUBECONFIG
+        and (_SERVICE_ACCOUNT / "namespace").is_file()
+        and Path(target.kubeconfig).is_file()
+    )
 
 
 def _runner_credentials(plan) -> bytes:
@@ -86,11 +101,9 @@ def target_plan(plan, *, as_runner: bool = False):
     if as_runner and not target.enabled():
         with use_kubeconfig(None, inherit=False):
             credentials = _runner_credentials(plan)
-    elif (
-        not (as_runner and target.kubeconfig_secret)
-        and target.kubeconfig
-        and Path(target.kubeconfig).expanduser().is_file()
-    ) or not target.kubeconfig_secret:
+    elif not target.kubeconfig_secret or (not as_runner and _registered_file(plan)):
+        # A registered queue pays for one specific target. Use its mounted or
+        # already resolved Secret, never an arbitrary path bundled in a RunPlan.
         with use_kubeconfig(target.kubeconfig, inherit=False):
             yield plan
         return
@@ -112,5 +125,10 @@ def target_plan(plan, *, as_runner: bool = False):
         path.write_bytes(credentials)
         path.chmod(0o600)
         scoped = replace(plan, target_cluster=replace(target, kubeconfig=str(path)))
-        with use_kubeconfig(path):
-            yield scoped
+        key = (plan.execution.namespace, target.kubeconfig_secret, str(path))
+        token = _resolved_credential.set(key)
+        try:
+            with use_kubeconfig(path):
+                yield scoped
+        finally:
+            _resolved_credential.reset(token)

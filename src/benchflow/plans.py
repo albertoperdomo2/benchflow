@@ -7,6 +7,7 @@ import hashlib
 from .loaders import ProfileCatalog
 from .llmd_layout import (
     recipe_gateway_name as _llmd_recipe_gateway_name,
+    router_release_name,
     validate_repo_ref,
 )
 from .contracts.models import (
@@ -308,30 +309,74 @@ def _release_name_for(experiment: Experiment) -> str:
     return f"{prefix}-{suffix}"
 
 
-def _scope_target_release(
-    plan: ResolvedRunPlan,
-    *,
-    previous_release: str,
-    release_name: str,
+def deployment_target(
+    plan: ResolvedRunPlan, *, namespace: str, release_name: str
 ) -> TargetSpec:
-    """Return the target adjusted for a release scoped at submission time."""
-    target = plan.deployment.target
-    resource_name = target.resource_name.replace(previous_release, release_name)
-    if plan.deployment.platform == "llm-d" and target.discovery == "gateway-status-url":
-        # Recipe Gateway names truncate long releases. Rebuild the name from the
-        # final scoped release instead of attempting a string replacement on a
-        # name that may already have been truncated.
-        resource_name = _llmd_recipe_gateway_name(release_name)
+    """Rebuild generated target fields when a deployment's name or namespace changes."""
+    deployment = plan.deployment
+    target = deployment.target
+    if target.discovery == "static" and not plan.stages.deploy:
+        return target  # An existing endpoint has its own identity.
+
+    def generated(release, ns):
+        return _target_for(
+            deployment.platform,
+            deployment.mode,
+            release,
+            ns,
+            deployment.gateway,
+            target.path,
+            deployment.repo_ref,
+            target.endpoint_scope,
+        )
+
+    previous = generated(deployment.release_name, deployment.namespace)
+    current = generated(release_name, namespace)
+    generated_urls = {previous.base_url}
+    if deployment.platform == "llm-d" and deployment.gateway == "standalone":
+        generated_urls.add(
+            f"http://gaie-{deployment.release_name}-epp.{deployment.namespace}.svc.cluster.local:80"
+        )
     return replace(
         target,
-        base_url=target.base_url.replace(previous_release, release_name),
-        resource_name=resource_name,
-        metrics_release_name=(
-            release_name
-            if target.metrics_release_name == previous_release
-            else target.metrics_release_name
-        ),
+        base_url=current.base_url
+        if target.base_url in generated_urls
+        else target.base_url,
+        resource_name=current.resource_name
+        if target.resource_name == previous.resource_name
+        else target.resource_name.replace(deployment.release_name, release_name),
+        metrics_release_name=release_name
+        if target.metrics_release_name == deployment.release_name
+        else target.metrics_release_name,
     )
+
+
+def _rename_created_claims(plan, rename):
+    options = dict(plan.deployment.options)
+    offload = options.get("storage_offloading")
+    if isinstance(offload, dict) and offload.get("enabled", True):
+        from .storage_offloading import storage_offloading_config
+
+        config = storage_offloading_config(plan)
+        if config and config["type"] == "pvc":
+            options["storage_offloading"] = {
+                **offload,
+                "pvc_name": rename(config["pvc_name"]),
+            }
+
+    scoped_pvc_mounts = []
+    for pvc_mount in plan.deployment.runtime.pvc_mounts:
+        if not pvc_mount.create:
+            scoped_pvc_mounts.append(pvc_mount)
+            continue
+        scoped_pvc_mounts.append(
+            replace(pvc_mount, claim_name=rename(pvc_mount.claim_name))
+        )
+    scoped_runtime = replace(
+        plan.deployment.runtime,
+        pvc_mounts=scoped_pvc_mounts,
+    )
+    return replace(plan.deployment, runtime=scoped_runtime, options=options)
 
 
 def reset_matrix_child_release_for_rerun(plan: ResolvedRunPlan) -> ResolvedRunPlan:
@@ -362,20 +407,26 @@ def reset_matrix_child_release_for_rerun(plan: ResolvedRunPlan) -> ResolvedRunPl
             "recorded matrix child RunPlan is missing its original release identity"
         )
 
-    target = _scope_target_release(
+    target = deployment_target(
         plan,
-        previous_release=plan.deployment.release_name,
+        namespace=plan.deployment.namespace,
         release_name=base_release,
     )
     labels.pop(_MATRIX_RELEASE_SCOPE_LABEL, None)
     labels.pop(_MATRIX_RELEASE_BASE_LABEL, None)
     labels.pop(_EXECUTION_RELEASE_BASE_LABEL, None)
-    labels.pop(_EXECUTION_RELEASE_SCOPE_LABEL, None)
+    previous_execution = labels.pop(_EXECUTION_RELEASE_SCOPE_LABEL, None)
+    deployment = plan.deployment
+    if previous_execution:
+        deployment = _rename_created_claims(
+            plan, lambda name: name.removesuffix(f"-{previous_execution}")
+        )
+
     return replace(
         plan,
         metadata=replace(plan.metadata, labels=labels),
         deployment=replace(
-            plan.deployment,
+            deployment,
             release_name=base_release,
             target=target,
         ),
@@ -409,9 +460,9 @@ def scope_matrix_child_release(
         max_length=max(1, _MATRIX_RELEASE_MAX_LENGTH - len(suffix)),
     )
     release_name = f"{prefix}{suffix}"
-    scoped_target = _scope_target_release(
+    scoped_target = deployment_target(
         plan,
-        previous_release=previous_release,
+        namespace=plan.deployment.namespace,
         release_name=release_name,
     )
     labels = dict(plan.metadata.labels)
@@ -458,16 +509,15 @@ def scope_execution_release(
     if not base_release:
         raise ValidationError("execution release base must not be empty")
 
-    previous_release = plan.deployment.release_name
     suffix = f"-{scope}"
     prefix = sanitize_name(
         base_release,
         max_length=max(1, _MATRIX_RELEASE_MAX_LENGTH - len(suffix)),
     )
     release_name = f"{prefix}{suffix}"
-    scoped_target = _scope_target_release(
+    scoped_target = deployment_target(
         plan,
-        previous_release=previous_release,
+        namespace=plan.deployment.namespace,
         release_name=release_name,
     )
     labels[_EXECUTION_RELEASE_BASE_LABEL] = base_release
@@ -483,38 +533,13 @@ def scope_execution_release(
             raise ValidationError("created PVC claim name must not be empty")
         return f"{prefix}{suffix}"
 
-    options = dict(plan.deployment.options)
-    offload = options.get("storage_offloading")
-    if isinstance(offload, dict) and offload.get("enabled", True):
-        from .storage_offloading import storage_offloading_config
-
-        config = storage_offloading_config(plan)
-        if config and config["type"] == "pvc":
-            options["storage_offloading"] = {
-                **offload,
-                "pvc_name": scoped_claim_name(config["pvc_name"]),
-            }
-
-    scoped_pvc_mounts = []
-    for pvc_mount in plan.deployment.runtime.pvc_mounts:
-        if not pvc_mount.create:
-            scoped_pvc_mounts.append(pvc_mount)
-            continue
-        scoped_pvc_mounts.append(
-            replace(pvc_mount, claim_name=scoped_claim_name(pvc_mount.claim_name))
-        )
-    scoped_runtime = replace(
-        plan.deployment.runtime,
-        pvc_mounts=scoped_pvc_mounts,
-    )
+    scoped_deployment = _rename_created_claims(plan, scoped_claim_name)
     return replace(
         plan,
         metadata=replace(plan.metadata, labels=labels),
         deployment=replace(
-            plan.deployment,
+            scoped_deployment,
             release_name=release_name,
-            options=options,
-            runtime=scoped_runtime,
             target=scoped_target,
         ),
     )
@@ -532,9 +557,7 @@ def _target_for(
 ) -> TargetSpec:
     if platform == "llm-d":
         if gateway == "standalone":
-            base_url = (
-                f"http://gaie-{release_name}-epp.{namespace}.svc.cluster.local:80"
-            )
+            base_url = f"http://{router_release_name(release_name)}-epp.{namespace}.svc.cluster.local:80"
         else:
             gateway_name = _llmd_recipe_gateway_name(release_name)
             return TargetSpec(

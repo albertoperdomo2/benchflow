@@ -18,7 +18,8 @@ TRACING_SMOKE = (
     / "experiments/smoke/qwen3-06b-rhoai-distributed-default-tracing-smoke.yaml"
 )
 TRACE_REPRODUCTION = (
-    REPO_ROOT / "experiments/rhoai/tracing/qwen36-35b-vllm-027-traces-70pct.yaml"
+    REPO_ROOT
+    / "studies/experiments/rhoai/tracing/qwen36-35b-vllm-027-traces-70pct.yaml"
 )
 
 
@@ -109,10 +110,11 @@ def test_rhoai_tracing_instruments_vllm_model_server(tracing_plan) -> None:
     assert env["OTEL_TRACES_SAMPLER_ARG"] == "1.0"
 
 
-def test_rhoai_trace_reproduction_uses_the_untraced_control(
-    catalog: ProfileCatalog,
-) -> None:
-    plan = resolve_experiment_matrix(load_experiment(TRACE_REPRODUCTION), catalog)[0]
+def test_rhoai_trace_reproduction_uses_the_untraced_control() -> None:
+    plan = resolve_experiment_matrix(
+        load_experiment(TRACE_REPRODUCTION),
+        ProfileCatalog.load(REPO_ROOT / "studies/profiles"),
+    )[0]
     manifest = render_rhoai_manifest(plan)
     model_server = manifest["spec"]["template"]["containers"][0]
 

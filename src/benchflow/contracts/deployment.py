@@ -22,6 +22,9 @@ class DeploymentRef:
     node_leases: list[dict] = field(default_factory=list)
     manifest_digest: str = ""
     schema_version: int = 1
+    # On a direct unmanaged target the owner is stored there, too. The file is
+    # only a local connection hint; credentials never enter the reference.
+    owner_kubeconfig: str = ""
 
     def to_dict(self):
         return asdict(self)

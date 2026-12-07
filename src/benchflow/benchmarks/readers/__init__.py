@@ -14,15 +14,10 @@ AIPERF_READER = AIPerfReader()
 
 
 def get_result_reader(tool: str) -> ResultReader | None:
-    if tool == "guidellm":
-        return GUIDELLM_READER
-    if tool in {"aiperf", "agentx"}:
-        return AIPERF_READER
-    if tool == "forge":
-        return FORGE_READER
-    if tool == "inference-perf":
-        return INFERENCE_PERF_READER
-    return None
+    from ..registry import TOOLS
+
+    entry = TOOLS.get(tool)
+    return entry.reader if entry else None
 
 
 __all__ = [

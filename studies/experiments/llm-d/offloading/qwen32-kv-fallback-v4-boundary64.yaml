@@ -1,6 +1,6 @@
 # Run workload matrices one at a time; duplicate profiles are intentional repetitions.
 # Six serial arms: off/off repeat, off-on pair, pinned v3, on-off pair.
-# Keep per-profile images; do not apply a global --runtime-image override.
+# Keep per-profile images; do not apply a global --set overrides.images.runtime=IMAGE override.
 apiVersion: benchflow.io/v1alpha1
 kind: Experiment
 metadata:

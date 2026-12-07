@@ -324,17 +324,14 @@ def apply_runner_rbac(ctx: BootstrapContext) -> None:
         description="applying runner RBAC",
         variables=ctx._base_asset_variables(),
     )
-    if ctx._resource_exists("get", "namespace", "istio-system"):
-        ctx._apply_asset_documents(
-            "rbac/runner-istio-system.yaml",
-            namespace=None,
-            description="applying istio-system runner RBAC",
-            variables=ctx._base_asset_variables(),
-        )
-    else:
-        detail(
-            "Skipping istio-system runner RBAC because namespace istio-system does not exist"
-        )
+    # The runner needs its grant before the first in-cluster Istio installation.
+    ctx.ensure_namespace("istio-system")
+    ctx._apply_asset_documents(
+        "rbac/runner-istio-system.yaml",
+        namespace=None,
+        description="applying istio-system runner RBAC",
+        variables=ctx._base_asset_variables(),
+    )
     if ctx._resource_exists("get", "namespace", "openshift-ingress"):
         ctx._apply_asset_documents(
             "rbac/runner-gateway-filter.yaml",

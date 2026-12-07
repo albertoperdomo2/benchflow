@@ -502,17 +502,13 @@ def _resolved_run_report_metrics_yaml_path(
     return _default_report_metrics_yaml_path()
 
 
-def generate_run_report(
-    *,
+def read_run_evidence(
     artifacts_dir: Path,
-    output_dir: Path | None,
-    output_file: Path | None,
-    metrics_yaml_path: Path | None = None,
-    benchmark_path: Path | None = None,
-    manifest: BundleManifest | None = None,
-    title: str | None = None,
-) -> Path:
-    partial = manifest is not None and manifest.outcome in {"failed", "cancelled"}
+    benchmark_path: Path | None,
+    *,
+    partial: bool,
+    logs_path: Path | None = None,
+) -> tuple[dict, dict, list[str]]:
     notes = []
     benchmark_path = benchmark_path or artifacts_dir
     benchmark_dir = (
@@ -560,6 +556,11 @@ def generate_run_report(
         (
             candidate
             for candidate in (
+                *(
+                    [logs_path if logs_path.is_file() else logs_path / "aiperf.log"]
+                    if logs_path
+                    else []
+                ),
                 benchmark_dir / "logs" / "aiperf.log",
                 artifacts_dir / "benchmark" / "logs" / "aiperf.log",
                 artifacts_dir / "results" / "logs" / "aiperf.log",
@@ -574,6 +575,34 @@ def generate_run_report(
         jsonl_path=jsonl_path,
         log_path=log_path,
         partial=partial,
+    )
+    return summary, session_analysis, notes
+
+
+def generate_run_report(
+    *,
+    artifacts_dir: Path,
+    output_dir: Path | None,
+    output_file: Path | None,
+    metrics_yaml_path: Path | None = None,
+    benchmark_path: Path | None = None,
+    manifest: BundleManifest | None = None,
+    title: str | None = None,
+) -> Path:
+    partial = manifest is not None and manifest.outcome in {
+        "failed",
+        "cancelled",
+        "killed",
+    }
+    summary, session_analysis, notes = read_run_evidence(
+        artifacts_dir,
+        benchmark_path,
+        partial=partial,
+        logs_path=(
+            artifacts_dir / manifest.evidence["logs"]
+            if manifest and "logs" in manifest.evidence
+            else None
+        ),
     )
     distributions = session_analysis["distributions"]
     session_metrics = session_analysis["session_metrics"]

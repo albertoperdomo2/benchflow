@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Callable
 
-from ..contracts.models import ResolvedRunPlan
+from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark
 from . import runtime as runtime_module
 
 
@@ -31,7 +31,7 @@ def _configure_benchmark_runtime() -> dict[str, str]:
 
 def run_benchmark(
     *,
-    plan: ResolvedRunPlan,
+    plan: BenchmarkSource,
     target: str,
     output_dir: Path,
     on_load_generator_launch: Callable[[], None] | None = None,
@@ -39,7 +39,7 @@ def run_benchmark(
 ) -> None:
     spec = plan.benchmark.guidellm
     before_warmup = None
-    if spec.replay is not None:
+    if spec.replay is not None and not isinstance(plan, EndpointBenchmark):
         from .gpu_preflight import run_fixed_gpu_preflight
 
         def before_warmup():

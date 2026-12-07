@@ -9,6 +9,24 @@ from .contracts.models import ResolvedDeployment, RuntimeSpec, ValidationError
 NVIDIA_GPU_RESOURCE = "nvidia.com/gpu"
 
 
+def reported_gpu_count(recorded: object, tp: object, replicas: object) -> int | None:
+    """Preserve an explicit physical count, using TP × replicas only for older results."""
+
+    def count(value: object, minimum: int) -> int | None:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return int(number) if number.is_integer() and number >= minimum else None
+
+    physical = count(recorded, 0)
+    if physical is not None:
+        return physical
+    tensor_parallelism = count(tp, 1)
+    copies = count(replicas, 1)
+    return tensor_parallelism * copies if tensor_parallelism and copies else None
+
+
 def gpu_count_per_replica(
     runtime: RuntimeSpec, *, model_gpus_per_pod: int | None = None
 ) -> int:

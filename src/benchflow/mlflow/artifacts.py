@@ -74,6 +74,8 @@ def _benchmark_workspace_artifact_root(relative_path: Path) -> str:
 
 
 def artifact_path(value: str) -> PurePosixPath:
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValidationError(f"Invalid MLflow artifact path {value!r}")
     path = PurePosixPath(value)
     if (
         not path.parts

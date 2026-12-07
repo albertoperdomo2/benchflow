@@ -4,14 +4,15 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
 
-from ..contracts import ResolvedRunPlan, ValidationError
+from ..contracts import ValidationError
+from ..contracts.benchmark import BenchmarkSource
 
 
 class BenchmarkRunner(ABC):
     @abstractmethod
     def run(
         self,
-        plan: ResolvedRunPlan,
+        plan: BenchmarkSource,
         endpoint: str,
         output: Path,
         on_load_start: Callable[[], None] | None,
@@ -59,17 +60,10 @@ class InferencePerfRunner(BenchmarkRunner):
         )
 
 
-_AIPERF = AIPerfRunner()
-_RUNNERS = {
-    "guidellm": GuideLLMRunner(),
-    "aiperf": _AIPERF,
-    "agentx": _AIPERF,
-    "inference-perf": InferencePerfRunner(),
-}
-
-
 def benchmark_runner(tool: str) -> BenchmarkRunner:
-    try:
-        return _RUNNERS[tool]
-    except KeyError as exc:
-        raise ValidationError(f"Unsupported benchmark runner: {tool}") from exc
+    from .registry import TOOLS
+
+    entry = TOOLS.get(tool)
+    if entry is None or entry.runner is None:
+        raise ValidationError(f"Unsupported benchmark runner: {tool}")
+    return entry.runner

@@ -36,8 +36,7 @@ def _step_input(func):
     )(func)
     func = click.option(
         "--namespace",
-        default="benchflow",
-        help="Namespace for looking up a deployment reference.",
+        help="Execution namespace of the release. By default, search onboarded namespaces.",
     )(func)
     return plan_source_options(func)
 
@@ -50,6 +49,10 @@ def benchmark():
 @benchmark.command("run")
 @_step_input
 @click.option("--target-url", help="Use this endpoint for the load generator.")
+@click.option("--model", help="Served model name for an endpoint-only benchmark.")
+@click.option(
+    "--benchmark-profile", help="Named benchmark profile to run against the endpoint."
+)
 @click.option("--execution-name", default="", hidden=True)
 def benchmark_run(
     source,
@@ -59,18 +62,40 @@ def benchmark_run(
     namespace,
     bundle,
     target_url,
+    model,
+    benchmark_profile,
     execution_name,
 ):
     from ..toolbox.benchmark import requires_configuration, run_plan_benchmark
 
-    plan = _plan(
-        source,
-        profiles_dir,
-        run_plan_json,
-        deployment_ref,
-        namespace,
-        configure=lambda plan: requires_configuration(plan, target_url),
-    )
+    if source or run_plan_json or deployment_ref:
+        if model is not None or benchmark_profile is not None:
+            raise click.UsageError(
+                "The Experiment, RunPlan or deployment reference already selects the model and benchmark profile."
+            )
+        plan = _plan(
+            source,
+            profiles_dir,
+            run_plan_json,
+            deployment_ref,
+            namespace,
+            configure=lambda plan: requires_configuration(plan, target_url),
+        )
+    else:
+        if not (target_url and model and benchmark_profile):
+            raise click.UsageError(
+                "Supply an Experiment, RunPlan, deployment reference, or --target-url, --model and --benchmark-profile together."
+            )
+        if namespace:
+            raise click.UsageError(
+                "--namespace selects a release with --deployment-ref."
+            )
+        from ..config.inputs import resolve_endpoint_benchmark
+
+        plan = resolve_endpoint_benchmark(
+            target_url, model, benchmark_profile, profiles_dir=profiles_dir
+        )
+        target_url = None
     run_plan_benchmark(
         plan, bundle=bundle, target_url=target_url or "", execution_name=execution_name
     )

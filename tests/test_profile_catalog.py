@@ -114,3 +114,58 @@ def test_study_is_an_explicit_addition_to_the_installed_catalog():
 def test_direct_target_selection_is_portable_and_renders_offline():
     plan = resolve_inputs(SMOKE, cluster="gpu-a")[0]
     assert plan.target_cluster.kubeconfig_secret == "gpu-a"
+
+
+def test_yaml_and_direct_fields_use_one_schema(tmp_path):
+    raw = yaml.safe_load(SMOKE.read_text())
+    raw["spec"].update(service_account="team-runner", ttl_seconds_after_finished=0)
+    file = tmp_path / "experiment.yaml"
+    file.write_text(yaml.safe_dump(raw))
+    (direct,) = resolve_inputs(
+        SMOKE, changes=("service_account=team-runner", "ttl_seconds_after_finished=0")
+    )
+    assert resolve_inputs(file)[0].to_dict() == direct.to_dict()
+    assert (
+        direct.service_account == "team-runner"
+        and direct.ttl_seconds_after_finished == 0
+    )
+    raw["spec"]["stages"] = {"clenaup": False}
+    file.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValidationError, match="stages.clenaup"):
+        resolve_inputs(file)
+    with pytest.raises(ValidationError, match="stages.clenaup"):
+        resolve_inputs(SMOKE, changes=("stages.clenaup=false",))
+
+
+@pytest.mark.parametrize("value", [-1, 0.1, True])
+def test_invalid_retention_does_not_render(value, tmp_path):
+    raw = yaml.safe_load(SMOKE.read_text())
+    raw["spec"]["ttl_seconds_after_finished"] = value
+    file = tmp_path / "experiment.yaml"
+    file.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValidationError, match="ttl_seconds_after_finished"):
+        resolve_inputs(file)
+
+
+def test_historical_llmd_plan_reports_pinned_version_during_validation():
+    source = ROOT / "experiments/smoke/qwen3-06b-llm-d-smoke.yaml"
+    data = resolve_inputs(source)[0].to_dict()
+    data["deployment"]["repo_ref"] = "v0.8.0"
+    with pytest.raises(ValidationError, match=r"v0.9.0.*v0.8.0"):
+        load_run_plan_data(data)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("rhaiis-raw-vllm", "vllm"),
+        ("rhaiis-glm-5-2-fp8-h200-node2", "vllm-glm-5-2-fp8-h200-node2"),
+        ("rhaiis-kimi-k3-tp8-dp4-ep32", "vllm-kimi-k3-tp8-dp4-ep32"),
+    ],
+)
+def test_original_experiment_selects_the_canonical_deployment(old, new):
+    from benchflow.loaders import ProfileCatalog
+
+    catalog = ProfileCatalog.load()
+    assert old not in catalog.deployments
+    assert catalog.require_deployment(old) is catalog.require_deployment(new)

@@ -1,5 +1,5 @@
 # Run workload experiments one at a time; each matrix has three sequential arms.
-# Keep per-profile images: a global --runtime-image would replace the v2 reference.
+# Keep per-profile images: a global --set overrides.images.runtime=IMAGE would replace the v2 reference.
 apiVersion: benchflow.io/v1alpha1
 kind: Experiment
 metadata:

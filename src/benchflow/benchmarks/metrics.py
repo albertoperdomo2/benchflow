@@ -14,11 +14,19 @@ logger = logging.getLogger(__name__)
 METRIC_HISTORY_PATH = "metadata/mlflow-metrics.json"
 
 
+def metric_history_path(root: Path, manifest: BundleManifest) -> Path:
+    return (
+        root
+        / manifest.evidence.get("metadata", "metadata")
+        / Path(METRIC_HISTORY_PATH).name
+    )
+
+
 def read_metric_history(
     root: Path, manifest: BundleManifest, *, default_timestamp: int = 0
 ) -> Iterator[MetricSample]:
     """Recover exact archived history or derive load steps from the raw benchmark."""
-    history = root / METRIC_HISTORY_PATH
+    history = metric_history_path(root, manifest)
     if history.exists():
         try:
             rows = json.loads(history.read_text(encoding="utf-8"))
@@ -42,11 +50,12 @@ def read_metric_history(
     reader = get_result_reader(manifest.tool)
     if reader is None or location is None:
         return
+    partial = manifest.outcome in {"failed", "cancelled", "killed"}
     for path in reader.files(root / location):
         try:
-            yield from reader.samples(path, default_timestamp)
+            yield from reader.samples(path, default_timestamp, partial=partial)
         except (ValidationError, TypeError, ValueError) as exc:
-            if manifest.outcome not in {"failed", "cancelled", "killed"}:
+            if not partial:
                 raise
             logger.warning(
                 "Cannot extract metrics from partial benchmark output %s: %s", path, exc

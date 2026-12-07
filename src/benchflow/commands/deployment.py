@@ -10,6 +10,7 @@ from ..contracts import ValidationError
 from ..kube import target_plan
 from ..kube.executors import probe_endpoint
 from ..platforms import platform_for
+from ..platforms.request import request_for_profile
 from .inputs import plan_source_options, single_plan
 
 
@@ -102,26 +103,99 @@ def platform_group():
     """Manage shared, target-wide platform state."""
 
 
+def _platform_options(func):
+    func = plan_source_options(func)
+    for name, help_text in (
+        (
+            "deployment-profile",
+            "Manage the platform from this deployment profile alone.",
+        ),
+        ("cluster", "Target registered in the execution namespace."),
+        (
+            "namespace",
+            "Execution namespace; also the coordination namespace for a direct target.",
+        ),
+        (
+            "metrics-profile",
+            "Use the shared tracing service configured by this metrics profile.",
+        ),
+        ("model", "Model identity for deployment profiles that request LMCache."),
+    ):
+        func = click.option(f"--{name}", help=help_text)(func)
+    return click.option(
+        "--target-kubeconfig",
+        type=click.Path(exists=True, dir_okay=False, path_type=Path),
+        help="Connect directly to this target through its kubeconfig.",
+    )(func)
+
+
+def _platform_input(
+    action,
+    *,
+    source,
+    run_plan_json,
+    profiles_dir,
+    deployment_profile,
+    model,
+    namespace,
+    cluster,
+    metrics_profile,
+    target_kubeconfig,
+):
+    if source or run_plan_json is not None:
+        if any(
+            (
+                deployment_profile,
+                model,
+                namespace,
+                cluster,
+                metrics_profile,
+                target_kubeconfig,
+            )
+        ):
+            raise ValidationError(
+                "Choose either an Experiment/RunPlan or standalone platform profile options"
+            )
+        return single_plan(
+            source,
+            run_plan_json=run_plan_json,
+            profiles_dir=profiles_dir,
+            configure=True,
+        )
+    if not deployment_profile:
+        raise ValidationError("Provide --deployment-profile or an Experiment/RunPlan")
+    return request_for_profile(
+        deployment_profile,
+        action=action,
+        profiles_dir=profiles_dir,
+        model=model,
+        namespace=namespace,
+        cluster=cluster,
+        metrics_profile=metrics_profile,
+        target_kubeconfig=target_kubeconfig,
+    )
+
+
 @platform_group.command("status")
-@plan_source_options
+@_platform_options
 def platform_status(**source):
     """Read the installed setup key and confirmed setup state from the target."""
     click.echo(
         json.dumps(
-            lifecycle.platform_status(single_plan(**source, configure=True)), indent=2
+            lifecycle.platform_status(_platform_input("status", **source)), indent=2
         )
     )
 
 
 @platform_group.command("setup")
-@plan_source_options
+@_platform_options
 @click.option("--execution-name", default="", hidden=True)
 def platform_setup(execution_name, **source):
     """Install or reuse the platform under a setup-key reservation."""
     click.echo(
         json.dumps(
             lifecycle.platform_operation(
-                single_plan(**source, configure=True),
+                _platform_input("setup", **source),
                 "setup",
                 execution_name=execution_name,
             ),
@@ -131,13 +205,13 @@ def platform_setup(execution_name, **source):
 
 
 @platform_group.command("teardown")
-@plan_source_options
+@_platform_options
 def platform_teardown(**source):
     """Drain other reservations and remove the installed platform."""
     click.echo(
         json.dumps(
             lifecycle.platform_operation(
-                single_plan(**source, configure=True), "teardown"
+                _platform_input("teardown", **source), "teardown"
             ),
             indent=2,
         )

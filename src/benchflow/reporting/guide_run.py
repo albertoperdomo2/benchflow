@@ -11,20 +11,22 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import plotly.graph_objects as go
-from plotly.offline import get_plotlyjs
 from plotly.subplots import make_subplots
 
+from ..gpu_resources import reported_gpu_count
 from ..benchmarks.readers import GUIDELLM_READER
 from ..contracts import ValidationError
 from ..plotting import REPORT_COLOR_PALETTE
 from ..reporting.guidellm import parse_thresholds, summarize_benchmarks
-from ..benchmark.load_axis import (
+from ..benchmarks.load_axis import (
     BENCHMARK_INDEX_KEY,
     benchmark_axis_label,
     benchmark_load_sort_key,
     extract_intended_load as _extract_intended_concurrency,
     format_load_value,
+    native_load,
 )
+from .html import figure_grid, html_document
 from .guide_figures import (
     build_figures as build_plotly_benchmark_figures,
 )
@@ -110,7 +112,7 @@ def _resolve_artifact_paths(
         if "benchmark" in evidence
         else (root / "results", root / "benchmark", root)
     )
-    metadata_json = root / "metadata.json"
+    metadata_json = root / evidence.get("metadata.json", "metadata.json")
     return ArtifactPaths(
         root=root,
         benchmark_jsons=(
@@ -161,7 +163,7 @@ def _load_benchmark_payload(paths: ArtifactPaths, *, partial: bool) -> dict:
 
     for benchmark_json in paths.benchmark_jsons:
         try:
-            payload = GUIDELLM_READER.read(benchmark_json)
+            payload = GUIDELLM_READER.read(benchmark_json, partial=partial)
         except ValidationError as exc:
             if not partial:
                 raise
@@ -179,10 +181,20 @@ def _load_benchmark_payload(paths: ArtifactPaths, *, partial: bool) -> dict:
             elif rate_values is not None:
                 merged_rates.append(rate_values)
 
-        for item in payload["benchmarks"]:
+        for index, item in enumerate(payload["benchmarks"]):
             if not isinstance(item, dict):
                 continue
-            item.setdefault(BENCHMARK_INDEX_KEY, len(merged_benchmarks))
+            if native_load(item, index)[0] == "load_step":
+                axis, value = native_load(item, index, benchmark_json)
+                if axis == "concurrency":
+                    item = {
+                        **item,
+                        "args": {
+                            **(item.get("args") or {}),
+                            "strategy": {"streams": value},
+                        },
+                    }
+            item.setdefault(BENCHMARK_INDEX_KEY, index)
             merged_benchmarks.append(item)
 
     if merged_rates:
@@ -520,12 +532,20 @@ def _apply_phase_bands(
         )
 
 
-def _optional_positive_int(metadata: dict[str, object], key: str) -> int | None:
+def _hardware_count(metadata: dict[str, object], key: str) -> int | None:
     value = metadata.get(key)
     if value in (None, "", "unknown"):
         return None
-    if isinstance(value, bool) or not str(value).strip().isdigit() or int(value) < 1:
-        raise ValidationError(f"metadata.json field {key!r} must be a positive integer")
+    minimum = 0 if key == "gpu_count" else 1
+    if (
+        isinstance(value, bool)
+        or not str(value).strip().isdigit()
+        or int(value) < minimum
+    ):
+        qualifier = "nonnegative" if minimum == 0 else "positive"
+        raise ValidationError(
+            f"metadata.json field {key!r} must be a {qualifier} integer"
+        )
     return int(value)
 
 
@@ -563,15 +583,14 @@ def _load_report_metadata(
         else "Concurrency"
     )
 
-    replicas = (manifest.replicas if manifest else None) or _optional_positive_int(
+    replicas = (manifest.replicas if manifest else None) or _hardware_count(
         metadata, "replicas"
     )
-    tp = (manifest.tp if manifest else None) or _optional_positive_int(metadata, "tp")
-    gpu_count = (manifest.gpu_count if manifest else None) or _optional_positive_int(
-        metadata, "gpu_count"
-    )
-    if gpu_count is None and tp is not None and replicas is not None:
-        gpu_count = tp * replicas
+    tp = (manifest.tp if manifest else None) or _hardware_count(metadata, "tp")
+    recorded = manifest.gpu_count if manifest else None
+    if recorded is None:
+        recorded = _hardware_count(metadata, "gpu_count")
+    gpu_count = reported_gpu_count(recorded, tp, replicas)
     model = (
         (manifest.model if manifest else None)
         or str(metadata.get("model_name") or "").strip()
@@ -644,7 +663,7 @@ def _load_benchmark_phase_segments(
         except (TypeError, ValueError):
             continue
         load_axis = benchmark_axis_label(item, index)
-        load_prefix = "RPS" if load_axis == "RPS" else "C"
+        load_prefix = {"RPS": "RPS", "Benchmark index": "#"}.get(load_axis, "C")
         segments.append(
             {
                 "concurrency": load_value,
@@ -1652,7 +1671,7 @@ def _build_system_figures(
 def _build_benchmark_figures(
     entries: list[dict],
     metadata: RunReportMetadata,
-) -> list[go.Figure]:
+) -> list[tuple[str, go.Figure]]:
     if not entries:
         return []
     benchmark_rows = summarize_benchmarks(
@@ -1663,16 +1682,13 @@ def _build_benchmark_figures(
     )
     ttft_thresholds = parse_thresholds("100,150,200,300,500,750,1000,2000,4000,8000")
     itl_thresholds = parse_thresholds("15,20,25,30,40,50,60,80,100")
-    benchmark_figures = build_plotly_benchmark_figures(
+    return build_plotly_benchmark_figures(
         benchmark_rows,
         ttft_thresholds,
         itl_thresholds,
         10,
-        include_per_gpu=metadata.total_gpus is not None,
+        include_per_gpu=bool(metadata.total_gpus),
     )
-    return [
-        figure for slug, figure in benchmark_figures if slug != "best_concurrency_sweep"
-    ]
 
 
 def _resolve_output_path(
@@ -1692,8 +1708,8 @@ def _build_header_figure(
     metadata: RunReportMetadata, columns: int, title: str
 ) -> go.Figure:
     width = columns * FIGURE_WIDTH + max(columns - 1, 0) * 24
-    load_axis_text = (
-        "RPS levels" if metadata.load_axis == "RPS" else "concurrency levels"
+    load_axis_text = {"RPS": "RPS levels", "Benchmark index": "benchmark indices"}.get(
+        metadata.load_axis, "concurrency levels"
     )
     details = []
     if metadata.model != "unknown" and metadata.model != title:
@@ -1771,63 +1787,20 @@ def _render_run_report_html(
     title: str,
     notes: list[str],
 ) -> None:
-    plotly_js = get_plotlyjs()
-    parts = [
-        "<!DOCTYPE html>",
-        "<html>",
-        "<head>",
-        "<meta charset='utf-8'>",
-        f"<title>{escape(title)}</title>",
-        f"<script type='text/javascript'>{plotly_js}</script>",
-        "</head>",
-        "<body style='background: white; margin: 12px;'>",
-        "<div style='overflow-x: auto;'>",
-        "<table cellspacing='12' cellpadding='0' style='border-collapse: separate;'>",
-    ]
-
-    header_html = _build_header_figure(metadata, columns, title).to_html(
-        include_plotlyjs=False,
-        full_html=False,
+    notices = list(notes)
+    if metadata.outcome:
+        notices.insert(0, f"Run outcome: {metadata.outcome}")
+    if not figures:
+        notices.append("No benchmark or system measurements were available to plot.")
+    body = figure_grid(
+        _build_header_figure(metadata, columns, title),
+        figures,
+        columns=columns,
+        notices=tuple(notices),
         config=PLOTLY_CONFIG,
     )
-    parts.append(
-        f"<tr><td colspan='{columns}' style='vertical-align: top;'>{header_html}</td></tr>"
-    )
-
-    if metadata.outcome:
-        status = f"Run outcome: {escape(metadata.outcome)}"
-        parts.append(f"<tr><td colspan='{columns}'>{status}</td></tr>")
-    for note in notes:
-        parts.append(f"<tr><td colspan='{columns}'>{escape(note)}</td></tr>")
-    if not figures:
-        parts.append(
-            f"<tr><td colspan='{columns}'>No benchmark or system measurements "
-            "were available to plot.</td></tr>"
-        )
-
-    for index, figure in enumerate(figures):
-        if index % columns == 0:
-            parts.append("<tr>")
-        parts.append(
-            "<td style='vertical-align: top;'>"
-            + figure.to_html(
-                include_plotlyjs=False,
-                full_html=False,
-                config=PLOTLY_CONFIG,
-            )
-            + "</td>"
-        )
-        if index % columns == columns - 1:
-            parts.append("</tr>")
-
-    if figures and len(figures) % columns != 0:
-        for _ in range(columns - (len(figures) % columns)):
-            parts.append("<td></td>")
-        parts.append("</tr>")
-
-    parts.extend(["</table>", "</div>", "</body>", "</html>"])
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text("\n".join(parts), encoding="utf-8")
+    output_path.write_text(html_document(title, body), encoding="utf-8")
 
 
 def generate_run_report(
@@ -1838,6 +1811,7 @@ def generate_run_report(
     columns: int = 3,
     manifest: BundleManifest | None = None,
     title: str | None = None,
+    figures_dir: Path | None = None,
 ) -> Path:
     paths = _resolve_artifact_paths(artifacts_dir, manifest)
     if (
@@ -1850,7 +1824,10 @@ def generate_run_report(
     benchmark = _load_benchmark_payload(paths, partial=partial)
     metadata = _load_report_metadata(paths, benchmark, manifest)
     entries = benchmark["benchmarks"]
-    benchmark_figures = _build_benchmark_figures(entries, metadata)
+    named_figures = _build_benchmark_figures(entries, metadata)
+    benchmark_figures = [
+        figure for slug, figure in named_figures if slug != "best_concurrency_sweep"
+    ]
     system_figures = (
         _build_system_figures(paths, metadata, _load_benchmark_phase_segments(entries))
         if paths.metrics_root.is_dir()
@@ -1873,4 +1850,8 @@ def generate_run_report(
             *benchmark["errors"],
         ],
     )
+    if figures_dir is not None:
+        from .static import export_figures
+
+        export_figures(named_figures, figures_dir)
     return output_path

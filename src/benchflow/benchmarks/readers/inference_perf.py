@@ -86,14 +86,12 @@ class InferencePerfReader(ResultReader):
 
     def read(self, path: Path) -> dict:
         summary = read_object(path)
-        if not any(
-            isinstance(summary.get(phase), dict) for phase in ("successes", "failures")
-        ):
+        if next(inference_perf_metrics(summary), None) is None:
             raise ValidationError(
                 f"Expected an Inference Perf lifecycle summary in {path}"
             )
         return summary
 
-    def samples(self, path: Path, timestamp: int):
+    def samples(self, path: Path, timestamp: int, *, partial: bool = False):
         for key, value in inference_perf_metrics(self.read(path)):
             yield MetricSample(key, value, 0, timestamp)

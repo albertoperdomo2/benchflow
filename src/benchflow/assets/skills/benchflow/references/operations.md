@@ -51,3 +51,7 @@ specific artifacts or metrics supporting the conclusion.
 ## Offline results
 
 Use `bflow bundle init` to import native benchmark output. Run `bflow report run BUNDLE` for one run or `bflow report compare A B -o comparison.html` to compare like workloads. For collected Prometheus samples, use `bflow report metrics BUNDLE -o metrics.html`. Use `bflow mlflow download RUN_ID -o DIRECTORY` to recover an existing run. Publication uses `bflow mlflow publish BUNDLE --experiment NAME`; keep the receipt to resume an interrupted transfer.
+
+When tracking is unavailable, `bflow experiment results EXECUTION --namespace NAMESPACE -o DIR` reads the retained execution claim. A matrix download writes a `matrix.json` index and a bundle per available child. Use `bflow report compare` with `--baseline` to choose a reference run and `--profile` to include archived infrastructure measurements.
+
+For an existing endpoint, run `bflow benchmark run --target-url URL --model MODEL --benchmark-profile PROFILE --bundle DIR`. For shared platform setup or teardown, select the deployment profile and registered target with `bflow platform`. The user-facing CLI reference lists the supported inputs for each operation.

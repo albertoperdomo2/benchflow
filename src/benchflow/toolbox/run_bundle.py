@@ -8,7 +8,9 @@ from pathlib import Path
 
 from ..bundle import inspect_bundle, load_bundle
 from ..bundle.manifest import EVIDENCE_ROOTS, locked_bundle, write_manifest
+from ..benchmarks.metrics import metric_history_path
 from ..contracts import BundleManifest, ResolvedRunPlan, ValidationError
+from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark
 from ..json_io import read_object, write_object
 from ..ui import warning
 
@@ -17,7 +19,7 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-def _available(plan: ResolvedRunPlan, root: Path) -> BundleManifest:
+def _available(plan: BenchmarkSource, root: Path) -> BundleManifest:
     try:
         return inspect_bundle(root, tool=plan.benchmark.tool)
     except ValidationError as exc:
@@ -31,8 +33,14 @@ def _available(plan: ResolvedRunPlan, root: Path) -> BundleManifest:
             evidence={
                 p.name: p.name for p in root.iterdir() if p.name in EVIDENCE_ROOTS
             },
-            tags=dict(plan.mlflow.tags),
-            version_label=plan.mlflow.version or None,
+            tags=(
+                {"benchmark_profile": plan.profile.metadata.name}
+                if isinstance(plan, EndpointBenchmark)
+                else dict(plan.mlflow.tags)
+            ),
+            version_label=(plan.mlflow.version or None)
+            if isinstance(plan, ResolvedRunPlan)
+            else None,
         )
 
 
@@ -42,15 +50,31 @@ def prepare_bundle(plan: ResolvedRunPlan, root: Path) -> BundleManifest:
         return _prepared(plan, root)
 
 
-def _prepared(plan: ResolvedRunPlan, root: Path) -> BundleManifest:
+def _prepared(plan: BenchmarkSource, root: Path) -> BundleManifest:
     directory = root / "metadata"
-    directory.mkdir(parents=True, exist_ok=True)
-    plan_path = directory / "run-plan.json"
-    if not plan_path.exists():
-        write_object(plan_path, plan.to_dict())
-    elif read_object(plan_path) != plan.to_dict():
+    if directory.is_symlink():
         raise ValidationError(
-            f"The bundle already belongs to a different RunPlan: {root}"
+            f"Bundle metadata must use a directory inside the bundle: {root}"
+        )
+    standalone = isinstance(plan, EndpointBenchmark)
+    name = "endpoint-benchmark.json" if standalone else "run-plan.json"
+    other = "run-plan.json" if standalone else "endpoint-benchmark.json"
+    if (directory / other).exists() or (
+        standalone and (root / "deployment-ref.json").exists()
+    ):
+        raise ValidationError(
+            f"The bundle already belongs to a different benchmark source: {root}"
+        )
+    directory.mkdir(parents=True, exist_ok=True)
+    plan_path = directory / name
+    if plan_path.is_symlink():
+        raise ValidationError(f"Bundle inputs must use a regular file: {plan_path}")
+    inputs = plan.to_dict()
+    if not plan_path.exists():
+        write_object(plan_path, inputs)
+    elif read_object(plan_path) != inputs:
+        raise ValidationError(
+            f"The bundle already belongs to a different {inputs['kind']}: {root}"
         )
     if (root / "bundle.json").is_file():
         return load_bundle(root)
@@ -59,8 +83,49 @@ def _prepared(plan: ResolvedRunPlan, root: Path) -> BundleManifest:
     return manifest
 
 
+def start_benchmark(plan: BenchmarkSource, root: Path, started: str) -> None:
+    """Claim the bundle for one benchmark attempt, preserving existing evidence on refusal."""
+    root.mkdir(parents=True, exist_ok=True)
+    with locked_bundle(root):
+        manifest = (
+            load_bundle(root)
+            if (root / "bundle.json").exists()
+            else _available(plan, root)
+        )
+        outputs = {"benchmark", "results", "metrics", "reports"}
+        if location := manifest.evidence.get("benchmark"):
+            outputs.add(location)
+        has_outputs = any(
+            p.is_symlink() or p.is_file() or (p.is_dir() and any(p.iterdir()))
+            for p in (root / entry for entry in outputs)
+        )
+        if (
+            has_outputs
+            or manifest.producer != "benchflow"
+            or {"benchmark", "collect-metrics", "finalize"}.intersection(manifest.steps)
+            or manifest.measurement_window
+            or manifest.mlflow_lifecycle
+            or (root / "publish.json").exists()
+            or metric_history_path(root, manifest).exists()
+        ):
+            raise ValidationError(
+                f"Benchmark evidence or an existing attempt is recorded in {root}. "
+                "Choose a fresh bundle for a new benchmark. Use mlflow publish to retry publication."
+            )
+        manifest = _prepared(plan, root)
+        write_manifest(
+            root,
+            replace(
+                manifest,
+                steps={**manifest.steps, "benchmark": "running"},
+                outcome="running",
+                measurement_window={"start": started},
+            ),
+        )
+
+
 def record_step(
-    plan: ResolvedRunPlan,
+    plan: BenchmarkSource,
     root: Path,
     step: str,
     status: str,
@@ -92,6 +157,9 @@ def record_step(
             evidence={**previous.evidence, **discovered.evidence},
             version_label=discovered.version_label or previous.version_label,
             accelerator=discovered.accelerator or previous.accelerator,
+            gpu_count=discovered.gpu_count
+            if discovered.gpu_count is not None
+            else previous.gpu_count,
             measurement_window=window
             if window is not None
             else previous.measurement_window,

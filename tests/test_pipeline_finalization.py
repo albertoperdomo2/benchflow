@@ -645,3 +645,49 @@ def test_interrupted_target_measurement_is_recovered_before_collection_and_clean
         "materialized"
     ]
     assert load_bundle(bundle).outcome == "cancelled"
+
+
+def test_recovery_budget_expiry_still_allows_cleanup_and_publication(
+    plan, tmp_path, monkeypatch
+):
+    from benchflow import cluster
+    from benchflow.kube import executors
+
+    plan.execution.timeout = "20m"
+    clock = [0.0]
+    monkeypatch.setattr(cluster.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(TektonOrchestrator, "get", lambda *_: {"spec": {}})
+
+    def recover(*_, **__):
+        remaining = cluster.remaining_command_time()
+        assert 0 < remaining < 1200
+        clock[0] += remaining + 1
+        cluster.remaining_command_time()
+
+    monkeypatch.setattr(executors, "recover_target_jobs", recover)
+    observed = []
+
+    def outside(label):
+        def step(*_, **__):
+            assert cluster.remaining_command_time() is None
+            observed.append(label)
+            return "published"
+
+        return step
+
+    monkeypatch.setattr(finalizer, "finish_deployment", outside("cleanup"))
+    monkeypatch.setattr(finalizer, "report_run", outside("report"))
+    monkeypatch.setattr(finalizer, "publish_bundle", outside("publication"))
+    with pytest.raises(CommandError, match="time budget exhausted"):
+        finalizer.finalize(
+            plan,
+            bundle=tmp_path / "bundle",
+            execution_name="child",
+            tasks_status="Failed",
+            benchmark_status="Failed",
+            artifacts_status="Succeeded",
+            metrics_status="Succeeded",
+            tracking_uri="offline",
+        )
+    assert observed == ["cleanup", "report", "publication"]
+    assert load_bundle(tmp_path / "bundle").outcome == "failed"

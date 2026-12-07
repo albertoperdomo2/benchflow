@@ -43,3 +43,17 @@ resource names already recorded in that plan.
 Use the execution name printed by ``run`` with ``bflow experiment watch``.
 Use :doc:`../reference/troubleshooting` if admission or a step takes longer
 than expected.
+
+After the run finishes, copy its retained evidence from the execution namespace
+to a new or empty local directory. Replace ``RUN_NAME`` with the printed name.
+
+.. code-block:: bash
+
+   bflow experiment results RUN_NAME --namespace benchflow -o ./saved
+   bflow bundle validate ./saved
+   bflow report run ./saved
+
+For a matrix, the download writes one bundle per available child and a
+``matrix.json`` index. An incomplete download returns an error and identifies
+the available children and missing evidence in the index. Choose a child
+directory when running ``bundle validate`` or ``report run``.

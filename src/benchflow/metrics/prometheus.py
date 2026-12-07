@@ -11,8 +11,9 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ..cluster import CommandError, require_any_command
+from ..cluster import CommandError, remaining_command_time, require_any_command
 from ..llmd_epp import resolve_llmd_epp_identity
+from ..llmd_layout import router_release_name
 from ..lmcache import METRICS_SCRAPE_INTERVAL_SECONDS, lmcache_spec
 from ..contracts.models import ResolvedRunPlan
 from ..ui import detail, step, success, warning
@@ -163,7 +164,7 @@ def _query_template_values(
 
     if platform == "llm-d":
         modelserver_pod_regex = f"ms-{metrics_release_name}-.*"
-        scheduler_pod_regex = f"gaie-{metrics_release_name}-epp.*"
+        scheduler_pod_regex = f"{router_release_name(metrics_release_name)}-epp.*"
         scheduler_endpoint_regex = "(metrics|http-metrics)"
     elif platform == "rhoai":
         if mode != "isvc":
@@ -367,6 +368,7 @@ def collect_metrics(
             if "lmcache_mp_" in query:
                 query_end_times[name] = cache_end_time
     collection_end_time = max(query_end_times.values())
+    failures: dict[str, str] = {}
     if collection_end_time > end_time:
         detail(
             "LMCache metrics include final scrapes through "
@@ -374,8 +376,22 @@ def collect_metrics(
         )
         wait_seconds = collection_end_time.timestamp() - time.time()
         if wait_seconds > 0:
-            detail(f"Waiting {wait_seconds:.1f}s for final LMCache scrapes")
-            time.sleep(wait_seconds)
+            try:
+                available = remaining_command_time()
+            except CommandError:
+                available = 0
+            if available is not None and wait_seconds >= available:
+                observed = datetime.fromtimestamp(time.time(), timezone.utc)
+                for name, requested in query_end_times.items():
+                    if requested > observed:
+                        query_end_times[name] = observed
+                        failures[name] = (
+                            "Final scrapes fall outside the evidence collection time budget"
+                        )
+                collection_end_time = max(query_end_times.values())
+            else:
+                detail(f"Waiting {wait_seconds:.1f}s for final LMCache scrapes")
+                time.sleep(wait_seconds)
 
     query_metadata: dict[str, str] = {}
     archive_index: dict[str, object] = {
@@ -400,7 +416,7 @@ def collect_metrics(
             key.lstrip("$"): value for key, value in template_values.items()
         },
         "queries": {},
-        "failures": {},
+        "failures": failures,
     }
     detail(
         f"Collecting {len(queries)} metrics quer{'y' if len(queries) == 1 else 'ies'}"
@@ -409,6 +425,11 @@ def collect_metrics(
     for metric_name, query_template in sorted(queries.items()):
         resolved_query = _resolve_query_template(query_template, template_values)
         query_metadata[metric_name] = resolved_query
+        try:
+            client_timeout = remaining_command_time(request_timeout)
+        except CommandError as exc:
+            failures[metric_name] = str(exc)
+            continue
         detail(f"Querying metric {metric_name}")
         params = urllib.parse.urlencode(
             {
@@ -416,7 +437,11 @@ def collect_metrics(
                 "start": int(start_time.timestamp()),
                 "end": int(query_end_times[metric_name].timestamp()),
                 "step": plan.metrics.query_step,
-                "timeout": plan.metrics.query_timeout,
+                "timeout": (
+                    f"{max(1, int(client_timeout * 1000))}ms"
+                    if client_timeout < request_timeout - 15
+                    else plan.metrics.query_timeout
+                ),
             }
         )
         url = f"{plan.metrics.prometheus_url.rstrip('/')}/api/v1/query_range?{params}"
@@ -426,7 +451,7 @@ def collect_metrics(
         )
         try:
             with urllib.request.urlopen(
-                request, timeout=request_timeout, context=ssl_context
+                request, timeout=client_timeout, context=ssl_context
             ) as response:
                 payload = json.load(response)
         except urllib.error.HTTPError as exc:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ..contracts import ResolvedRunPlan
+from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark
 
 
 def _scalar(value) -> str:
@@ -16,15 +16,16 @@ def _scalar(value) -> str:
     )
 
 
-def benchmark_parameters(plan: ResolvedRunPlan, endpoint: str) -> dict[str, str]:
+def benchmark_parameters(plan: BenchmarkSource, endpoint: str) -> dict[str, str]:
     from ..benchmark import runtime
 
     spec = plan.benchmark
-    params = {
-        "target": endpoint,
-        "pp": plan.deployment.runtime.pipeline_parallelism,
-        "runtime_args": " ".join(plan.deployment.runtime.vllm_args),
-    }
+    params = {"target": endpoint}
+    if not isinstance(plan, EndpointBenchmark):
+        params.update(
+            pp=plan.deployment.runtime.pipeline_parallelism,
+            runtime_args=" ".join(plan.deployment.runtime.vllm_args),
+        )
     if spec.tool == "guidellm":
         args = spec.guidellm.args
         profile = runtime.guidellm_profile_mapping(args)
@@ -78,7 +79,7 @@ def benchmark_parameters(plan: ResolvedRunPlan, endpoint: str) -> dict[str, str]
     return {key: _scalar(value) for key, value in params.items() if value is not None}
 
 
-def benchmark_tags(plan: ResolvedRunPlan, root: Path) -> dict[str, str]:
+def benchmark_tags(plan: BenchmarkSource, root: Path) -> dict[str, str]:
     tags = {}
     if plan.benchmark.tool == "agentx":
         path = root / "benchmark" / "profile_export_aiperf.json"

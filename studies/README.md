@@ -1,6 +1,6 @@
 # Study catalogs
 
-The llm-d EPP tracing and KV fallback campaigns keep their named profiles and experiments here. These studies include pinned images, placement and workload settings for the hardware used by each campaign. Review those settings for your target.
+The llm-d EPP tracing and KV fallback campaigns and the RHOAI Qwen 3.6 tracing reproduction keep their named profiles and experiments here. These studies include pinned images, placement and workload settings for the hardware used by each campaign. Review those settings for your target.
 
 From a checkout, include the study catalog with the installed profiles.
 

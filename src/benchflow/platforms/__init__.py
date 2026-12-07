@@ -2,20 +2,52 @@
 
 from abc import ABC, abstractmethod
 from pathlib import Path
+import json
 
 import yaml
 
-from ..cluster import require_any_command
-from ..features.collection import RuntimeDirectories, TorchProfiles
+from ..cluster import require_any_command, run_command
+from ..features.collection import (
+    ArtifactCollector,
+    CollectionContext,
+    LMCacheMetrics,
+    RuntimeDirectories,
+    StorageDiagnostics,
+    TorchProfiles,
+    Traces,
+)
 from ..contracts import ResolvedRunPlan, ValidationError
 from ..renderers.deployment import render_runtime_pvc_manifests
+
+
+def _workload_status(plan, kind, name):
+    result = run_command(
+        [
+            require_any_command("oc", "kubectl"),
+            "get",
+            kind,
+            name,
+            "-n",
+            plan.deployment.namespace,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
+        capture_output=True,
+    )
+    return json.loads(result.stdout) if result.stdout.strip() else {}
 
 
 class Platform(ABC):
     manages_prerequisites = True
     manifest_resources: tuple[str, ...] = ()
     snapshot_resources: tuple[str, ...] = ()
-    collectors = (RuntimeDirectories(),)
+    collectors: tuple[ArtifactCollector, ...] = (
+        RuntimeDirectories(),
+        LMCacheMetrics(),
+        StorageDiagnostics(),
+        Traces(),
+    )
 
     def setup_key(self, plan: ResolvedRunPlan) -> str:
         return f"{plan.deployment.platform}:{plan.deployment.mode}"
@@ -43,10 +75,10 @@ class Platform(ABC):
     def release_aliases(self, plan, kubectl) -> tuple[str, ...]:
         return ()
 
-    def collect(self, plan, kubectl, output, pods):
+    def collect(self, context: CollectionContext):
         evidence = {"profiling_pods": [], "profiling_files": 0, "runtime_artifacts": []}
         for collector in self.collectors:
-            evidence.update(collector.collect(plan, kubectl, output, pods))
+            evidence.update(collector.collect(context))
         return evidence
 
     @abstractmethod
@@ -54,6 +86,13 @@ class Platform(ABC):
 
     @abstractmethod
     def wait_ready(self, plan: ResolvedRunPlan, timeout: int) -> None: ...
+
+    @abstractmethod
+    def is_serving(self, plan: ResolvedRunPlan) -> bool:
+        """Read current serving readiness once. API failures must propagate."""
+
+    def after_create(self, plan: ResolvedRunPlan, resource: dict) -> None:
+        """Wait for a prerequisite before creating further resources."""
 
     def prepare_apply(self, plan: ResolvedRunPlan) -> None:
         from ..lmcache import require_lmcache
@@ -153,6 +192,11 @@ class LlmdPlatform(Platform):
 
         _verify_deployment(plan, timeout)
 
+    def is_serving(self, plan):
+        from ..deploy.llmd import readiness
+
+        return readiness(plan, require_any_command("oc", "kubectl")).ready
+
     def prepare_delete(self, plan):
         from ..cleanup.llmd import (
             _delete_runtime_host_path_contents,
@@ -180,7 +224,7 @@ class RhoaiPlatform(Platform):
         "inferenceservices",
         "llminferenceservices",
     )
-    collectors = (RuntimeDirectories(), TorchProfiles())
+    collectors = (*Platform.collectors, TorchProfiles())
 
     def extra_manifest_scopes(self, plan):
         from ..rhoai_gateway import RHOAI_GATEWAY_NAMESPACE
@@ -252,6 +296,39 @@ class RhoaiPlatform(Platform):
 
         _verify_deployment(plan, timeout)
 
+    def after_create(self, plan, resource):
+        from ..rhoai_gateway import wait_for_rhoai_gateway_ready
+        from ..rhoai_mooncake import mooncake_master_name
+
+        kind, meta = resource["kind"], resource["metadata"]
+        if kind == "Gateway":
+            wait_for_rhoai_gateway_ready(
+                require_any_command("oc", "kubectl"),
+                namespace=meta["namespace"],
+                name=meta["name"],
+                timeout_seconds=900,
+            )
+        elif kind == "Deployment" and meta["name"] == mooncake_master_name(plan):
+            run_command(
+                [
+                    require_any_command("oc", "kubectl"),
+                    "rollout",
+                    "status",
+                    f"deployment/{meta['name']}",
+                    "-n",
+                    meta["namespace"],
+                    "--timeout=900s",
+                ]
+            )
+
+    def is_serving(self, plan):
+        from ..deploy.rhoai import _deployment_kind, _status_snapshot
+
+        ready, url, _ = _status_snapshot(
+            _workload_status(plan, _deployment_kind(plan), plan.deployment.release_name)
+        )
+        return ready and bool(url)
+
     def prepare_delete(self, plan):
         from ..cleanup.rhoai import (
             _clean_mooncake_nvme_store,
@@ -274,6 +351,19 @@ class VllmPlatform(Platform):
         from ..renderers.deployment import render_vllm_manifests
 
         return [*render_runtime_pvc_manifests(plan), *render_vllm_manifests(plan)]
+
+    def is_serving(self, plan):
+        from ..renderers.deployment import vllm_deployment_name, vllm_workload_kind
+
+        obj = _workload_status(
+            plan, vllm_workload_kind(plan), vllm_deployment_name(plan)
+        )
+        if not obj or obj["metadata"].get("deletionTimestamp"):
+            return False
+        replicas = obj.get("spec", {}).get("replicas", 1)
+        return (
+            replicas > 0 and obj.get("status", {}).get("readyReplicas", 0) >= replicas
+        )
 
     def wait_ready(self, plan, timeout):
         from ..deploy.vllm import _verify_workload

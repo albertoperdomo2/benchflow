@@ -17,6 +17,7 @@ from ..orchestration import (
     summarize_execution,
 )
 from ..orchestration.rerun import render_rerun
+from ..orchestration.results import fetch_execution_results
 from ..ui import detail
 from .inputs import experiment_options
 from .shared import dump, dump_yaml, format_experiment_list
@@ -164,11 +165,34 @@ def experiment_run(benchflow_image, follow, output, **selection):
 )
 @click.option("--follow", is_flag=True)
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path))
-def experiment_rerun(identifier, namespace, status, follow, output):
+@click.option(
+    "--benchflow-image",
+    envvar="BENCHFLOW_IMAGE",
+    help="Override the image recorded by the original execution.",
+)
+def experiment_rerun(identifier, namespace, status, follow, output, benchflow_image):
     """Submit a new execution from the recorded plans of a completed run."""
     namespace = namespace or get_current_namespace()
     return _submit(
-        render_rerun(namespace, identifier, status), namespace, follow, output
+        render_rerun(namespace, identifier, status, benchflow_image=benchflow_image),
+        namespace,
+        follow,
+        output,
+    )
+
+
+@experiment_group.command("results")
+@click.argument("identifier")
+@click.option("--namespace")
+@click.option(
+    "--output", "-o", required=True, type=click.Path(file_okay=False, path_type=Path)
+)
+def experiment_results(identifier, namespace, output):
+    """Download locally the evidence retained on an execution's results claim."""
+    click.echo(
+        fetch_execution_results(
+            namespace or get_current_namespace(), identifier, output
+        )
     )
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..benchmark.load_axis import (
+from ..benchmarks.load_axis import (
     BENCHMARK_INDEX_KEY,
     benchmark_axis_label,
     benchmark_load_sort_key,

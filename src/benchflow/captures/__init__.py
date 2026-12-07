@@ -107,9 +107,11 @@ def enabled_captures(plan: ResolvedRunPlan) -> tuple[CaptureProvider, ...]:
 
 
 class Captures:
-    def __init__(self, plan: ResolvedRunPlan, output: Path):
-        self.sessions = tuple(
-            provider.open(plan, output) for provider in enabled_captures(plan)
+    def __init__(self, plan: ResolvedRunPlan | None, output: Path):
+        self.sessions = (
+            tuple(provider.open(plan, output) for provider in enabled_captures(plan))
+            if plan is not None
+            else ()
         )
 
     @property

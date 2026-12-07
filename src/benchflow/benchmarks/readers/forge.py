@@ -115,6 +115,7 @@ def _validate_forge_runs(
 
 def _local_test_directories(run_root: Path) -> list[Path]:
     for root in (
+        *([run_root] if run_root.name == "01__test" else []),
         run_root / "01__test",
         run_root / "artifacts/01__test",
         run_root / "benchmark/01__test",
@@ -132,26 +133,17 @@ def _local_test_directories(run_root: Path) -> list[Path]:
     return []
 
 
-def _local_run_roots(local_runs_dirs: list[Path]) -> list[Path]:
-    run_roots: list[Path] = []
-    for source_dir in local_runs_dirs:
-        source_dir = source_dir.resolve()
-        if not source_dir.is_dir():
-            raise ValidationError(
-                f"local Forge runs directory does not exist: {source_dir}"
-            )
-        if _local_test_directories(source_dir):
-            run_roots.append(source_dir)
-            continue
-        children = sorted(path for path in source_dir.iterdir() if path.is_dir())
-        discovered = [path for path in children if _local_test_directories(path)]
-        if not discovered:
-            raise ValidationError(
-                f"local Forge runs directory {source_dir} does not contain run "
-                "artifact directories with 01__test"
-            )
-        run_roots.extend(discovered)
-    return run_roots
+def forge_run_roots(source: Path) -> list[Path]:
+    """Accept an individual Forge run, or its parent containing several versions."""
+    if not source.is_dir():
+        return []
+    if _local_test_directories(source):
+        return [source]
+    return [
+        child
+        for child in sorted(source.iterdir())
+        if child.is_dir() and _local_test_directories(child)
+    ]
 
 
 def _local_file(test_root: Path, candidates: tuple[str, ...], label: str) -> Path:
@@ -166,12 +158,14 @@ def _local_file(test_root: Path, candidates: tuple[str, ...], label: str) -> Pat
     )
 
 
-def _local_accelerator(test_root: Path) -> str:
+def _local_accelerator(test_root: Path) -> str | None:
     candidates = sorted(
         path
         for path in test_root.rglob("namespace.pods.status*")
         if "__capture_llmisvc_state" in str(path)
     )
+    if not candidates:
+        return None
     if len(candidates) != 1:
         raise ValidationError(
             f"local Forge test {test_root.name} must contain exactly one captured "
@@ -184,6 +178,8 @@ def _local_accelerator(test_root: Path) -> str:
         flags=re.IGNORECASE,
     )
     accelerators = {match.upper() for match in accelerator_matches}
+    if not accelerators:
+        return None
     if len(accelerators) != 1:
         rendered = ", ".join(sorted(accelerators)) or "none"
         raise ValidationError(
@@ -239,16 +235,19 @@ def fetch_local_runs(
     *,
     forge_workload: str | None = None,
     cache: Path,
+    version_label: str | None = None,
+    tags: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Expand downloaded Forge MLflow artifact trees into report inputs.
 
-    A local run directory is named after its base version because MLflow run
-    parameters are not part of the artifact tree. Its child test directories
-    retain the Forge deployment-profile suffix when composing report versions.
+    A manifest can supply its version label. For a bare artifact tree the
+    directory name supplies the version. Each test retains its deployment suffix.
     """
     runs_data: list[dict[str, Any]] = []
-    for run_root in _local_run_roots(local_runs_dirs):
-        base_version = run_root.name
+    for run_root in (
+        root for source in local_runs_dirs for root in forge_run_roots(source)
+    ):
+        base_version = version_label or run_root.name
         test_roots = _local_test_directories(run_root)
         logger.info(
             "Expanding local Forge artifacts %s into %d test result(s)",
@@ -330,12 +329,8 @@ def fetch_local_runs(
                     "params": {
                         "model": model,
                         "accelerator": _local_accelerator(test_root),
-                        "tp": str(
-                            _as_int(deployment_values.get("tensor_parallelism")) or 1
-                        ),
-                        "replicas": str(
-                            _as_int(deployment_values.get("replicas")) or 1
-                        ),
+                        "tp": _as_int(deployment_values.get("tensor_parallelism")),
+                        "replicas": _as_int(deployment_values.get("replicas")),
                         **workload_data_profile,
                     },
                     "tags": {
@@ -345,7 +340,7 @@ def fetch_local_runs(
                     },
                     "artifact_uri": run_root.as_uri(),
                     "composed_version": _compose_version(
-                        {"version": base_version}, {}, model, deployment_profile
+                        {"version": base_version}, tags or {}, model, deployment_profile
                     ),
                     "artifact_path": str(combined_path),
                     "workload_data_profile": workload_data_profile,
@@ -370,7 +365,7 @@ class ForgeResultReader(GuideLLMReader):
     def bundle_name(self, path: Path) -> str:
         return path.name
 
-    def samples(self, path: Path, timestamp: int):
+    def samples(self, path: Path, timestamp: int, *, partial: bool = False):
         from .base import MetricSample
 
         test = next(
@@ -379,7 +374,7 @@ class ForgeResultReader(GuideLLMReader):
         )
         if test is None:
             raise ValidationError(f"Missing Forge test identity for {path}")
-        for sample in super().samples(path, timestamp):
+        for sample in super().samples(path, timestamp, partial=partial):
             yield MetricSample(
                 f"forge/{test}/{sample.key}",
                 sample.value,

@@ -49,7 +49,7 @@ unauthenticated MP transport; use a cluster network that enforces NetworkPolicy.
 ## Images and processes
 
 Supply a compatible vLLM+LMCache image through the deployment profile's
-`runtime.image` or the existing `--runtime-image` option. Use an existing image
+`runtime.image` or `--set overrides.images.runtime=IMAGE`. Use an existing image
 or prepare one with the explicit local utility below. There is no default
 serving image and no LMCache image build or validation workflow in CI.
 
@@ -142,7 +142,7 @@ calling Podman, authenticating, building, or pushing. The real operation:
    successful push. A failed push is reported as an error.
 
 Use the record's `image` value (`quay.io/...@sha256:...`) as `runtime.image` or
-`--runtime-image`. Both serving and cache pods then use that same image. Registry
+`--set overrides.images.runtime=IMAGE`. Both serving and cache pods then use that same image. Registry
 credentials for a private image must be available through the deployment
 profile's image pull secrets. Build-time checks cannot prove GPU KV readback;
 run the cluster smoke experiment below to qualify GPU cache transfers.

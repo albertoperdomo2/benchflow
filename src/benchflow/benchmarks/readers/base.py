@@ -57,5 +57,7 @@ class ResultReader(ABC):
         """Read a native result file, raising ValidationError for an invalid payload."""
 
     @abstractmethod
-    def samples(self, path: Path, timestamp: int) -> Iterator[MetricSample]:
+    def samples(
+        self, path: Path, timestamp: int, *, partial: bool = False
+    ) -> Iterator[MetricSample]:
         """Yield recorded metric names, values and load steps."""

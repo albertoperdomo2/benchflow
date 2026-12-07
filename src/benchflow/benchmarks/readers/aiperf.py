@@ -66,6 +66,8 @@ class AIPerfReader(ResultReader):
             raise ValidationError(f"No AIPerf summary metrics found in {path}")
         return payload
 
-    def samples(self, path: Path, timestamp: int) -> Iterator[MetricSample]:
+    def samples(
+        self, path: Path, timestamp: int, *, partial: bool = False
+    ) -> Iterator[MetricSample]:
         for key, value in aiperf_summary_metrics(self.read(path)).items():
             yield MetricSample(key, value, 0, timestamp)

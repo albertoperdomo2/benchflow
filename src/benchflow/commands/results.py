@@ -10,6 +10,7 @@ from pathlib import Path
 import click
 
 from .inputs import profile_option
+from ..benchmarks.registry import TOOLS
 from ..bundle import import_results, load_bundle
 
 
@@ -27,7 +28,7 @@ def bundle_group() -> None:
 @click.argument("raw_output", type=click.Path(exists=True, path_type=Path))
 @click.option(
     "--tool",
-    type=click.Choice(["guidellm", "aiperf", "agentx", "inference-perf", "forge"]),
+    type=click.Choice(tuple(TOOLS)),
     required=True,
 )
 @click.option(
@@ -40,7 +41,7 @@ def bundle_group() -> None:
 @click.option("--model", help="Model name recorded for this benchmark.")
 @click.option("--version-label", help="Label used when comparing runs.")
 @click.option("--accelerator", help="Accelerator model used for the run.")
-@click.option("--gpu-count", type=click.IntRange(min=1))
+@click.option("--gpu-count", type=click.IntRange(min=0))
 @click.option("--replicas", type=click.IntRange(min=1))
 @click.option(
     "--tp", type=click.IntRange(min=1), help="Tensor parallelism per replica."
@@ -95,18 +96,28 @@ def report_group() -> None:
     help="Defaults to reports/run.html in the bundle.",
 )
 @click.option("--title", help="Title for the report.")
-def report_run_command(bundle: Path, output: Path | None, title: str | None) -> None:
+@click.option(
+    "--figures",
+    "figures_dir",
+    type=_DIR_OUTPUT,
+    help="Also export native GuideLLM figures as SVG, PNG and PDF in this directory.",
+)
+def report_run_command(
+    bundle: Path, output: Path | None, title: str | None, figures_dir: Path | None
+) -> None:
     """Plot one benchmark and its available diagnostics."""
     from ..reporting.post_run import generate_post_run_reports
 
     reports = generate_post_run_reports(
-        artifacts_dir=bundle, output=output, title=title
+        artifacts_dir=bundle, output=output, title=title, figures_dir=figures_dir
     )
     for result in (reports.benchmark, reports.tracing):
         if result is not None:
             click.echo(result)
     if reports.errors:
         raise click.ClickException("\n".join(reports.errors))
+    if figures_dir is not None:
+        click.echo(figures_dir / "figures.pdf")
 
 
 @report_group.command("compare")
@@ -115,13 +126,42 @@ def report_run_command(bundle: Path, output: Path | None, title: str | None) -> 
     "-o", "--output", type=_FILE_OUTPUT, required=True, help="Output HTML file."
 )
 @click.option("--forge-workload", help="Workload label for a Forge comparison.")
+@click.option(
+    "--additional-csv",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Historical GuideLLM or Forge dashboard CSV. Repeat for multiple files.",
+)
+@click.option(
+    "--baseline",
+    help="Run label, directory or historical CSV version to use as the baseline.",
+)
+@click.option(
+    "--profile", help="Report-metrics profile whose panels appear in the comparison."
+)
+@profile_option
 def report_compare_command(
-    bundles: tuple[Path, ...], output: Path, forge_workload: str | None
+    bundles: tuple[Path, ...],
+    output: Path,
+    forge_workload: str | None,
+    baseline: str | None,
+    profile: str | None,
+    profiles_dir: Path | None,
+    additional_csv: tuple[Path, ...],
 ) -> None:
     """Compare local runs from the same benchmark tool."""
     from ..reporting.comparison import report_compare
 
-    click.echo(report_compare(bundles, output, forge_workload=forge_workload))
+    click.echo(
+        report_compare(
+            bundles,
+            output,
+            forge_workload=forge_workload,
+            baseline=baseline,
+            profile=_metrics_profile(profile, profiles_dir),
+            additional_csv=additional_csv,
+        )
+    )
 
 
 @report_group.command("metrics")
@@ -143,14 +183,17 @@ def report_metrics_command(
     """Plot collected Prometheus metrics from one or more local bundles."""
     from ..reporting.metrics import report_metrics
 
+    click.echo(
+        report_metrics(bundles, output, profile=_metrics_profile(profile, profiles_dir))
+    )
+
+
+def _metrics_profile(profile, profiles_dir):
     from ..config.profiles import named_document
 
-    selection = (
-        named_document(profile, "report-metrics", profiles_dir).data["spec"]
-        if profile
-        else None
-    )
-    click.echo(report_metrics(bundles, output, profile=selection))
+    if profile:
+        return named_document(profile, "report-metrics", profiles_dir).data["spec"]
+    return None
 
 
 def _tracking_option(command):

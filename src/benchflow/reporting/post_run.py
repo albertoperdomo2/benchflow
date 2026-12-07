@@ -18,13 +18,20 @@ class PostRunReports:
 
 
 def generate_post_run_reports(
-    *, artifacts_dir: Path, output: Path | None = None, title: str | None = None
+    *,
+    artifacts_dir: Path,
+    output: Path | None = None,
+    title: str | None = None,
+    figures_dir: Path | None = None,
 ) -> PostRunReports:
     errors = []
     benchmark = tracing = None
     try:
         benchmark = report_run(
-            artifacts_dir, output or artifacts_dir / "reports/run.html", title=title
+            artifacts_dir,
+            output or artifacts_dir / "reports/run.html",
+            title=title,
+            **({"figures_dir": figures_dir} if figures_dir is not None else {}),
         )
     except Exception as exc:
         errors.append(str(exc))

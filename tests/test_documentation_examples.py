@@ -94,7 +94,6 @@ def test_existing_endpoint_quickstart_uses_the_local_runner(tmp_path, monkeypatc
     monkeypatch.delenv("BENCHFLOW_TARGET_JOB", raising=False)
     source = "guides/lifecycle.rst"
     heading = "Benchmark an existing endpoint"
-    Path("external.yaml").write_text(_block(source, "yaml", section=heading))
     invoked = []
 
     def native_guidellm(*, target, model, output_dir, on_measurement_start, **_):
@@ -112,15 +111,11 @@ def test_existing_endpoint_quickstart_uses_the_local_runner(tmp_path, monkeypatc
         side_effect=AssertionError("External smoke selected a target Job"),
     ):
         _run_cli_block(_block(source, "bash", section=heading))
-    plan = json.loads(Path("external-plan.json").read_text())
-    assert plan["deployment"]["target"]["discovery"] == "static"
-    assert plan["stages"] == {
-        "download": False,
-        "deploy": False,
-        "benchmark": True,
-        "collect": False,
-        "cleanup": False,
-    }
+    record = json.loads(
+        Path("external-run/metadata/endpoint-benchmark.json").read_text()
+    )
+    assert record["kind"] == "EndpointBenchmark"
+    assert not Path("external-run/metadata/run-plan.json").exists()
     assert invoked == [("http://127.0.0.1:8000", "Qwen/Qwen3-0.6B")]
     assert Path("external-run/reports/run.html").stat().st_size > 1000
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import shlex
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,13 +11,13 @@ from .benchmark.common import resolved_accelerator
 from .cluster import CommandError, require_any_command, run_command, run_json_command
 from .platforms import platform_for
 from .lmcache import LABELS as LMCACHE_LABELS, lmcache_spec
-from .contracts.models import ResolvedRunPlan, RuntimeArtifactDirectorySpec
-from .storage_offloading import storage_offloading_config
-from .tracing import collect_traces
+from .contracts.models import ResolvedRunPlan
+from .features.collection import CollectionContext
+from .kube.evidence import pod_container_names, write_command_snapshot
+from .gpu_resources import gpu_count_per_pod
+from .runtime_images import is_inference_sim_image
 from .ui import detail, step, success
 
-RHOAI_PROFILER_OUTPUT_DIR = "/tmp/benchflow-profiler"
-ROOK_CEPH_NAMESPACE = "rook-ceph"
 _SENSITIVE_ARGUMENT_RE = re.compile(
     r"(?i)(?:secret|password|passwd|credential|api[-_]?key|authorization|"
     r"(?:^|[-_])token(?:$|[-_=]))"
@@ -214,34 +213,6 @@ def _write_redacted_pods_snapshot(
     return True
 
 
-def _parse_timestamp(value: str) -> datetime | None:
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(
-            timezone.utc
-        )
-    except (TypeError, ValueError):
-        return None
-
-
-def _uses_cephfs_runtime(plan: ResolvedRunPlan) -> bool:
-    return any(
-        "cephfs" in str(pvc_mount.storage_class_name or "").lower()
-        for pvc_mount in plan.deployment.runtime.pvc_mounts
-    )
-
-
-def _filter_timestamped_logs(logs: str, end_time: datetime) -> str:
-    lines: list[str] = []
-    include_line = True
-    for line in logs.splitlines(keepends=True):
-        timestamp = _parse_timestamp(line.split(maxsplit=1)[0])
-        if timestamp is not None:
-            include_line = timestamp <= end_time
-        if include_line:
-            lines.append(line)
-    return "".join(lines)
-
-
 def _release_token_matches(candidate: str, release_name: str) -> bool:
     if candidate == release_name:
         return True
@@ -338,7 +309,7 @@ def _collect_pod_logs(
             _redact_describe_output(describe_result.stdout), encoding="utf-8"
         )
 
-    containers = _pod_container_names(payload)
+    containers = pod_container_names(payload)
     has_logs = False
     for container in containers:
         log_file = log_dir / f"{pod_name}_{container}.log"
@@ -375,20 +346,9 @@ def _collect_pod_logs(
     return has_logs
 
 
-def _pod_container_names(pod: dict) -> list[str]:
-    containers = pod.get("spec", {}).get("containers", [])
-    if not isinstance(containers, list):
-        return []
-    return [
-        str(entry.get("name") or "")
-        for entry in containers
-        if isinstance(entry, dict) and entry.get("name")
-    ]
-
-
 def _model_runtime_container_name(pod: dict) -> str:
     """Resolve BenchFlow's model runtime container without a profile knob."""
-    container_names = _pod_container_names(pod)
+    container_names = pod_container_names(pod)
     for preferred_name in ("main", "vllm"):
         if preferred_name in container_names:
             return preferred_name
@@ -412,22 +372,6 @@ def _ensure_artifact_layout(artifacts_dir: Path) -> None:
         "runtime-artifacts",
     ):
         (artifacts_dir / relative).mkdir(parents=True, exist_ok=True)
-
-
-def _write_command_snapshot(
-    kubectl_cmd: str,
-    output_dir: Path,
-    name: str,
-    command: list[str],
-) -> bool:
-    result = run_command([kubectl_cmd, *command], capture_output=True, check=False)
-    output = result.stdout or result.stderr or ""
-    if not output.strip():
-        return False
-    suffix = "txt" if result.returncode == 0 else "error.txt"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / f"{name}.{suffix}").write_text(output, encoding="utf-8")
-    return result.returncode == 0
 
 
 def _collect_platform_state(
@@ -468,7 +412,7 @@ def _collect_platform_state(
             ],
         ),
     ):
-        if _write_command_snapshot(kubectl_cmd, state_dir, name, command):
+        if write_command_snapshot(kubectl_cmd, state_dir, name, command):
             snapshot_count += 1
 
     if _write_redacted_pods_snapshot(
@@ -481,362 +425,6 @@ def _collect_platform_state(
         snapshot_count += 1
 
     return snapshot_count
-
-
-def _collect_cephfs_pod_logs(
-    kubectl_cmd: str,
-    pod: dict[str, object],
-    log_dir: Path,
-    *,
-    benchmark_start_time: str,
-    benchmark_end_time: datetime,
-) -> tuple[int, list[str]]:
-    metadata = pod.get("metadata") or {}
-    if not isinstance(metadata, dict):
-        return 0, []
-    pod_name = str(metadata.get("name") or "")
-    if not pod_name:
-        return 0, []
-
-    collected = 0
-    failures: list[str] = []
-    for container in _pod_container_names(pod):
-        result = run_command(
-            [
-                kubectl_cmd,
-                "logs",
-                pod_name,
-                "-c",
-                container,
-                "-n",
-                ROOK_CEPH_NAMESPACE,
-                "--since-time",
-                benchmark_start_time,
-                "--timestamps=true",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        output = result.stdout or result.stderr or ""
-        if result.returncode != 0:
-            failures.append(
-                f"{pod_name}/{container}: {output.strip() or 'log request failed'}"
-            )
-            continue
-        output = _filter_timestamped_logs(output, benchmark_end_time)
-        if not output.strip():
-            continue
-        log_dir.mkdir(parents=True, exist_ok=True)
-        (log_dir / f"{pod_name}_{container}.log").write_text(
-            output,
-            encoding="utf-8",
-        )
-        collected += 1
-    return collected, failures
-
-
-def _collect_cephfs_diagnostics(
-    kubectl_cmd: str,
-    plan: ResolvedRunPlan,
-    artifacts_dir: Path,
-    *,
-    benchmark_start_time: str,
-    benchmark_end_time: str,
-    workload_nodes: set[str],
-) -> dict[str, object]:
-    start_time = _parse_timestamp(benchmark_start_time)
-    end_time = _parse_timestamp(benchmark_end_time)
-    result: dict[str, object] = {
-        "enabled": _uses_cephfs_runtime(plan),
-        "namespace": ROOK_CEPH_NAMESPACE,
-        "benchmark_start_time": benchmark_start_time,
-        "benchmark_end_time": benchmark_end_time,
-        "workload_nodes": sorted(workload_nodes),
-        "log_files": 0,
-        "state_files": 0,
-        "failures": [],
-    }
-    if not result["enabled"]:
-        return result
-    if start_time is None or end_time is None or end_time < start_time:
-        result["failures"] = [
-            "CephFS diagnostics require valid benchmark start and end timestamps"
-        ]
-        return result
-
-    state_dir = artifacts_dir / "platform-state" / "cephfs"
-    state_files = 0
-    for name, command in (
-        (
-            "cephclusters",
-            [
-                "get",
-                "cephclusters.ceph.rook.io",
-                "-n",
-                ROOK_CEPH_NAMESPACE,
-                "-o",
-                "yaml",
-            ],
-        ),
-        (
-            "cephfilesystems",
-            [
-                "get",
-                "cephfilesystems.ceph.rook.io",
-                "-n",
-                ROOK_CEPH_NAMESPACE,
-                "-o",
-                "yaml",
-            ],
-        ),
-        (
-            "events",
-            ["get", "events", "-n", ROOK_CEPH_NAMESPACE, "--sort-by=.lastTimestamp"],
-        ),
-    ):
-        if _write_command_snapshot(kubectl_cmd, state_dir, name, command):
-            state_files += 1
-    result["state_files"] = state_files
-
-    pods_result = run_command(
-        [kubectl_cmd, "get", "pods", "-n", ROOK_CEPH_NAMESPACE, "-o", "json"],
-        capture_output=True,
-        check=False,
-    )
-    if pods_result.returncode != 0 or not pods_result.stdout.strip():
-        result["failures"] = [
-            str(
-                pods_result.stderr
-                or pods_result.stdout
-                or "unable to list Rook Ceph pods"
-            ).strip()
-        ]
-        return result
-    try:
-        pods = json.loads(pods_result.stdout).get("items") or []
-    except json.JSONDecodeError:
-        result["failures"] = ["Rook Ceph pod list was not valid JSON"]
-        return result
-
-    selected: dict[str, list[dict[str, object]]] = {"mds": [], "osd": [], "csi": []}
-    for pod in pods:
-        if not isinstance(pod, dict):
-            continue
-        metadata = pod.get("metadata") or {}
-        spec = pod.get("spec") or {}
-        if not isinstance(metadata, dict) or not isinstance(spec, dict):
-            continue
-        name = str(metadata.get("name") or "")
-        node_name = str(spec.get("nodeName") or "")
-        if name.startswith("rook-ceph-mds-"):
-            selected["mds"].append(pod)
-        elif name.startswith("rook-ceph-osd-") and "-prepare-" not in name:
-            selected["osd"].append(pod)
-        elif (
-            name.startswith("rook-ceph.cephfs.csi.ceph.com-nodeplugin-")
-            and node_name in workload_nodes
-        ):
-            selected["csi"].append(pod)
-
-    failures: list[str] = []
-    log_files = 0
-    for component, component_pods in selected.items():
-        for pod in component_pods:
-            collected, pod_failures = _collect_cephfs_pod_logs(
-                kubectl_cmd,
-                pod,
-                artifacts_dir / "logs" / "cephfs" / component,
-                benchmark_start_time=benchmark_start_time,
-                benchmark_end_time=end_time,
-            )
-            log_files += collected
-            failures.extend(pod_failures)
-    result["log_files"] = log_files
-    result["failures"] = failures
-    result["pods"] = {
-        component: sorted(
-            str((pod.get("metadata") or {}).get("name") or "") for pod in component_pods
-        )
-        for component, component_pods in selected.items()
-    }
-    diagnostics_path = artifacts_dir / "logs" / "cephfs" / "diagnostics.json"
-    diagnostics_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    detail(
-        f"Collected {log_files} CephFS diagnostic log file(s) from "
-        f"{len(selected['mds'])} MDS, {len(selected['osd'])} OSD, and "
-        f"{len(selected['csi'])} CSI pod(s)"
-    )
-    return result
-
-
-def _collect_storage_offloading_dir_size(
-    kubectl_cmd: str,
-    namespace: str,
-    pod_name: str,
-    container_name: str,
-    artifacts_dir: Path,
-    mount_path: str,
-) -> bool:
-    try:
-        payload = run_json_command(
-            [kubectl_cmd, "get", "pod", pod_name, "-n", namespace, "-o", "json"]
-        )
-    except CommandError:
-        return False
-
-    containers = _pod_container_names(payload)
-    if not containers:
-        return False
-
-    quoted_path = shlex.quote(mount_path)
-    script = (
-        "set -u; "
-        f"target={quoted_path}; "
-        'echo "path=${target}"; '
-        'if [ ! -d "${target}" ]; then echo "status=missing"; exit 0; fi; '
-        'echo "status=present"; '
-        'du -sh "${target}" 2>/dev/null || true; '
-        'du -sb "${target}" 2>/dev/null || true; '
-        'find "${target}" -mindepth 1 -maxdepth 2 '
-        "-exec du -sh {} + 2>/dev/null | sort -h | tail -50 || true"
-    )
-    container = containers[0]
-    result = run_command(
-        [
-            kubectl_cmd,
-            "exec",
-            pod_name,
-            "-c",
-            container,
-            "-n",
-            namespace,
-            "--",
-            "sh",
-            "-lc",
-            script,
-        ],
-        capture_output=True,
-        check=False,
-    )
-
-    output = result.stdout or result.stderr or ""
-    if not output.strip():
-        return False
-
-    log_dir = artifacts_dir / "logs" / "storage-offloading"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    suffix = "log" if result.returncode == 0 else "error.log"
-    (log_dir / f"{pod_name}_{container}_dir-size.{suffix}").write_text(
-        output,
-        encoding="utf-8",
-    )
-    return result.returncode == 0
-
-
-def _collect_profiling_artifacts(
-    kubectl_cmd: str,
-    namespace: str,
-    pod_name: str,
-    artifacts_dir: Path,
-) -> int:
-    probe = run_command(
-        [
-            kubectl_cmd,
-            "exec",
-            pod_name,
-            "-c",
-            "main",
-            "-n",
-            namespace,
-            "--",
-            "sh",
-            "-lc",
-            (
-                f"test -d {RHOAI_PROFILER_OUTPUT_DIR} && "
-                f"find {RHOAI_PROFILER_OUTPUT_DIR} -maxdepth 1 -type f | head -n 1"
-            ),
-        ],
-        capture_output=True,
-        check=False,
-    )
-    if probe.returncode != 0 or not probe.stdout.strip():
-        return 0
-
-    target_dir = artifacts_dir / "profiling" / pod_name
-    target_dir.mkdir(parents=True, exist_ok=True)
-    copy_result = run_command(
-        [
-            kubectl_cmd,
-            "cp",
-            "-c",
-            "main",
-            "-n",
-            namespace,
-            f"{pod_name}:{RHOAI_PROFILER_OUTPUT_DIR}/.",
-            str(target_dir),
-        ],
-        capture_output=True,
-        check=False,
-    )
-    if copy_result.returncode != 0:
-        detail(f"Failed to copy profiling artifacts from pod {pod_name}")
-        return 0
-    return sum(1 for path in target_dir.rglob("*") if path.is_file())
-
-
-def _collect_runtime_artifact_directory(
-    kubectl_cmd: str,
-    namespace: str,
-    pod_name: str,
-    container_name: str,
-    artifacts_dir: Path,
-    source: RuntimeArtifactDirectorySpec,
-) -> int:
-    """Copy one profile-declared directory from a model runtime pod."""
-    source_path = shlex.quote(source.path)
-    probe = run_command(
-        [
-            kubectl_cmd,
-            "exec",
-            pod_name,
-            "-c",
-            container_name,
-            "-n",
-            namespace,
-            "--",
-            "sh",
-            "-lc",
-            (f"test -d {source_path} && find {source_path} -type f -print -quit"),
-        ],
-        capture_output=True,
-        check=False,
-    )
-    if probe.returncode != 0 or not probe.stdout.strip():
-        return 0
-
-    target_dir = artifacts_dir / "runtime-artifacts" / source.name / pod_name
-    target_dir.mkdir(parents=True, exist_ok=True)
-    copy_result = run_command(
-        [
-            kubectl_cmd,
-            "cp",
-            "-c",
-            container_name,
-            "-n",
-            namespace,
-            f"{pod_name}:{source.path}/.",
-            str(target_dir),
-        ],
-        capture_output=True,
-        check=False,
-    )
-    if copy_result.returncode != 0:
-        detail(
-            f"Failed to copy runtime artifact directory {source.name!r} "
-            f"from pod {pod_name}"
-        )
-        return 0
-    return sum(1 for path in target_dir.rglob("*") if path.is_file())
 
 
 def collect_execution_logs(
@@ -938,9 +526,7 @@ def collect_artifacts(
     model_pod_names: list[str] = []
     model_pod_containers: dict[str, str] = {}
     model_pod_nodes: set[str] = set()
-    storage_offloading_log_count = 0
-    cephfs_diagnostics: dict[str, object] = {"enabled": False}
-    storage_offloading = storage_offloading_config(plan)
+    cache_pods: list[tuple[str, str]] = []
     if include_workload:
         items = [
             (namespace, item)
@@ -1004,66 +590,22 @@ def collect_artifacts(
                 else:
                     infra_count += 1
             if matches_lmcache(metadata):
-                metrics = run_command(
-                    [
-                        kubectl_cmd,
-                        "exec",
-                        "-n",
-                        pod_namespace,
-                        pod_name,
-                        "-c",
-                        "lmcache-server",
-                        "--",
-                        "python3",
-                        "-c",
-                        "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/metrics', timeout=15).read().decode())",
-                    ],
-                    capture_output=True,
-                    check=False,
-                )
-                if metrics.returncode == 0:
-                    metrics_dir = artifacts_dir / "metrics" / "lmcache"
-                    metrics_dir.mkdir(parents=True, exist_ok=True)
-                    (metrics_dir / f"{pod_name}.prom").write_text(
-                        metrics.stdout, encoding="utf-8"
-                    )
-            if (
-                pod_type == "model"
-                and storage_offloading
-                and _collect_storage_offloading_dir_size(
-                    kubectl_cmd,
-                    pod_namespace,
-                    pod_name,
-                    artifacts_dir,
-                    str(storage_offloading["directory_path"]),
-                )
-            ):
-                storage_offloading_log_count += 1
-        detail(
-            f"Collected workload logs from {model_count} model pod(s), "
-            f"{gaie_count} gaie pod(s), and {infra_count} infra pod(s)"
-        )
-        if storage_offloading:
-            detail(
-                "Collected storage offloading directory size logs from "
-                f"{storage_offloading_log_count} model pod(s)"
-            )
-        cephfs_diagnostics = _collect_cephfs_diagnostics(
-            kubectl_cmd,
-            plan,
-            artifacts_dir,
-            benchmark_start_time=benchmark_start_time,
-            benchmark_end_time=benchmark_end_time,
-            workload_nodes=model_pod_nodes,
-        )
+                cache_pods.append((pod_namespace, pod_name))
 
     platform_evidence = adapter.collect(
-        plan,
-        kubectl_cmd,
-        artifacts_dir,
-        {pod: model_pod_containers.get(pod, "") for pod in model_pod_names}
-        if include_workload
-        else {},
+        CollectionContext(
+            plan=plan,
+            kubectl=kubectl_cmd,
+            output=artifacts_dir,
+            model_pods={
+                pod: model_pod_containers.get(pod, "") for pod in model_pod_names
+            },
+            workload_nodes=model_pod_nodes,
+            cache_pods=cache_pods,
+            start=benchmark_start_time,
+            end=benchmark_end_time,
+            include_workload=include_workload,
+        )
     )
 
     manifest_root = artifacts_dir / "manifests"
@@ -1158,13 +700,13 @@ def collect_artifacts(
         else {}
     )
 
-    trace_summary = collect_traces(
-        plan,
-        artifacts_dir=artifacts_dir,
-        benchmark_start_time=benchmark_start_time,
-        benchmark_end_time=benchmark_end_time,
-    )
-
+    gpu_count = None
+    if is_inference_sim_image(plan.deployment.runtime.image):
+        gpu_count = 0
+    elif model_pod_names:
+        gpu_count = (
+            gpu_count_per_pod(plan.deployment) * plan.deployment.runtime.replicas
+        )
     metadata = {
         "namespace": namespace,
         "release": plan.deployment.release_name,
@@ -1177,6 +719,8 @@ def collect_artifacts(
         "runtime_args": " ".join(plan.deployment.runtime.vllm_args),
         "replicas": plan.deployment.runtime.replicas,
         "tp": plan.deployment.runtime.tensor_parallelism,
+        "pipeline_parallelism": plan.deployment.runtime.pipeline_parallelism,
+        "gpu_count": gpu_count,
         "data_spec": (
             json.dumps(guidellm_data, separators=(",", ":"))
             if plan.benchmark.tool == "guidellm"
@@ -1202,11 +746,8 @@ def collect_artifacts(
         "gaie_pods": gaie_count,
         "infra_pods": infra_count,
         **platform_evidence,
-        "storage_offloading_logs": storage_offloading_log_count,
-        "cephfs_diagnostics": cephfs_diagnostics,
         "manifest_files": manifest_count,
         "platform_state_files": platform_state_count,
-        "tracing": trace_summary,
         "timestamp": datetime.now(timezone.utc)
         .replace(microsecond=0)
         .isoformat()

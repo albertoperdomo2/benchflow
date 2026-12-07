@@ -58,7 +58,11 @@ spec:
     mooncake_store:
       mode: standalone-store
       kv_lease_ttl_ms: 60000
+      # Start spilling before allocator rounding exhausts the CPU pool.
+      eviction_high_watermark_ratio: 0.90
       local_buffer_size: 4GB
+      # Disk-restore staging, separate from the per-rank transfer buffers: 16 GiB.
+      offload_local_buffer_size_bytes: 17179869184
       store_global_segment_size: 64GB
       protocol: tcp
       device_name: ''

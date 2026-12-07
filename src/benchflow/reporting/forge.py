@@ -1,70 +1,75 @@
-"""Render one workload from archived Forge test directories."""
+"""Workload-aware comparison from archived Forge test directories."""
 
+import json
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from ..benchmarks.comparability import _extract_data_profile_params
+
 from ..benchmarks.readers.forge import _validate_forge_runs, fetch_local_runs
 from ..contracts import ValidationError
+from .guide_comparison import comparison_content
+from .sources import ComparisonRun
 
 
-def generate_report(
-    *, local_runs_dirs: list[Path], forge_workload: str | None, output_file: Path
-) -> Path:
-    """Compare the archived workload tests found in local Forge artifact trees."""
+def forge_content(
+    runs: list[ComparisonRun],
+    workload: str | None,
+    baseline: str | None,
+    *,
+    additional_csv: tuple[Path, ...] = (),
+):
     with TemporaryDirectory(prefix="bflow-forge-") as directory:
-        runs = fetch_local_runs(
-            local_runs_dirs, forge_workload=forge_workload, cache=Path(directory)
-        )
-        _validate_forge_runs(runs, forge_workload)
+        inputs = []
+        for run in runs:
+            tests = fetch_local_runs(
+                [run.evidence("benchmark") or run.root],
+                forge_workload=workload,
+                cache=Path(directory),
+                version_label=run.label,
+                tags=run.manifest.tags,
+            )
+            for test in tests:
+                manifest = run.manifest
+                params = test["params"]
+                params.update(
+                    {
+                        "gpu_count": manifest.gpu_count,
+                        "accelerator": params.get("accelerator")
+                        or manifest.accelerator,
+                        "tp": params.get("tp") or manifest.tp,
+                        "replicas": params.get("replicas") or manifest.replicas,
+                    }
+                )
+                test["source"] = run
+            inputs.extend(tests)
+        _validate_forge_runs(inputs, workload)
         profiles = {
-            tuple(sorted((run["workload_data_profile"] or {}).items())) for run in runs
+            json.dumps(test["workload_data_profile"], sort_keys=True) for test in inputs
         }
         if len(profiles) != 1:
             raise ValidationError(
                 "The selected Forge tests have different workload configurations"
             )
-        return _render(runs, output_file)
-
-
-def _render(runs: list[dict], output_file: Path) -> Path:
-    import pandas as pd
-    from .processor import BenchmarkProcessor
-
-    frames = []
-    distributions = []
-    for run in runs:
-        params = run["params"]
-        processor = BenchmarkProcessor(
-            json_path=run["artifact_path"],
-            accelerator=params["accelerator"],
-            model_name=params["model"],
-            version=run["composed_version"],
-            tp_size=int(params["tp"]),
-            replicas=int(params["replicas"]),
-            runtime_args="",
-            data_profile=_extract_data_profile_params(params),
-            output_html=str(output_file),
-        )
-        frames.append(processor.parse_guidellm_json())
-        distribution = processor.parse_ttft_distribution_json()
-        if not distribution.empty:
-            distributions.append(distribution)
-
-    processor.consolidated_df = pd.DataFrame()
-    processor.new_data_df = pd.concat(frames, ignore_index=True)
-    combined = processor.merge_data().copy()
-    if combined.empty:
-        raise ValidationError(
-            "The Forge workload has no plottable benchmark measurements"
-        )
-    combined["_composed_version"] = combined["version"].fillna("unknown").astype(str)
-    processor.combined_df = combined
-    processor.compare_versions = sorted(combined["version"].unique().tolist())
-    processor.ttft_distribution_df = (
-        pd.concat(distributions, ignore_index=True) if distributions else pd.DataFrame()
-    )
-    processor.config = processor.load_config()
-    processor.generate_report()
-    if not output_file.is_file():
-        raise ValidationError("The Forge report could not be generated")
-    return output_file
+        counts = Counter(item["composed_version"] for item in inputs)
+        for item in inputs:
+            name = item["composed_version"]
+            if counts[name] > 1:
+                item["composed_version"] = f"{name} ({item['tags']['forge_test_id']})"
+        versions = [item["composed_version"] for item in inputs]
+        selected = baseline or versions[0]
+        if selected not in versions:
+            matches = [
+                item["composed_version"]
+                for item in inputs
+                if item["source"].matches_baseline(selected)
+            ]
+            if not matches and additional_csv:
+                return comparison_content(
+                    inputs, selected, additional_csv=additional_csv
+                )
+            if len(matches) != 1:
+                raise ValidationError(
+                    f"Choose one Forge baseline from: {', '.join(versions)}"
+                )
+            selected = matches[0]
+        return comparison_content(inputs, selected, additional_csv=additional_csv)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -203,7 +204,9 @@ def test_historical_tree_and_metric_history(store, bundle, tmp_path, monkeypatch
         "mlflow.tracking._tracking_service.client.GET_METRIC_HISTORY_MAX_RESULTS", 1
     )
     uri, client, exp = store
-    rid = client.create_run(exp, tags={"benchmark_tool": "guidellm"}).info.run_id
+    rid = client.create_run(
+        exp, tags={"benchmark_tool": "guidellm"}, start_time=1000
+    ).info.run_id
     client.log_artifact(
         rid,
         str(bundle / "benchmark" / "benchmark_output.json"),
@@ -218,17 +221,21 @@ def test_historical_tree_and_metric_history(store, bundle, tmp_path, monkeypatch
     client.log_metric(rid, "custom", 2.5, timestamp=1100, step=1)
     client.log_metric(rid, "custom", 7, timestamp=2100, step=2)
     client.log_param(rid, "model", "historical-model")
-    client.set_terminated(rid, status="KILLED")
+    client.set_terminated(rid, status="KILLED", end_time=3000)
     root = download_bundle(rid, tmp_path / "old", tracking_uri=uri)
     assert (root / "benchmark" / "server.log").exists()
     assert (root / "reports" / "run.html").exists()
     manifest = load_bundle(root)
     assert manifest.tool == "guidellm" and manifest.model == "historical-model"
     assert manifest.outcome == "cancelled"
+    assert manifest.measurement_window == {}
+    assert manifest.mlflow_lifecycle == {"start_time_ms": 1000, "end_time_ms": 3000}
     report = report_run(root, tmp_path / "historical.html")
     assert "Delivered Token Throughput" in report.read_text()
     rid2 = publish_bundle(root, tracking_uri=uri, experiment="test")
-    assert rid2 != rid and client.get_run(rid2).info.status == "KILLED"
+    republished = client.get_run(rid2)
+    assert rid2 != rid and republished.info.status == "KILLED"
+    assert (republished.info.start_time, republished.info.end_time) == (1000, 3000)
     assert set(client.get_run(rid2).data.metrics) == {"custom"}
     assert [
         (x.timestamp, x.value, x.step)
@@ -401,3 +408,390 @@ def test_prewarmup_keeps_historical_paths_and_downloads_once(store, bundle, tmp_
     out = download_bundle(run_id, tmp_path / "out", tracking_uri=uri)
     assert not (out / "warmup").exists()
     assert (out / "benchmark/pre_warmup_output.json").read_text() == "{}"
+
+
+@pytest.mark.parametrize(
+    ("tool", "summary", "payload"),
+    [
+        ("aiperf", "profile_export_aiperf.json", {"request_count": 4}),
+        ("agentx", "profile_export_aiperf.json", {"request_count": 4}),
+        (
+            "inference-perf",
+            "reports/summary_lifecycle_metrics.json",
+            {"successes": {"count": 4}},
+        ),
+    ],
+)
+def test_historical_native_aliases_and_untracked_results(
+    store, tmp_path, tool, summary, payload
+):
+    uri, client, exp = store
+    original = client.create_run(exp, tags={"benchmark_tool": tool}).info.run_id
+    files = {
+        summary: (json.dumps(payload), "results"),
+        "logs/console.log": ("reported errors", "logs"),
+        "graphs/chart.html": ("chart", "reports"),
+        "summary.csv": ("requests,4", "results"),
+    }
+    original_paths = set()
+    for relative, (content, legacy_root) in files.items():
+        for prefix in ("benchmark", legacy_root):
+            name = f"{prefix}/{relative}"
+            original_paths.add(name)
+            client.log_text(original, content, artifact_file=name)
+    client.set_terminated(original, status="FAILED")
+    dest = download_bundle(original, tmp_path / "restored", tracking_uri=uri)
+    assert not (dest / "logs").exists() and not (dest / "results").exists()
+    assert not (dest / "reports").exists()
+    for relative, (content, _) in files.items():
+        assert (dest / "benchmark" / relative).read_text() == content
+    published = publish_bundle(dest, tracking_uri=uri, experiment="test")
+    assert original_paths.issubset(_run_artifact_sizes(client, published))
+    assert client.get_run(published).data.metrics == {}
+    downloaded = download_bundle(
+        published, tmp_path / "restored-again", tracking_uri=uri
+    )
+    for relative, (content, _) in files.items():
+        assert (downloaded / "benchmark" / relative).read_text() == content
+
+
+def test_run_lifecycle_and_searchable_hardware_and_failure_reason(
+    store, bundle, tmp_path
+):
+    uri, client, _ = store
+    path = bundle / "bundle.json"
+    data = json.loads(path.read_text())
+    # The source run was opened before measurement and closed after cleanup.
+    data.update(
+        mlflow_lifecycle={"start_time_ms": 1000, "end_time_ms": 2_000_000_000_000},
+        error_summary="benchmark failed during load",
+        accelerator="H100",
+    )
+    path.write_text(json.dumps(data))
+    rid = publish_bundle(bundle, tracking_uri=uri, experiment="test")
+    run = client.get_run(rid)
+    assert run.info.start_time == 1000 and run.info.end_time == 2_000_000_000_000
+    assert run.data.params["accelerator"] == run.data.tags["accelerator"] == "H100"
+    assert run.data.tags["benchflow.finalizer_reason"] == "benchmark failed during load"
+    assert "from=1000&" not in run.data.tags["grafana_url"]
+    recovered = load_bundle(download_bundle(rid, tmp_path / "old", tracking_uri=uri))
+    assert recovered.measurement_window == data["measurement_window"]
+    assert recovered.mlflow_lifecycle == data["mlflow_lifecycle"]
+
+
+def test_distinct_historical_native_and_cluster_logs_both_survive(store, tmp_path):
+    uri, client, exp = store
+    original = client.create_run(exp, tags={"benchmark_tool": "aiperf"}).info.run_id
+    client.log_text(original, "native", artifact_file="benchmark/console.log")
+    client.log_text(original, "different", artifact_file="logs/console.log")
+    client.set_terminated(original, status="FAILED")
+    restored = download_bundle(original, tmp_path / "restore", tracking_uri=uri)
+    assert (restored / "benchmark/console.log").read_text() == "native"
+    assert (restored / "logs/console.log").read_text() == "different"
+    rid = publish_bundle(restored, tracking_uri=uri, experiment="test")
+    second = download_bundle(rid, tmp_path / "second", tracking_uri=uri)
+    assert (second / "benchmark/console.log").read_text() == "native"
+    assert (second / "logs/console.log").read_text() == "different"
+
+
+def test_result_aliases_and_metric_archive_follow_logical_evidence_paths(
+    store, tmp_path
+):
+    uri, client, _ = store
+    src = tmp_path / "custom-layout"
+    (src / "measurements").mkdir(parents=True)
+    (src / "notes").mkdir()
+    (src / "measurements/profile_export_aiperf.json").write_text('{"request_count":4}')
+    (src / "bundle.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "producer": "external",
+                "tool": "aiperf",
+                "evidence": {"benchmark": "measurements", "metadata": "notes"},
+            }
+        )
+    )
+    rid = publish_bundle(src, tracking_uri=uri, experiment="test")
+    paths = _run_artifact_sizes(client, rid)
+    assert {
+        "results/profile_export_aiperf.json",
+        "benchmark/profile_export_aiperf.json",
+    } <= paths.keys()
+    dest = download_bundle(rid, tmp_path / "copied", tracking_uri=uri)
+    assert not (dest / "benchmark").exists() and not (dest / "results").exists()
+    assert (
+        dest / "measurements/profile_export_aiperf.json"
+    ).read_text() == '{"request_count":4}'
+    assert (dest / "notes/mlflow-metrics.json").is_file()
+    assert [sample.key for sample in read_metric_history(dest, load_bundle(dest))] == [
+        "request_count"
+    ]
+
+
+def test_damaged_optional_metadata_cannot_prevent_historical_failure_recovery(
+    store, tmp_path
+):
+    uri, client, exp = store
+    rid = client.create_run(exp, tags={"benchmark_tool": "guidellm"}).info.run_id
+    client.log_text(rid, "{", artifact_file="metadata.json")
+    client.log_text(rid, "{}", artifact_file="metadata/run-plan.json")
+    client.log_text(rid, "[", artifact_file="metrics/archive_index.json")
+    client.log_text(rid, "process failed", artifact_file="logs/load.log")
+    client.set_terminated(rid, status="FAILED")
+    dest = download_bundle(rid, tmp_path / "restored", tracking_uri=uri)
+    assert load_bundle(dest).outcome == "failed"
+    assert (dest / "metadata.json").read_text() == "{"
+    assert (dest / "metrics/archive_index.json").read_text() == "["
+    assert (dest / "benchmark/load.log").read_text() == "process failed"
+    copied = publish_bundle(dest, tracking_uri=uri, experiment="test")
+    assert client.get_run(copied).info.status == "FAILED"
+
+
+def test_native_sweep_uses_each_completed_loads_timestamp_and_keeps_good_points(
+    store, bundle
+):
+    uri, client, _ = store
+    file = bundle / "benchmark/benchmark_output.json"
+    payload = json.loads(file.read_text())
+    first, last = payload["benchmarks"]
+    first["end_time"] = 1760000000.125
+    last["end_time"] = 1760000020.5
+    payload["benchmarks"] = [first, None, last]
+    file.write_text(json.dumps(payload))
+    rid = publish_bundle(bundle, tracking_uri=uri, experiment="test")
+    points = client.get_metric_history(
+        rid, "throughput/throughput_output_tokens_per_sec"
+    )
+    assert sorted((point.step, point.timestamp) for point in points) == [
+        (1, 1760000000125),
+        (4, 1760000020500),
+    ]
+
+
+def test_retry_of_earlier_publication_preserves_already_tracked_sweep_timestamps(
+    store, bundle
+):
+    uri, client, _ = store
+    output = bundle / "benchmark/benchmark_output.json"
+    payload = json.loads(output.read_text())
+    for index, benchmark in enumerate(payload["benchmarks"]):
+        benchmark["end_time"] = 1760000000 + index
+    output.write_text(json.dumps(payload))
+
+    def previous_reader(*args, default_timestamp):
+        return (
+            replace(row, timestamp=default_timestamp)
+            for row in read_metric_history(*args)
+        )
+
+    with patch.object(exchange, "read_metric_history", previous_reader):
+        rid = publish_bundle(bundle, tracking_uri=uri, experiment="test")
+    receipt = bundle / "publish.json"
+    original = json.loads(receipt.read_text())
+    original.pop("publication_version")
+    receipt.write_text(json.dumps(original))
+
+    assert publish_bundle(bundle, tracking_uri=uri, experiment="test") == rid
+    (bundle / "reports/note.txt").write_text("revised report")
+    assert publish_bundle(bundle, tracking_uri=uri, experiment="test") == rid
+    history = client.get_metric_history(
+        rid, "throughput/throughput_output_tokens_per_sec"
+    )
+    assert len(history) == 2
+    assert {point.timestamp for point in history} == {client.get_run(rid).info.end_time}
+
+
+@pytest.mark.parametrize(
+    ("directory", "previous_path"),
+    [
+        ("native", "native/custom.json"),
+        ("benchmark/tool", "results/tool/custom.json"),
+    ],
+)
+def test_custom_guidellm_evidence_keeps_prior_publication_path(
+    store, tmp_path, directory, previous_path
+):
+    uri, client, _ = store
+    root = tmp_path / "bundle"
+    output = root / directory / "custom.json"
+    output.parent.mkdir(parents=True)
+    output.write_text('{"benchmarks":[{"metrics":{"request_totals":{"total":2}}}]}')
+    (root / "bundle.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "producer": "external",
+                "tool": "guidellm",
+                "evidence": {"benchmark": output.relative_to(root).as_posix()},
+            }
+        )
+    )
+    rid = publish_bundle(root, tracking_uri=uri, experiment="test")
+    assert {previous_path, "results/custom.json"} <= _run_artifact_sizes(
+        client, rid
+    ).keys()
+    restored = download_bundle(rid, tmp_path / "downloaded", tracking_uri=uri)
+    assert (restored / directory / "custom.json").read_bytes() == output.read_bytes()
+
+
+def test_known_plan_accelerator_is_searchable_without_an_artifact_collector(
+    store, tmp_path
+):
+    uri, client, _ = store
+    root = tmp_path / "stage"
+    (root / "metadata").mkdir(parents=True)
+    (root / "metadata/run-plan.json").write_text(
+        json.dumps(
+            {
+                "benchmark": {"tool": "aiperf"},
+                "deployment": {"options": {"accelerator": "MI300X"}},
+            }
+        )
+    )
+    assert load_bundle(root).accelerator == "MI300X"
+    rid = publish_bundle(root, tracking_uri=uri, experiment="test")
+    data = client.get_run(rid).data
+    assert data.params["accelerator"] == data.tags["accelerator"] == "MI300X"
+
+
+def test_simulator_reports_preserve_zero_physical_gpus_through_mlflow(
+    tmp_path, store, monkeypatch
+):
+    from benchflow.bundle import BundleManifest, write_manifest
+    from benchflow.loaders import ProfileCatalog, load_experiment
+    from benchflow.matrix import resolve_experiment_matrix
+    from benchflow.reporting import html
+    from benchflow.reporting.comparison import report_compare
+    from benchflow.toolbox.run_bundle import prepare_bundle, record_step
+
+    repo = Path(__file__).resolve().parents[1]
+    experiment = load_experiment(
+        repo / "experiments/smoke/llm-d-inference-sim-smoke.yaml"
+    )
+    experiment.spec.benchmark_profile = "guidellm-smoke"
+    plan = resolve_experiment_matrix(
+        experiment, ProfileCatalog.load(repo / "profiles")
+    )[0]
+    native = tmp_path / "simulator"
+    assert prepare_bundle(plan, native).gpu_count == 0
+    raw = {
+        "benchmarks": [
+            {
+                "config": {"strategy": {"rate": 2}},
+                "metrics": {
+                    "output_tokens_per_second": {"total": {"mean": 8000}},
+                    "requests_per_second": {"total": {"mean": 1.8}},
+                },
+            }
+        ]
+    }
+    (native / "benchmark").mkdir()
+    (native / "benchmark/benchmarks.json").write_text(json.dumps(raw))
+    manifest = record_step(plan, native, "benchmark", "succeeded", outcome="succeeded")
+    assert manifest.gpu_count == 0 and (manifest.tp, manifest.replicas) == (1, 2)
+    assert json.loads((native / "bundle.json").read_text())["gpu_count"] == 0
+    uri, client, _ = store
+    run_id = publish_bundle(native, tracking_uri=uri, experiment="simulation")
+    assert client.get_run(run_id).data.params["gpu_count"] == "0"
+    restored = download_bundle(run_id, tmp_path / "restored", tracking_uri=uri)
+    assert load_bundle(restored).gpu_count == 0
+    for root in (native, restored):
+        page = report_run(root, root / "reports/run.html").read_text()
+        assert "GPUs 0" in page and "Delivered Token Throughput" in page
+        assert "Throughput per GPU" not in page
+    figures = []
+    render = html.render_report_html
+
+    def capture(**kwargs):
+        figures.extend(kwargs["figures"])
+        render(**kwargs)
+
+    monkeypatch.setattr(html, "render_report_html", capture)
+    page = report_compare(
+        (native, restored), tmp_path / "both-simulated.html"
+    ).read_text()
+    assert (
+        "Throughput Efficiency by GPU" not in page
+        and "per GPU vs End-to-End" not in page
+    )
+    rich = figures[0]
+    assert [list(t.y) for t in rich.data if t.xaxis == "x" and t.yaxis == "y"] == [
+        [8000],
+        [8000],
+    ]
+    real = tmp_path / "real"
+    real_data = real / "benchmark/benchmarks.json"
+    real_data.parent.mkdir(parents=True)
+    real_data.write_text(json.dumps(raw))
+    (real / "metadata").mkdir()
+    plan_data = plan.to_dict()
+    (real / "metadata/run-plan.json").write_text(
+        json.dumps({key: plan_data[key] for key in ("benchmark", "model")})
+    )
+    write_manifest(
+        real,
+        BundleManifest(
+            producer="external",
+            tool="guidellm",
+            model=manifest.model,
+            version_label="physical",
+            tp=1,
+            replicas=1,
+            gpu_count=4,
+            evidence={"benchmark": "benchmark"},
+            params=manifest.params,
+        ),
+    )
+    figures.clear()
+    report_compare((native, real), tmp_path / "physical.html")
+    normalized = [t for t in figures[0].data if t.yaxis == "y2"]
+    assert (
+        len(normalized) == 1
+        and "physical" in normalized[0].name
+        and list(normalized[0].y) == [2000]
+    )
+
+
+def test_legacy_mlflow_zero_gpu_parameter_is_preserved_without_simulator_tag(
+    tmp_path, store
+):
+    uri, client, experiment = store
+    run = client.create_run(experiment, tags={"benchmark_tool": "guidellm"})
+    run_id = run.info.run_id
+    for field, value in (("replicas", "1"), ("tp", "1"), ("gpu_count", "0")):
+        client.log_param(run_id, field, value)
+    client.set_terminated(run_id)
+    root = download_bundle(run_id, tmp_path / "cpu", tracking_uri=uri)
+    assert load_bundle(root).gpu_count == 0
+
+
+def test_legacy_manifest_can_recover_simulator_image_and_collected_physical_count(
+    tmp_path,
+):
+    root = tmp_path / "old"
+    metadata = root / "recovered"
+    metadata.mkdir(parents=True)
+    (root / "bundle.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "producer": "benchflow",
+                "tool": "guidellm",
+                "tp": 1,
+                "replicas": 1,
+                "evidence": {"metadata": "recovered"},
+            }
+        )
+    )
+    (metadata / "run-plan.json").write_text(
+        json.dumps(
+            {"deployment": {"runtime": {"image": "registry/llm-d-inference-sim:v2"}}}
+        )
+    )
+    assert load_bundle(root).gpu_count == 0
+    (metadata / "run-plan.json").write_text(
+        json.dumps({"deployment": {"runtime": {"image": "registry/vllm:v2"}}})
+    )
+    (root / "metadata.json").write_text(json.dumps({"gpu_count": "4"}))
+    assert load_bundle(root).gpu_count == 4

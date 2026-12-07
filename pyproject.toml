@@ -23,6 +23,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+figures = ["plotly>=6.1.1", "kaleido>=1.1,<2"]
 docs = ["Sphinx>=8.1,<9", "sphinx-rtd-theme>=3,<4"]
 aiperf = [
   "aiperf==0.12.0",
@@ -49,6 +50,7 @@ where = ["src"]
   "assets/**/*.yaml",
   "assets/**/*.json",
   "assets/**/*.j2",
+  "assets/reporting/*.css",
   "assets/**/*.md",
   "assets/images/vllm-lmcache/Containerfile",
   "assets/images/vllm-lmcache/*.py",

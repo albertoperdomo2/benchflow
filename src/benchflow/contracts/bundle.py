@@ -24,6 +24,7 @@ class BundleManifest:
     grafana: dict[str, str] = field(default_factory=dict)
     params: dict[str, str] = field(default_factory=dict)
     tags: dict[str, str] = field(default_factory=dict)
+    mlflow_lifecycle: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {

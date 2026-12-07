@@ -3,7 +3,9 @@ Run bundle
 
 ``bundle.json`` identifies the schema version, producer, tool and relative
 evidence paths. Optional fields describe the model, accelerator, topology,
-outcome and measurement window. Missing measurements stay absent.
+outcome and measurement window. A restored MLflow run also records its
+original run start and end under ``mlflow_lifecycle`` in milliseconds. The
+benchmark measurement window describes the load generator interval. Missing measurements stay absent.
 
 .. list-table::
    :header-rows: 1
@@ -16,6 +18,8 @@ outcome and measurement window. Missing measurements stay absent.
      - Prometheus query definitions, summaries and raw series.
    * - ``metadata/run-plan.json``
      - The resolved BenchFlow plan when available.
+   * - ``metadata/endpoint-benchmark.json``
+     - Served model, external endpoint and benchmark profile for an independent attempt.
    * - ``metadata/mlflow-metrics.json``
      - Downloaded metric names, values, steps and timestamps.
    * - ``logs/``, ``manifests/``, ``traces/``
