@@ -2,7 +2,8 @@ Resolve and submit an experiment
 ================================
 
 An experiment selects a model and three profiles. You can resolve and render
-it on a laptop before you have cluster credentials. This small example uses a
+it on a laptop with access to the image registry and model repository. Install
+``skopeo`` to resolve the runner and serving image tags. This small example uses a
 direct vLLM deployment and a GuideLLM smoke benchmark.
 
 .. code-block:: yaml

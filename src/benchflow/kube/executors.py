@@ -402,6 +402,7 @@ def select_executor(
     target_api: bool = False,
     models_path: Path | None = None,
     require_models: bool = False,
+    require_replay_cache: bool = False,
 ) -> LocalExecutor | TargetJobExecutor:
     if os.environ.get("BENCHFLOW_TARGET_JOB") == "1":
         return LocalExecutor()
@@ -414,6 +415,13 @@ def select_executor(
         if _POD_NAMESPACE.is_file()
         else plan.execution.namespace
     )
+    if (
+        require_replay_cache
+        and getattr(plan, "replay", None)
+        and in_cluster
+        and (remote or caller_namespace != workload_namespace(plan))
+    ):
+        return TargetJobExecutor()
     if require_models and (
         models_path is None
         or not models_path.is_dir()

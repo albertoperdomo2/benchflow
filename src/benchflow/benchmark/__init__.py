@@ -16,9 +16,12 @@ def run_benchmark(
 ) -> None:
     from ..benchmarks.runners import benchmark_runner
 
-    benchmark_runner(plan.benchmark.tool).run(
-        plan, target, output_dir, on_load_generator_launch, on_measurement_start
-    )
+    from ..replay.native_inputs import native_inputs
+
+    with native_inputs(plan) as prepared:
+        benchmark_runner(prepared.benchmark.tool).run(
+            prepared, target, output_dir, on_load_generator_launch, on_measurement_start
+        )
 
 
 def generate_run_report(

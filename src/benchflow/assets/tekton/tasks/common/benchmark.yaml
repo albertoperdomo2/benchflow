@@ -19,6 +19,8 @@ spec:
       default: huggingface-token
   workspaces:
     - name: bundle
+    - name: models-storage
+      optional: true
     - name: target-kubeconfig
       optional: true
   steps:
@@ -37,6 +39,10 @@ spec:
         - --execution-name
         - $(params.PIPELINE_RUN_NAME)
       env:
+        - name: BENCHFLOW_REPLAY_CACHE
+          value: $(workspaces.models-storage.path)/.benchflow-replay
+        - name: BENCHFLOW_RUNNER_IMAGE
+          value: $(params.IMAGE)
         - name: BENCHFLOW_REMOTE_IMAGE
           value: $(params.IMAGE)
         - name: HF_TOKEN

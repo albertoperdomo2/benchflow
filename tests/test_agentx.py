@@ -97,7 +97,7 @@ def test_profile_matrix_and_run_plan_roundtrip(plans, tmp_path):
 def test_rejects_unsupported_agentx_configuration(change, tmp_path):
     import yaml
 
-    profile = yaml.safe_load((REPO_ROOT / "profiles/benchmark/agentx.yaml").read_text())
+    profile = yaml.safe_load((REPO_ROOT / "src/benchflow/assets/profiles/benchmark/agentx.yaml").read_text())
     profile["spec"]["agentx"].update(change)
     path = tmp_path / "benchmark.yaml"
     path.write_text(yaml.safe_dump(profile))

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .platform_options import PlatformOptions
+    from .replay import ReplayLock
 
 
 class ValidationError(ValueError):
@@ -742,6 +743,9 @@ class ResolvedRunPlan:
     ttl_seconds_after_finished: int
     resources: NamespaceResources = field(default_factory=NamespaceResources)
 
+    replay: ReplayLock | None = None
+    report_metrics: dict[str, Any] | None = None
+
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["execution"].pop("_namespace_explicit", None)
@@ -750,6 +754,14 @@ class ResolvedRunPlan:
             payload["instrumentation"] = payload.pop("metrics")
             if self.profiles.metrics is None:
                 del payload["profiles"]["metrics"]
+        if self.report_metrics is None:
+            del payload["report_metrics"]
+        if self.replay is None:
+            del payload["replay"]
+        else:
+            from .replay import bind_wire_digest
+
+            bind_wire_digest(payload)
         return payload
 
     def collection_profile(self) -> MetricsProfile:

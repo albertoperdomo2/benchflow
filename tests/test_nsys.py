@@ -31,7 +31,26 @@ from benchflow.toolbox import benchmark as toolbox
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_smoke_cli_preserves_nsys_backend_and_capture_duration(tmp_path):
+def test_smoke_cli_preserves_nsys_backend_and_capture_duration(
+    tmp_path, monkeypatch, replay_origins
+):
+    # This test exercises the profiling settings through the sealed CLI. The
+    # recipe/Helm integration tests exercise the resolution of these inputs.
+    from benchflow.replay import llmd, locking
+
+    monkeypatch.setattr(locking, "resolve_commit", lambda *args: "b" * 40)
+    chart = {
+        "path": "router-chart.tgz",
+        "size": 1,
+        "sha256": "c" * 64,
+        "source": "oci://registry.example/charts/router",
+        "version": "1.0",
+    }
+    monkeypatch.setattr(
+        llmd,
+        "prepare_llmd",
+        lambda plan, git, cache, **kw: ({**git, "chart": chart}, []),
+    )
     experiment = yaml.safe_load(
         (ROOT / "experiments/smoke/qwen3-06b-llm-d-nsys-smoke.yaml").read_text()
     )

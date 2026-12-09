@@ -113,6 +113,10 @@ def ensure_tracing_plane(plan: ResolvedRunPlan, kubectl_cmd: str) -> None:
         f"namespace {plan.target_cluster.coordination_namespace}"
     )
     documents = render_yaml_documents("setup/llmd/tracing.yaml", {})
+    if lock := getattr(plan, "replay", None):
+        from .replay.images import apply_image_pins
+
+        apply_image_pins(documents, lock.images)
     run_command(
         [
             kubectl_cmd,

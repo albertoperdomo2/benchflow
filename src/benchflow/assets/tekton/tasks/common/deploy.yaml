@@ -15,6 +15,7 @@ spec:
     - name: PIPELINE_RUN_NAME
       type: string
   workspaces:
+    - name: replay-cache
     - name: bundle
     - name: target-kubeconfig
       optional: true
@@ -34,5 +35,7 @@ spec:
         - --execution-name
         - $(params.PIPELINE_RUN_NAME)
       env:
+        - name: BENCHFLOW_REPLAY_CACHE
+          value: $(workspaces.replay-cache.path)/.benchflow-replay
         - name: BENCHFLOW_REMOTE_IMAGE
           value: $(params.IMAGE)

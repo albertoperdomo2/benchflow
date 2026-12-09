@@ -637,15 +637,20 @@ def _append_kustomize_resource(kustomization: dict[str, Any], resource: str) -> 
         resources.append(resource)
 
 
+def _chart_scheduler_image(image: str) -> str:
+    """Give tag-only chart values a unique, local stand-in for an OCI digest."""
+    if "@" not in image:
+        return image
+    from ..replay.images import check_reference, image_repository
+
+    check_reference(image, pinned=True)
+    return f"{image_repository(image)}:benchflow-pin-{image.rsplit(':', 1)[-1]}"
+
+
 def _split_image_reference(image: str) -> tuple[str, str, str]:
     trimmed = image.strip()
     if not trimmed:
         raise CommandError("scheduler image override is empty")
-    if "@" in trimmed:
-        raise CommandError(
-            "scheduler image override must use a tag, not a digest, because the "
-            "llm-d guide expects separate hub/name/tag values"
-        )
     last_slash = trimmed.rfind("/")
     last_colon = trimmed.rfind(":")
     if last_colon <= last_slash:
@@ -922,7 +927,9 @@ def _patch_scheduler_values(
 
     if plan.deployment.scheduler_image:
         image = epp.setdefault("image", {})
-        components = _image_reference_components(plan.deployment.scheduler_image)
+        components = _image_reference_components(
+            _chart_scheduler_image(plan.deployment.scheduler_image)
+        )
         image.update(
             {
                 "registry": components["registry"],
@@ -1704,6 +1711,22 @@ def _build_llmd(plan: DeploymentSource, output: Path, checkout: Path) -> list[di
         output_dir=checkout,
         delete_existing=True,
     )
+    chart_path = None
+    if replay := getattr(plan, "replay", None):
+        from ..replay.llmd import chart_blob
+
+        chart_path = chart_blob(replay.git)
+    return _render_checkout(plan, output, checkout, revision, chart_path=chart_path)
+
+
+def _render_checkout(
+    plan: DeploymentSource,
+    output: Path,
+    checkout: Path,
+    revision: str,
+    *,
+    chart_path: Path | None,
+) -> list[dict]:
     (output / "llm-d-revision.txt").write_text(revision + "\n")
     if not _llmd_recipe_router_layout_available(checkout):
         raise CommandError(
@@ -1728,14 +1751,16 @@ def _build_llmd(plan: DeploymentSource, output: Path, checkout: Path) -> list[di
     _patch_recipe_modelserver_overlay(plan, model)
     _patch_pd_tracing_sources(guide, plan)
     router = checkout / "guides/recipes/router"
-    chart, version = _llmd_router_chart_settings(checkout, gateway)
+    if chart_path is None:
+        chart, version = _llmd_router_chart_settings(checkout, gateway)
+        chart_args = [chart, "--version", version]
+    else:
+        chart_args = [str(chart_path.resolve())]
     argv = [
         "helm",
         "template",
         router_release_name(plan.deployment.release_name),
-        chart,
-        "--version",
-        version,
+        *chart_args,
         "-n",
         plan.deployment.namespace,
         "-f",
@@ -1764,6 +1789,10 @@ def _build_llmd(plan: DeploymentSource, output: Path, checkout: Path) -> list[di
         _patch_recipe_render_overlay(plan, renderer)
         overlays.append(renderer)
     overlays.append(model)
+    if chart_path is not None:
+        from ..replay.llmd import verify_local_overlays
+
+        verify_local_overlays(checkout, overlays)
     docs = list(render_runtime_pvc_manifests(plan))
     config = _storage_offloading_config(plan)
     if config and config["type"] == STORAGE_OFFLOADING_TYPE_PVC:
@@ -1778,6 +1807,14 @@ def _build_llmd(plan: DeploymentSource, output: Path, checkout: Path) -> list[di
                 "helm.sh/hook"
             )
         )
+    if "@" in (scheduler := plan.deployment.scheduler_image):
+        from ..replay.images import image_fields
+
+        chart_image = _chart_scheduler_image(scheduler)
+        for obj, key in image_fields(docs):
+            if obj[key] == chart_image:
+                obj[key] = scheduler
+
     # Services stay with the release, including a retained deployment collected
     # later from another workspace. Stamp the revision actually used to render it.
     for doc in docs:

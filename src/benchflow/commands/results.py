@@ -102,14 +102,28 @@ def report_group() -> None:
     type=_DIR_OUTPUT,
     help="Also export native GuideLLM figures as SVG, PNG and PDF in this directory.",
 )
+@click.option(
+    "--profile", help="Report-metrics profile name or file for AIPerf/AgentX panels."
+)
+@profile_option
 def report_run_command(
-    bundle: Path, output: Path | None, title: str | None, figures_dir: Path | None
+    bundle: Path,
+    output: Path | None,
+    title: str | None,
+    figures_dir: Path | None,
+    profile: str | None,
+    profiles_dir: Path | None,
 ) -> None:
     """Plot one benchmark and its available diagnostics."""
     from ..reporting.post_run import generate_post_run_reports
 
     reports = generate_post_run_reports(
-        artifacts_dir=bundle, output=output, title=title, figures_dir=figures_dir
+        artifacts_dir=bundle,
+        output=output,
+        title=title,
+        figures_dir=figures_dir,
+        profile=_metrics_profile(profile, profiles_dir),
+        profiles_dir=profiles_dir,
     )
     for result in (reports.benchmark, reports.tracing):
         if result is not None:
@@ -137,7 +151,8 @@ def report_run_command(
     help="Run label, directory or historical CSV version to use as the baseline.",
 )
 @click.option(
-    "--profile", help="Report-metrics profile whose panels appear in the comparison."
+    "--profile",
+    help="Report-metrics profile name or file whose panels appear in the comparison.",
 )
 @profile_option
 def report_compare_command(
@@ -171,7 +186,7 @@ def report_compare_command(
 )
 @click.option(
     "--profile",
-    help="Named report-metrics profile. The default renders the full dashboard.",
+    help="Report-metrics profile name or file. The default renders the full dashboard.",
 )
 @profile_option
 def report_metrics_command(
@@ -189,11 +204,20 @@ def report_metrics_command(
 
 
 def _metrics_profile(profile, profiles_dir):
-    from ..config.profiles import named_document
+    from ..config.profiles import file_document, named_document
+    from ..contracts import ValidationError
 
-    if profile:
-        return named_document(profile, "report-metrics", profiles_dir).data["spec"]
-    return None
+    if not profile:
+        return None
+    path = Path(profile).expanduser()
+    if path.is_file():
+        doc = file_document(path, profiles_dir)
+        if doc.get("kind") != "ReportMetricsProfile" or not isinstance(
+            doc.get("spec"), dict
+        ):
+            raise ValidationError(f"{path} must be a ReportMetricsProfile")
+        return doc["spec"]
+    return named_document(profile, "report-metrics", profiles_dir).data["spec"]
 
 
 def _tracking_option(command):

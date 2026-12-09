@@ -42,8 +42,12 @@ bundle directory.
 Use ``bflow deploy list`` to find a release from another shell. A release
 name and its execution namespace can also identify the owner. For an
 Experiment-created release, its reference already supplies the original
-benchmark and metrics profiles. Creating a fresh deployment for each
-benchmark remains the normal managed experiment lifecycle.
+benchmark and metrics profiles. Selecting a different benchmark on a sealed
+release records the owner's replay digest, reuses its runner and matching
+tokenizer, and seals the new workload inputs. Later collection reads that
+measurement from ``metadata/run-plan.json``. To run it again, pass that file
+to ``bflow benchmark run`` with a fresh bundle. For detached local files,
+preload the target worker cache as described in :ref:`saved-run-plans`.
 
 Collect from a workload you did not deploy
 ------------------------------------------

@@ -356,8 +356,8 @@ def validate_shared_llmd_prerequisites(plan: ResolvedRunPlan) -> dict[str, Any]:
     kubectl_cmd = require_any_command("oc", "kubectl")
     if not _gateway_dependencies_present(kubectl_cmd, plan.deployment.repo_ref):
         raise CommandError(
-            "shared llm-d setup requires established Gateway API and InferencePool "
-            "CRDs; refusing to reset the installed RHOAI platform"
+            "llm-d requires preinstalled, established Gateway API and InferencePool "
+            "CRDs for sealed and shared-platform runs"
         )
     if plan.deployment.gateway == "istio":
         _ensure_preinstalled_istio_for_recipe_layout(kubectl_cmd)
@@ -477,6 +477,16 @@ def setup_llmd(
             "llm-d setup currently supports gateway=istio or "
             f"gateway=standalone, got {plan.deployment.gateway}"
         )
+
+    if replay := getattr(plan, "replay", None):
+        # The provider scripts can install additional remote manifests and Istio.
+        # A sealed run uses the cluster's preinstalled Gateway/Inference APIs.
+        state = {**validate_shared_llmd_prerequisites(plan), **(previous or {})}
+        state["repo_head"] = replay.git["commit"]
+        _persist_state(state, state_path)
+        if checkpoint:
+            checkpoint(dict(state))
+        return state
 
     require_command("bash")
     require_command("git")

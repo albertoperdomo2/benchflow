@@ -527,6 +527,11 @@ def create_submission_configmap(
     manifest: dict[str, Any],
 ) -> str:
     configmap_name = submission_configmap_name(execution_name)
+    stored = json.dumps(manifest, separators=(",", ":"), sort_keys=True)
+    if len(stored.encode()) > 1024 * 1024:
+        raise ValidationError(
+            "The execution manifest exceeds the 1 MiB Kubernetes ConfigMap limit for queued work"
+        )
     payload = {
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -540,11 +545,7 @@ def create_submission_configmap(
                 SUBMISSION_CONFIGMAP_LABEL: configmap_name,
             },
         },
-        "data": {
-            SUBMISSION_MANIFEST_KEY: json.dumps(
-                manifest, separators=(",", ":"), sort_keys=True
-            )
-        },
+        "data": {SUBMISSION_MANIFEST_KEY: stored},
     }
     create_manifest(
         json.dumps(payload, separators=(",", ":"), sort_keys=True), namespace

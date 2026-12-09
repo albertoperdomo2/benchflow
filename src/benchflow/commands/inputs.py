@@ -13,8 +13,16 @@ def profile_option(func):
     return click.option(
         "--profiles-dir",
         type=click.Path(exists=True, file_okay=False, path_type=Path),
-        help="Additional named profiles to use with the built-in catalog.",
+        help="Look here first for profiles. Replaces BENCHFLOW_PROFILES_PATH for this command.",
     )(func)
+
+
+def _source_path(ctx, param, value):
+    if value is not None and Path(value).is_dir() and not ctx.resilient_parsing:
+        from ..replay.input_store import use_cache
+
+        ctx.with_resource(use_cache(Path(value)))
+    return value
 
 
 def plan_source_options(func):
@@ -23,7 +31,8 @@ def plan_source_options(func):
     return click.argument(
         "source",
         required=False,
-        type=click.Path(exists=True, dir_okay=False, path_type=Path),
+        type=click.Path(exists=True, path_type=Path),
+        callback=_source_path,
     )(func)
 
 

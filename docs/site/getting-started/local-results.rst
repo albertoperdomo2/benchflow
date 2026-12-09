@@ -1,13 +1,20 @@
 Benchmark and report from a laptop
 ==================================
 
-Start with a running inference server or a native results file. Install the
-CLI in a Python 3.12 or newer environment from a clone of BenchFlow.
+Start with a running inference server or a native results file. Download and
+unpack the ``benchflow-wheel`` artifact from a successful
+`Documentation workflow run <https://github.com/albertoperdomo2/benchflow/actions/workflows/docs.yaml>`_.
+Install the wheel in a Python 3.12 or newer environment. The installed CLI
+includes the deployment, benchmark, collection and plotting profiles.
 
 .. code-block:: console
 
-   $ python -m pip install .
+   $ python -m pip install ./benchflow-0.1.0-py3-none-any.whl
    $ bflow --help
+
+For development, run ``python -m pip install -e .`` from a checkout and put
+local profile overrides in its ``profiles/`` directory. From either installation
+you can select another directory with ``--profiles-dir``.
 
 .. _existing-endpoint-quickstart:
 
@@ -88,7 +95,7 @@ plots and a combined PDF alongside the HTML report.
 
 .. code-block:: bash
 
-   python -m pip install '.[figures]'
+   python -m pip install './benchflow-0.1.0-py3-none-any.whl[figures]'
    bflow report run ./baseline --figures ./figures
 
 Each chart is written in PNG, SVG and PDF format. The combined document is

@@ -599,6 +599,10 @@ def _apply_deployment(plan, *, reference: Path, execution_name: str):
                 namespace=ref.namespace, workload_name=ref.reservation
             )
             owner, ref = _lookup(reference, ref.namespace)
+    if getattr(plan, "replay", None) is not None and not execution_name:
+        from .toolbox.model import download_cached_model
+
+        download_cached_model(plan, context=ExecutionContext(), bundle=reference.parent)
     control = copy_context()
     with target_plan(plan) as scoped, _deployment_lock(scoped, owner):
         if scoped.deployment.runtime.placement.mode == "node-exclusive":

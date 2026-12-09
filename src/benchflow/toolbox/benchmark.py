@@ -46,6 +46,7 @@ def requires_configuration(plan: ResolvedRunPlan, endpoint: str | None) -> bool:
     _verify_capture_endpoint(plan, endpoint)
     return (
         _requires_target_capture(plan)
+        or (plan.replay is not None and plan.deployment.target.discovery != "static")
         or endpoint_is_internal(plan, endpoint)
         or (not endpoint and plan.deployment.target.discovery != "static")
     )
@@ -122,6 +123,21 @@ def run_plan_benchmark(
         if execution_name
         else {}
     )
+    sealed = isinstance(plan, ResolvedRunPlan) and plan.replay is not None
+    claim = ""
+    if sealed:
+        from ..replay.runner import child_claim
+
+        target = plan.deployment.target
+        if (
+            target.discovery == "static"
+            and target_url
+            and not same_endpoint(target_url, target.base_url)
+        ):
+            raise ValidationError(
+                "The target URL differs from the static endpoint recorded in this sealed RunPlan"
+            )
+        claim = child_claim(plan)
     verify_capture = isinstance(plan, ResolvedRunPlan) and _verify_capture_endpoint(
         plan, target_url
     )
@@ -131,6 +147,7 @@ def run_plan_benchmark(
         validate_replay_target(plan)
     elif (
         isinstance(plan, ResolvedRunPlan)
+        and not sealed
         and target_url
         and not verify_capture
         and not plan_targets_external(plan)
@@ -153,18 +170,34 @@ def run_plan_benchmark(
     root = Path(bundle).resolve()
     started = now()
     params = {}
+    image_attempt = False
     window = {"start": started}
-    start_benchmark(plan, root, started, tags=tags, target_url=target_url)
+    if claim:
+        from ..replay.runner import acknowledge_claim
+
+        acknowledge_claim(plan, root, claim, target_url)
+    else:
+        start_benchmark(plan, root, started, tags=tags, target_url=target_url)
     try:
         # Discovery needs the target API. Only resolve it inside the selected worker.
         def local(scoped):
-            nonlocal params
+            nonlocal params, image_attempt
             if isinstance(scoped, EndpointBenchmark):
                 endpoint = scoped.endpoint
             else:
                 from .platform import resolve_target_url
 
-                if scoped.benchmark.guidellm.replay or verify_capture:
+                if claim:
+                    # The laptop resolved the bound target before handing off
+                    # the claimed attempt. The container has no kubeconfig.
+                    endpoint = target_url
+                elif sealed:
+                    endpoint, _ = resolve_target_url(scoped)
+                    if target_url and not same_endpoint(target_url, endpoint):
+                        raise ValidationError(
+                            "The target URL differs from the serving endpoint resolved for this sealed RunPlan"
+                        )
+                elif scoped.benchmark.guidellm.replay or verify_capture:
                     endpoint, _ = resolve_target_url(scoped)
                     if target_url and not same_endpoint(target_url, endpoint):
                         tags[TARGET_SOURCE_TAG] = "external"
@@ -177,6 +210,24 @@ def run_plan_benchmark(
                 else:
                     endpoint, _ = resolve_target_url(scoped, target_url=target_url)
             params = benchmark_parameters(scoped, endpoint)
+            if sealed:
+                from ..replay.runner import in_recorded_image, run_in_image
+
+                if not in_recorded_image(plan):
+                    image_attempt = True
+                    child = run_in_image(
+                        plan,
+                        bundle=root,
+                        endpoint=endpoint,
+                        claim=started,
+                        execution_name=execution_name,
+                    )
+                    params.update(child.params)
+                    tags.update(child.tags)
+                    return BenchmarkOutcome(
+                        child.measurement_window["start"],
+                        child.measurement_window["end"],
+                    )
             return _execute_local(
                 scoped,
                 tags=tags,
@@ -202,8 +253,9 @@ def run_plan_benchmark(
 
             executor = select_executor(
                 plan,
+                require_replay_cache=True,
                 network=True,
-                endpoint=target_url or None,
+                endpoint=(None if sealed and not claim else target_url or None),
                 target_api=_requires_target_capture(plan),
             )
             result = executor.run_bundle(
@@ -235,6 +287,16 @@ def run_plan_benchmark(
             tags.update(remote.tags)
     except BaseException as exc:
         remote = load_bundle(root)
+        if image_attempt and remote.steps.get("benchmark") in {"failed", "cancelled"}:
+            # The worker already committed the terminal outcome to this same
+            # bundle. Preserve its cancellation, timestamps and evidence.
+            if isinstance(exc, Exception):
+                raise BenchmarkRunFailed(
+                    remote.error_summary or str(exc),
+                    start_time=remote.measurement_window.get("start", started),
+                    end_time=remote.measurement_window.get("end", now()),
+                ) from exc
+            raise
         if remote.steps.get("benchmark") in {"failed", "cancelled"}:
             window.update(remote.measurement_window)
             params.update(remote.params)
@@ -263,6 +325,8 @@ def run_plan_benchmark(
                 message or str(exc), start_time=window["start"], end_time=window["end"]
             ) from exc
         raise
+    if image_attempt:
+        return BenchmarkOutcome(start_time=window["start"], end_time=window["end"])
     record_step(
         plan,
         root,

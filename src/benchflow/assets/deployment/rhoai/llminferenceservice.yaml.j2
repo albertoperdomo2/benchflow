@@ -25,7 +25,15 @@ spec:
         - name: {{ rhoai_gateway_ref.name | tojson }}
           namespace: {{ rhoai_gateway_ref.namespace | tojson }}
 {% if not custom_scheduler_enabled %}
+{% if scheduler_image %}
+    scheduler:
+      template:
+        containers:
+          - name: main
+            image: {{ scheduler_image | tojson }}
+{% else %}
     scheduler: {}
+{% endif %}
 {% else %}
     scheduler:
       template:

@@ -18,7 +18,11 @@ def resolve_run_plan_stages(
     if plan.stages.benchmark:
         benchmark_runner(plan.benchmark.tool)
     for path, enabled in (
-        (stage_download_path, plan.stages.download),
+        (
+            stage_download_path,
+            plan.stages.download
+            or (getattr(plan, "replay", None) is not None and plan.stages.deploy),
+        ),
         (stage_deploy_path, plan.stages.deploy),
         (stage_wait_path, plan.stages.deploy or plan.stages.benchmark),
         (stage_benchmark_path, plan.stages.benchmark),

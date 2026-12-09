@@ -16,6 +16,7 @@ from ..cluster import (
 )
 from ..contracts import ValidationError
 from ..contracts.models import sanitize_name
+from .templates import recorded_pipeline_name
 
 RUN_PLANS_PARAM = "RUN_PLANS"
 RUN_PLANS_CONFIGMAP_PARAM = "RUN_PLANS_CONFIGMAP"
@@ -37,6 +38,79 @@ EXECUTION_NAME_LABEL = "benchflow.io/execution-name"
 _MAX_COMPRESSED_RUN_PLANS_BYTES = 700 * 1024
 
 
+def matrix_payload_json(plans: list[dict]) -> str:
+    """Store common templates and content inventories once for the supervisor."""
+    data = plans
+    if plans and plans[0].get("replay") is not None:
+        from ..contracts.replay import fingerprint
+
+        pipelines = plans[0]["replay"]["pipelines"]
+        sources = {}
+        children = []
+        for plan in plans:
+            lock = {
+                key: value
+                for key, value in plan["replay"].items()
+                if key != "pipelines"
+            }
+            inputs = lock["inputs"]
+            refs = {}
+            for role, source in inputs["sources"].items():
+                key = fingerprint(source)
+                sources.setdefault(key, source)
+                refs[role] = key
+            lock["inputs"] = {**inputs, "sources": refs}
+            children.append({**plan, "replay": lock})
+        data = {
+            "kind": "SealedMatrixPlans",
+            "pipelines": pipelines,
+            "sources": sources,
+            "plans": children,
+        }
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def expand_matrix_payload(data) -> list[dict]:
+    if isinstance(data, dict) and data.get("kind") == "SealedMatrixPlans":
+        pipelines, plans = data.get("pipelines"), data.get("plans")
+        if (
+            not isinstance(pipelines, dict)
+            or not isinstance(plans, list)
+            or not plans
+            or any(
+                not isinstance(plan, dict)
+                or not isinstance(plan.get("replay"), dict)
+                or "pipelines" in plan["replay"]
+                for plan in plans
+            )
+        ):
+            raise ValidationError("Invalid sealed matrix RunPlans payload")
+        sources = data.get("sources")
+        if "sources" in data and not isinstance(sources, dict):
+            raise ValidationError("Invalid shared matrix source inventories")
+        children = []
+        for plan in plans:
+            lock = {**plan["replay"], "pipelines": pipelines}
+            if sources is not None:
+                try:
+                    inputs = lock["inputs"]
+                    restored = {
+                        role: sources[key] for role, key in inputs["sources"].items()
+                    }
+                except (KeyError, AttributeError, TypeError) as exc:
+                    raise ValidationError(
+                        "Missing or invalid shared matrix source inventory"
+                    ) from exc
+                lock["inputs"] = {**inputs, "sources": restored}
+            children.append({**plan, "replay": lock})
+        return children
+    if not isinstance(data, list) or not data:
+        raise ValidationError(
+            "matrix RunPlans ConfigMap must contain a non-empty JSON array"
+        )
+    return data
+
+
 def matrix_run_plans_configmap_name(execution_name: str) -> str:
     return sanitize_name(f"{execution_name}-run-plans", max_length=63)
 
@@ -54,10 +128,7 @@ def matrix_run_plans_configmap_name_from_labels(labels: dict[str, str] | None) -
 
 
 def is_matrix_manifest(manifest: dict[str, Any]) -> bool:
-    spec = manifest.get("spec", {}) or {}
-    pipeline_ref = spec.get("pipelineRef", {}) or {}
-    pipeline_name = str(pipeline_ref.get("name") or "").strip()
-    if pipeline_name == MATRIX_PIPELINE_NAME:
+    if recorded_pipeline_name(manifest) == MATRIX_PIPELINE_NAME:
         return True
     labels = (manifest.get("metadata", {}) or {}).get("labels", {}) or {}
     return (
@@ -178,11 +249,12 @@ def decode_matrix_run_plans_configmap(payload: dict[str, Any]) -> str:
         raise ValidationError(
             "matrix RunPlans ConfigMap contains invalid JSON"
         ) from exc
-    if not isinstance(decoded, list) or not decoded:
-        raise ValidationError(
-            "matrix RunPlans ConfigMap must contain a non-empty JSON array"
-        )
-    return raw_payload
+    plans = expand_matrix_payload(decoded)
+    return (
+        raw_payload
+        if plans is decoded
+        else json.dumps(plans, separators=(",", ":"), sort_keys=True)
+    )
 
 
 def read_matrix_run_plans(*, namespace: str, configmap_name: str) -> str:

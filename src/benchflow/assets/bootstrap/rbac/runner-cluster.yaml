@@ -6,6 +6,13 @@ metadata:
     app.kubernetes.io/name: benchflow
     benchflow.io/purpose: runner-rbac
 rules:
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["llminferenceserviceconfigs"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["inferenceservice-config"]
+    verbs: ["get"]
   - apiGroups: ["nvidia.com"]
     resources: ["clusterpolicies"]
     verbs: ["get", "list", "patch"]

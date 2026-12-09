@@ -5,7 +5,7 @@ This invokes `agentx profile` from `agentx-harness==1.0.14` against the
 deployment's OpenAI-compatible chat endpoint. It has no hardware-specific
 deployment settings.
 
-[The profile](../profiles/benchmark/agentx.yaml) uses the official full WEKA
+[The profile](../src/benchflow/assets/profiles/benchmark/agentx.yaml) uses the official full WEKA
 corpus, concurrency 32, seed 42, a 60-minute profiling window, streaming,
 and trajectory starts at 25–75%. The preset handles prefix priming,
 10 warmup requests per lane, recorded think times, `ignore_eos`, and cache

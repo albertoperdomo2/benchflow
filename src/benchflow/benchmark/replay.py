@@ -137,7 +137,18 @@ def prepare_replay(
         raise ValueError(
             "Replay requires the unmodified GuideLLM v0.7.3 synthetic generator"
         )
-    tokenizer = AutoTokenizer.from_pretrained(model, revision=config.tokenizer_revision)
+    tokenizer_args = args.get("tokenizer", {})
+    local = (
+        tokenizer_args.get("load_kwargs", {}).get("local_files_only")
+        and Path(tokenizer_args.get("model", "")).is_dir()
+    )
+    tokenizer = (
+        AutoTokenizer.from_pretrained(
+            tokenizer_args["model"], **tokenizer_args["load_kwargs"]
+        )
+        if local
+        else AutoTokenizer.from_pretrained(model, revision=config.tokenizer_revision)
+    )
     offsets = poisson_offsets(config.rate, config.duration_seconds, seed)
     directory = Path(output_dir) / "replay"
     directory.mkdir(parents=True, exist_ok=True)
@@ -215,11 +226,12 @@ def prepare_replay(
             "seconds": config.duration_seconds + config.drain_seconds,
         },
     ]
-    args["tokenizer"] = {
-        "kind": "huggingface_auto",
-        "model": model,
-        "load_kwargs": {"revision": config.tokenizer_revision},
-    }
+    if not local:
+        args["tokenizer"] = {
+            "kind": "huggingface_auto",
+            "model": model,
+            "load_kwargs": {"revision": config.tokenizer_revision},
+        }
     warmup.args.update(_dataset_args(directory / "warmup.jsonl", warmup_count))
     warmup.args["constraint"] = [{"kind": "max_requests", "count": warmup_count}]
     info = {

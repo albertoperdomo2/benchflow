@@ -54,6 +54,7 @@ def test_inherit_builtins_and_override_by_type(tmp_path, monkeypatch):
 def test_bad_catalog_has_no_implicit_fallback(tmp_path, invalid, message):
     if invalid == "duplicate":
         profile(tmp_path, "vllm", {})
+        profile(tmp_path, "vllm", {}, filename="another.yaml")
     elif invalid == "cycle":
         profile(tmp_path, "one", {}, "two")
         profile(tmp_path, "two", {}, "one")
@@ -191,3 +192,208 @@ def test_original_experiment_selects_the_canonical_deployment(old, new):
     catalog = ProfileCatalog.load()
     assert old not in catalog.deployments
     assert catalog.require_deployment(old) is catalog.require_deployment(new)
+
+
+def _checkout(root, project_name="benchflow"):
+    package = root / "src/benchflow"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (root / "pyproject.toml").write_text(f"[project]\nname = '{project_name}'\n")
+    catalogs = root / "profiles"
+    catalogs.mkdir()
+    return catalogs
+
+
+def test_catalog_priority_and_same_name_inheritance(tmp_path, monkeypatch):
+    import os
+    from benchflow.config.profiles import file_document
+
+    checkout = _checkout(tmp_path / "checkout")
+    first = tmp_path / "env-one"
+    second = tmp_path / "env-two"
+    explicit = tmp_path / "explicit"
+    for directory in (first, second, explicit):
+        directory.mkdir()
+
+    def overlay(root, label):
+        profile(root, "vllm", {"runtime": {"env": {label: label}}}, "vllm")
+
+    for root, marker in (
+        (checkout, "SOURCE"),
+        (first, "FIRST"),
+        (second, "SECOND"),
+        (explicit, "CLI"),
+    ):
+        overlay(root, marker)
+    monkeypatch.chdir(checkout.parent / "src")
+    monkeypatch.setenv(
+        "BENCHFLOW_PROFILES_PATH", os.pathsep.join(map(str, (first, second)))
+    )
+
+    def environment(root=None):
+        return named_document("vllm", "deployment", root).data["spec"]["runtime"]["env"]
+
+    assert environment() == {
+        "USER": "benchflow",
+        "SOURCE": "SOURCE",
+        "FIRST": "FIRST",
+        "SECOND": "SECOND",
+    }
+    assert environment(explicit) == {
+        "USER": "benchflow",
+        "SOURCE": "SOURCE",
+        "CLI": "CLI",
+    }
+    profile(explicit, "vllm", {"platform": "vllm", "mode": "raw"})
+    assert named_document("vllm", "deployment", explicit).data["spec"] == {
+        "platform": "vllm",
+        "mode": "raw",
+    }
+    from benchflow.loaders import list_profile_entries
+
+    selected = {entry.name: entry.path for entry in list_profile_entries(explicit)}
+    assert Path(selected["vllm"]) == explicit / "vllm.yaml"
+    assert not Path(selected["guidellm-smoke"]).is_absolute()
+    assert named_document("guidellm-smoke", "benchmark", explicit)
+    # A directly opened file keeps its identity even when a higher catalog shadows its name.
+    assert file_document(checkout / "vllm.yaml", explicit)["spec"]["runtime"][
+        "env"
+    ] == {"USER": "benchflow", "SOURCE": "SOURCE"}
+
+
+def test_file_parents_respect_explicit_catalog_and_duplicate_roots_are_not_reloaded(
+    tmp_path, monkeypatch
+):
+    from benchflow.config.profiles import file_document
+
+    checkout = _checkout(tmp_path / "checkout")
+    profile(checkout, "team-base", {"runtime": {"replicas": 3}}, "vllm")
+    alias = tmp_path / "alias"
+    alias.symlink_to(checkout, target_is_directory=True)
+    root = tmp_path / "unrelated"
+    root.mkdir()
+    profile(
+        root,
+        "team-child",
+        {"runtime": {"env": {"FILE": "one"}}},
+        "team-base",
+        filename="child.yml",
+    )
+    monkeypatch.chdir(checkout.parent / "src")
+    monkeypatch.setenv("BENCHFLOW_PROFILES_PATH", str(tmp_path / "ignored-by-flag"))
+    child = file_document(root / "child.yml", alias)
+    assert child["spec"]["runtime"]["replicas"] == 3
+    assert child["spec"]["runtime"]["env"]["FILE"] == "one"
+    assert (
+        named_document("team-base", "deployment", alias).path
+        == checkout / "team-base.yaml"
+    )
+
+
+def test_current_directory_needs_benchflow_project_identity(tmp_path, monkeypatch):
+    fake = _checkout(tmp_path / "elsewhere", project_name="another-project")
+    profile(fake, "outside-benchflow", {})
+    monkeypatch.chdir(fake.parent)
+    monkeypatch.delenv("BENCHFLOW_PROFILES_PATH", raising=False)
+    with pytest.raises(ValidationError, match="Unknown deployment"):
+        named_document("outside-benchflow", "deployment")
+
+
+def test_local_source_install_metadata_survives_chdir_and_a_wheel_uses_shipped_assets(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from benchflow import resources
+
+    checkout = _checkout(tmp_path / "source with spaces")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(
+        resources, "__file__", str(tmp_path / "venv/lib/benchflow/resources.py")
+    )
+    provenance = {"url": checkout.parent.as_uri(), "dir_info": {}}
+    monkeypatch.setattr(
+        resources.metadata,
+        "distribution",
+        lambda _: SimpleNamespace(read_text=lambda _: json.dumps(provenance)),
+    )
+    assert resources.checkout_profiles() == checkout
+    provenance.update(url=(tmp_path / "benchflow.whl").as_uri())
+    provenance.pop("dir_info")
+    assert resources.checkout_profiles() is None
+
+
+def test_saved_aiperf_panel_spec_survives_catalog_changes_and_file_replots(
+    tmp_path, monkeypatch
+):
+    from click.testing import CliRunner
+    from benchflow.cli import cli
+    from benchflow.reporting import report_run
+
+    catalog = tmp_path / "catalog"
+    catalog.mkdir()
+
+    def panels(title):
+        return {"metrics": [{"metric": "throughput", "title": title}]}
+
+    profile(
+        catalog, "cpu-kv-offload", panels("Saved panel"), kind="ReportMetricsProfile"
+    )
+    (plan,) = resolve_inputs(
+        SMOKE, benchmark_profile="aiperf-smoke", profiles_dir=catalog
+    )
+    assert plan.report_metrics == panels("Saved panel")
+    wire = json.dumps(plan.to_dict())
+    profile(
+        catalog, "cpu-kv-offload", panels("Local panel"), kind="ReportMetricsProfile"
+    )
+    assert load_run_plan_data(json.loads(wire)).report_metrics == panels("Saved panel")
+    (unset,) = resolve_inputs(
+        SMOKE,
+        benchmark_profile="aiperf-smoke",
+        profiles_dir=catalog,
+        changes=("stages.collect=false",),
+    )
+    assert "report_metrics" not in unset.to_dict()
+
+    root = tmp_path / "bundle"
+    raw = root / "metrics/raw"
+    raw.mkdir(parents=True)
+    (raw / "throughput.json").write_text(json.dumps([{"timestamp": 10, "value": 2}]))
+    (root / "benchmark").mkdir()
+    (root / "benchmark/profile_export_aiperf.json").write_text(
+        json.dumps({"request_count": 4, "request_throughput": {"avg": 4.0}})
+    )
+    (root / "bundle.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "producer": "external",
+                "tool": "aiperf",
+                "evidence": {"benchmark": "benchmark", "metrics": "metrics"},
+            }
+        )
+    )
+    monkeypatch.setenv("BENCHFLOW_PROFILES_PATH", str(tmp_path / "does-not-exist"))
+    saved = report_run(
+        root, root / "saved.html", profile=plan.report_metrics
+    ).read_text()
+    assert "Saved panel" in saved and "Local panel" not in saved
+    for extra in [[], ["--profile", str(catalog / "cpu-kv-offload.yaml")]]:
+        target = root / "local.html"
+        result = CliRunner().invoke(
+            cli,
+            [
+                "report",
+                "run",
+                str(root),
+                "--output",
+                str(target),
+                "--profiles-dir",
+                str(catalog),
+                *extra,
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert "Local panel" in target.read_text()

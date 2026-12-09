@@ -596,6 +596,9 @@ def render_rhoai_manifest(plan: DeploymentSource) -> dict[str, Any]:
         "deployment/rhoai/llminferenceservice.yaml.j2",
         _rhoai_llminferenceservice_template_context(plan),
     )
+    if getattr(plan, "replay", None):
+        from ..replay.rhoai import apply_rhoai_defaults
+        apply_rhoai_defaults(plan, manifest)
     pod_spec = manifest["spec"]["template"]
     patch_runtime_pod(pod_spec["containers"][0], pod_spec, plan)
     return manifest

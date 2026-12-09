@@ -59,7 +59,7 @@ def collection_plan_for_release(
         )
     from ..contracts.models import BenchmarkProfile, Metadata
     from ..loaders import load_run_plan_data
-    from ..plans import benchmark_for_release
+    from ..plans import release_measurement_plan
 
     raw = read_object(plan_path)
     exact = isinstance(owner, ResolvedRunPlan) and owner.to_dict() == raw
@@ -79,7 +79,15 @@ def collection_plan_for_release(
         Metadata(measured.profiles.benchmark),
         measured.benchmark,
     )
-    candidate = benchmark_for_release(owner, workload)
+    candidate = release_measurement_plan(owner, workload)
+    if isinstance(owner, ResolvedRunPlan) and owner.replay is not None:
+        from ..replay.locking import seal_release_measurement
+
+        if measured.replay is None:
+            raise ValidationError(
+                "This benchmark bundle belongs to a different deployment or execution"
+            )
+        candidate = seal_release_measurement(candidate, owner, recorded=measured.replay)
     if not _same_benchmark_inputs(candidate.to_dict(), raw):
         raise ValidationError(
             "This benchmark bundle belongs to a different deployment or execution"

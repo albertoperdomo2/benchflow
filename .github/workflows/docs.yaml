@@ -18,9 +18,23 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: python -m pip install '.[docs]' pytest
+      - name: Build and install the distributable wheel
+        run: |
+          python -m pip wheel --no-deps . --wheel-dir "${RUNNER_TEMP}/wheel"
+          wheels=("${RUNNER_TEMP}"/wheel/benchflow-*.whl)
+          python -m pip install "${wheels[0]}[docs]" pytest
+      - name: Check installed profiles outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          bflow profiles show guidellm-smoke --kind benchmark > /dev/null
+          bflow profiles show vllm --kind deployment > /dev/null
       - run: python -m pytest -q tests/test_documentation_examples.py
       - run: python -m sphinx -W --keep-going -b html -d "${RUNNER_TEMP}/doctrees" docs/site "${RUNNER_TEMP}/site"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchflow-wheel
+          path: ${{ runner.temp }}/wheel/*.whl
+          if-no-files-found: error
       - uses: actions/upload-pages-artifact@v4
         with:
           path: ${{ runner.temp }}/site

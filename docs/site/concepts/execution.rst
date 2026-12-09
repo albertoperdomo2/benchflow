@@ -27,6 +27,14 @@ The deployment reference identifies the release, namespace and ownership
 needed for cleanup. If a model is retained for reuse, inspect its reservation
 before scheduling more GPU work.
 
+For a sealed llm-d deployment, platform setup and deploy read
+``.benchflow-replay/`` from the execution namespace's results claim. Model
+download and benchmarking read that directory from the workload namespace's
+models claim. When moving a replay pack to a disconnected target, preload the
+Git bundle and chart blobs on the first claim and model, tokenizer and workload
+blobs on the second. Both locations are used when management and workloads
+share a cluster as well. Workers verify their inputs before use.
+
 Choosing an entry point
 -----------------------
 

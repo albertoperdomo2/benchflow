@@ -47,7 +47,9 @@ def _run_cli_block(script: str) -> None:
             Path(destination).write_text(output)
 
 
-def test_quickstarts_from_the_public_site(tmp_path, monkeypatch):
+def test_quickstarts_from_the_public_site(tmp_path, monkeypatch, replay_origins):
+    from benchflow.contracts.transport import unpack_run_plan
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("KUBECONFIG", str(tmp_path / "no-cluster"))
@@ -68,11 +70,13 @@ def test_quickstarts_from_the_public_site(tmp_path, monkeypatch):
     assert plan["deployment"]["platform"] == "vllm"
     rendered = yaml.safe_load(Path("pipelinerun.yaml").read_text())
     assert (
-        json.loads(
-            next(
-                p["value"]
-                for p in rendered["spec"]["params"]
-                if p["name"] == "RUN_PLAN"
+        unpack_run_plan(
+            json.loads(
+                next(
+                    p["value"]
+                    for p in rendered["spec"]["params"]
+                    if p["name"] == "RUN_PLAN"
+                )
             )
         )
         == plan
@@ -126,11 +130,11 @@ def test_existing_endpoint_quickstart_uses_the_local_runner(tmp_path, monkeypatc
     assert Path("external-run/reports/run.html").stat().st_size > 1000
 
 
-def test_direct_matrix_example_is_equivalent_to_an_experiment(tmp_path):
+def test_direct_matrix_example_is_equivalent_to_an_experiment(tmp_path, replay_origins):
     line = next(
         line.strip()
         for line in (SITE / "concepts/profiles.rst").read_text().splitlines()
-        if "--model model-a" in line
+        if "--name smoke-matrix" in line
     )
     direct = json.loads(_bflow(*shlex.split(line)[1:]))
     path = tmp_path / "matrix.yaml"
@@ -138,9 +142,9 @@ def test_direct_matrix_example_is_equivalent_to_an_experiment(tmp_path):
         yaml.safe_dump(
             {
                 "kind": "Experiment",
-                "metadata": {"name": "model-a"},
+                "metadata": {"name": "smoke-matrix"},
                 "spec": {
-                    "model": {"name": ["model-a", "model-b"]},
+                    "model": {"name": ["Qwen/Qwen3-0.6B", "Qwen/Qwen3-1.7B"]},
                     "deployment_profile": "vllm",
                     "benchmark_profile": "guidellm-smoke",
                     "metrics_profile": "default",

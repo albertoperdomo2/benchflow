@@ -1,6 +1,7 @@
 """Experiment resolution and execution commands."""
 
 from pathlib import Path
+import os
 import click
 
 from ..cluster import CommandError, get_current_namespace
@@ -114,14 +115,36 @@ def experiment_validate(**selection):
 
 @experiment_group.command("resolve")
 @experiment_options
+@click.option(
+    "--benchflow-image", help="Runner image to lock when resolving a new Experiment."
+)
 @click.option("--format", "fmt", type=click.Choice(["yaml", "json"]), default="yaml")
-def experiment_resolve(fmt, **selection):
+def experiment_resolve(fmt, benchflow_image, **selection):
     """Print an immutable RunPlan or an array of matrix plans."""
-    plans = [plan.to_dict() for plan in resolve_inputs(**selection)]
+    plans = [
+        plan.to_dict()
+        for plan in resolve_inputs(
+            seal=True, benchflow_image=benchflow_image, **selection
+        )
+    ]
     click.echo(dump(plans[0] if len(plans) == 1 else plans, fmt))
 
 
+@experiment_group.command("pack")
+@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "--output", "-o", required=True, type=click.Path(file_okay=False, path_type=Path)
+)
+def experiment_pack(source, output):
+    """Export a saved RunPlan and its verified images, sources and workload bytes."""
+    from ..replay.pack import write_pack
+
+    write_pack(resolve_inputs(source), output)
+    click.echo(str(output))
+
+
 def _manifest(plans, image):
+    image = None if plans[0].replay else image or os.environ.get("BENCHFLOW_IMAGE")
     if len(plans) == 1:
         return render_execution_manifest(plans[0], benchflow_image=image)
     return render_matrix_execution_manifest(plans, benchflow_image=image)
@@ -129,11 +152,12 @@ def _manifest(plans, image):
 
 @experiment_group.command("render")
 @experiment_options
-@click.option("--benchflow-image", envvar="BENCHFLOW_IMAGE")
+@click.option("--benchflow-image", help="Runner image to lock for a new Experiment.")
 @click.option("--format", "fmt", type=click.Choice(["yaml", "json"]), default="yaml")
 def experiment_render(benchflow_image, fmt, **selection):
     """Print the Tekton PipelineRun without submitting it."""
-    click.echo(dump(_manifest(resolve_inputs(**selection), benchflow_image), fmt))
+    plans = resolve_inputs(seal=True, benchflow_image=benchflow_image, **selection)
+    click.echo(dump(_manifest(plans, benchflow_image), fmt))
 
 
 def _submit(manifest, namespace, follow, output):
@@ -146,12 +170,26 @@ def _submit(manifest, namespace, follow, output):
 
 @experiment_group.command("run")
 @experiment_options
-@click.option("--benchflow-image", envvar="BENCHFLOW_IMAGE")
+@click.option("--benchflow-image", help="Runner image to lock for a new Experiment.")
 @click.option("--follow", is_flag=True)
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path))
 def experiment_run(benchflow_image, follow, output, **selection):
     """Submit one execution or a matrix supervisor."""
-    plans = resolve_inputs(configure=True, **selection)
+    from ..replay.inputs import require_portable_submission
+
+    plans = resolve_inputs(
+        configure=True, seal=True, benchflow_image=benchflow_image, **selection
+    )
+    source = selection.get("source")
+    from_pack = bool(source and source.is_dir())
+    if any(plan.replay is None for plan in plans):
+        click.echo(
+            "Historical RunPlan. The original execution did not record image and workload digests.",
+            err=True,
+        )
+    for plan in plans:
+        if plan.replay:
+            require_portable_submission(plan.replay.inputs, cache_preloaded=from_pack)
     return _submit(
         _manifest(plans, benchflow_image), plans[0].execution.namespace, follow, output
     )
@@ -167,15 +205,18 @@ def experiment_run(benchflow_image, follow, output, **selection):
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path))
 @click.option(
     "--benchflow-image",
-    envvar="BENCHFLOW_IMAGE",
-    help="Override the image recorded by the original execution.",
+    help="Select the runner for an execution whose historical plan has no image lock.",
 )
 def experiment_rerun(identifier, namespace, status, follow, output, benchflow_image):
     """Submit a new execution from the recorded plans of a completed run."""
-    namespace = namespace or get_current_namespace()
+    if not namespace and not Path(identifier).is_file():
+        namespace = get_current_namespace()
+    manifest = render_rerun(
+        namespace or "", identifier, status, benchflow_image=benchflow_image
+    )
     return _submit(
-        render_rerun(namespace, identifier, status, benchflow_image=benchflow_image),
-        namespace,
+        manifest,
+        manifest["metadata"].get("namespace") or namespace,
         follow,
         output,
     )

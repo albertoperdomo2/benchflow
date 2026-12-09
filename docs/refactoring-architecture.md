@@ -461,7 +461,7 @@ A test checks every pipeline parameter binding against the task's declared param
   - the override-only fields `remove_requests` and `remove_limits` keep their current meaning and are unrelated to inheritance
 
   A difference inside a list field such as `vllm_args` still restates the whole list.
-- **Search path:** built-in profiles ship in the package under `assets/profiles/`. User directories come from `--profiles-dir` or `BENCHFLOW_PROFILES_PATH`. A user profile with the same name as a built-in one is an error, so nothing is shadowed silently.
+- **Search path:** built-in profiles ship in the package under `assets/profiles/`. The first matching kind and name wins in the explicit directory (or environment directories in order), the current BenchFlow checkout or local source installation, then the wheel. Duplicate definitions in one directory are errors. An override may extend its lower-priority namesake.
 - **Study material moves out:** study profiles and experiments (KV fallback, EPP tracing, other one-off campaigns) leave the built-in set ([open items](#14-open-items)).
 - **`report-metrics` becomes a proper profile kind** with `apiVersion` and `kind`, selectable by name.
 
@@ -491,6 +491,10 @@ Build the site with Sphinx and the Read the Docs theme. Use accessible navigatio
 - Standalone releases carry a deployment owner with their sealed serving configuration and hold a reservation on registered targets. The bootstrap roles configure execution, deployment and coordination namespaces, credentials and persistent claims. Direct serving uses the platform identifier `vllm`. [Lifecycle guide](site/guides/lifecycle.rst) · [Cluster guide](site/guides/cluster.rst)
 - The wheel carries the base profile and Tekton catalogs. Single-parent inheritance and an opt-in study catalog replace duplicate definitions. The missing 24 GiB RHOAI offload profile now resolves. LMCache examples require a supplied runtime image. [Study catalog](../studies/README.md)
 - The searchable GitHub Pages site has working quickstarts, an extension guide, troubleshooting and a CLI reference generated from Click. [Site source](site/index.rst) · [Build and deployment workflow](../.github/workflows/docs.yaml)
+
+A laptop wheel includes the shipped profile catalog. A source checkout adds a separate `profiles/` directory, and an explicit `--profiles-dir` selects the highest-priority catalog for one invocation. A same-name profile can extend the lower-priority definition. The resolved plan carries the resulting configuration and report panel selection. [Profiles and overrides](site/concepts/profiles.rst)
+
+New Experiment executions seal their runner and serving images, Tekton definitions, model and tokenizer file inventories, workload inputs and platform-specific dependencies. The same RunPlan drives first execution and replay. A transport pack carries the referenced bytes for disconnected use. Historical plans retain their original contract. Cluster credentials, scheduling, physical infrastructure and external endpoint state stay with the execution environment. [RunPlan replay and offline packs](site/concepts/profiles.rst#what-a-saved-runplan-preserves)
 
 The December 7 parity review includes the Mooncake restore buffer, eviction watermark and Qwen rerun example from the original `main` through `aa54b85`. Native report comparisons use a selectable baseline and can include a report-metrics profile. GuideLLM and Forge accept historical comparison CSVs. GuideLLM can also export SVG, PNG and PDF figures. A simulator records zero physical GPUs across collection, comparison and MLflow restoration. MLflow restoration preserves the recorded run lifetime, failed-load evidence and searchable parameters. Platform collectors own their diagnostics and all HTML reports share an offline document renderer. [Extension guide](site/guides/extending.rst) · [Migration guide](site/guides/upgrading.rst)
 

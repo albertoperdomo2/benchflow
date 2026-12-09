@@ -128,6 +128,10 @@ def download_model(
     models_storage_path: Path,
     skip_if_exists: bool = True,
 ) -> Path:
+    if getattr(plan, "replay", None) is not None:
+        from .replay.inputs import materialize_model
+
+        return materialize_model(plan, models_storage_path)
     return download_model_files(
         plan.model,
         model_storage(plan),

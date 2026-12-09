@@ -56,6 +56,8 @@ spec:
         - name: PIPELINE_RUN_NAME
           value: $(context.pipelineRun.name)
       workspaces:
+        - name: replay-cache
+          workspace: results
         - name: target-kubeconfig
           workspace: target-kubeconfig
     - name: download-model
@@ -103,6 +105,8 @@ spec:
         - name: PIPELINE_RUN_NAME
           value: $(context.pipelineRun.name)
       workspaces:
+        - name: replay-cache
+          workspace: results
         - name: bundle
           workspace: results
           subPath: $(context.pipelineRun.name)
@@ -155,6 +159,8 @@ spec:
         - name: bundle
           workspace: results
           subPath: $(context.pipelineRun.name)
+        - name: models-storage
+          workspace: models-storage
         - name: target-kubeconfig
           workspace: target-kubeconfig
     - name: collect-artifacts

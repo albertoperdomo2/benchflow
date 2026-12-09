@@ -7,10 +7,12 @@ BenchFlow benchmarks LLM inference endpoints and turns the results into reports.
 
 ## Check an existing endpoint
 
-Install the CLI from a checkout with Python 3.12 or newer. Give it the base URL of a reachable OpenAI-compatible server to list its advertised model IDs.
+Download and unpack the `benchflow-wheel` artifact from a successful Documentation workflow run. Install it in a Python 3.12 or newer environment. The wheel includes the profile catalog. [Documentation workflow runs](https://github.com/albertoperdomo2/benchflow/actions/workflows/docs.yaml)
+
+Give the CLI the base URL of a reachable OpenAI-compatible server to list its advertised model IDs.
 
 ```bash
-python -m pip install .
+python -m pip install ./benchflow-0.1.0-py3-none-any.whl
 bflow benchmark check --target-url http://127.0.0.1:8000
 ```
 
@@ -34,19 +36,20 @@ bflow report run ./baseline
 
 ## Start with an experiment
 
-Resolve and render a shipped example locally.
+Resolve an experiment by profile name from any directory. Resolving image tags uses `skopeo` and access to the selected registry.
 
 ```bash
-bflow experiment validate experiments/smoke/qwen3-06b-vllm-smoke.yaml
-bflow experiment resolve experiments/smoke/qwen3-06b-vllm-smoke.yaml --format json > runplan.json
+bflow experiment resolve --model Qwen/Qwen3-0.6B --deployment-profile vllm --benchmark-profile guidellm-smoke --metrics-profile default --format json > runplan.json
 bflow experiment render runplan.json > pipelinerun.yaml
 ```
 
-On an onboarded cluster, submit the experiment with `bflow experiment run`. Kueue admits workloads against target capacity. Tekton runs the selected stages and finalizes each bundle. Control and serving can share a cluster or use a management cluster with remote GPU targets. [First experiment](docs/site/getting-started/first-experiment.rst) · [Cluster installation](docs/site/guides/cluster.rst)
+On an onboarded cluster, submit the saved plan with `bflow experiment run runplan.json`. Kueue admits workloads against target capacity. Tekton runs the selected stages and finalizes each bundle. Control and serving can share a cluster or use a management cluster with remote GPU targets. [First experiment](docs/site/getting-started/first-experiment.rst) · [Cluster installation](docs/site/guides/cluster.rst)
 
-Deploy a model with a deployment profile, collect pod logs by label, or query Prometheus for a time range. The results use the same bundle as a managed experiment. The built-in profiles ship in the wheel. Hardware-specific tracing and KV fallback studies use an additional catalog. [Commands and required inputs](docs/site/concepts/execution.rst) · [Standalone examples](docs/site/guides/lifecycle.rst) · [Studies](studies/README.md)
+Deploy a model with a deployment profile, collect pod logs by label, or query Prometheus for a time range. The results use the same bundle as a managed experiment. A source install picks up the checkout’s `profiles/` overrides. Use `--profiles-dir ./team-profiles` to select your own catalog from any installation. Hardware-specific tracing and KV fallback studies use an additional catalog. [Commands and required inputs](docs/site/concepts/execution.rst) · [Standalone examples](docs/site/guides/lifecycle.rst) · [Studies](studies/README.md)
 
 ## Documentation and development
+
+From a checkout, install the CLI with `python -m pip install -e .`. To produce a distributable wheel, use `python -m pip wheel --no-deps . -w dist`.
 
 Build the searchable GitHub Pages site locally with the same strict settings as CI.
 

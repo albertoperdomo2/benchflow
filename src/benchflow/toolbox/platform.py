@@ -222,6 +222,34 @@ def setup_platform(
                     _write_state_path(state_path, state)
                     return state
 
+                if plan.deployment.platform == "llm-d" and getattr(
+                    plan, "replay", None
+                ):
+                    # Changing a recipe commit can leave an existing gateway fully
+                    # usable. Preserve the installer ownership for eventual teardown.
+                    if (installed_key and not installed_setup_state) or (
+                        installed_setup_state
+                        and (
+                            installed_setup_state.get("installing")
+                            or installed_setup_state.get("platform") != "llm-d"
+                        )
+                    ):
+                        raise ValidationError(
+                            "Reconcile the existing platform with bflow platform before this sealed llm-d run"
+                        )
+                    state = platform_for(plan).setup(
+                        plan, previous=installed_setup_state
+                    )
+                    return _prepare_shared_services(
+                        plan,
+                        kubectl_cmd,
+                        state,
+                        requested_key=requested_key,
+                        state_path=state_path,
+                        replace_cache=installed_key != requested_key
+                        and bool(LMCACHE.identity(plan)),
+                    )
+
                 if installed_key == requested_key and installed_setup_state:
                     installed_setup_state = _ensure_llmd_main_repo_head(
                         plan,

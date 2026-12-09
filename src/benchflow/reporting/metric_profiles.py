@@ -359,8 +359,10 @@ def _reference_lines_from_raw(
     return reference_lines
 
 
-def load_report_metrics_spec(path: Path) -> ReportMetricsSpec:
-    document = file_document(path)
+def load_report_metrics_spec(
+    path: Path, *, profiles_dir: Path | None = None
+) -> ReportMetricsSpec:
+    document = file_document(path, profiles_dir)
     payload = (
         document["spec"] if document.get("kind") == "ReportMetricsProfile" else document
     )
@@ -742,12 +744,9 @@ def find_metrics_artifacts_dir(root: Path) -> Path | None:
 
 def build_run_metric_panels(
     *,
-    metrics_yaml_path: Path | None,
-    metrics_dir: Path | None,
+    spec: ReportMetricsSpec,
+    metrics_dir: Path,
 ) -> list[ComparisonMetricPanel]:
-    if metrics_yaml_path is None or metrics_dir is None:
-        return []
-    spec = load_report_metrics_spec(metrics_yaml_path)
     panels = [
         _build_run_metric_panel(spec=metric, metrics_dir=metrics_dir)
         for metric in spec.metrics

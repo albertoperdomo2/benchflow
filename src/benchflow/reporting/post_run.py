@@ -23,6 +23,8 @@ def generate_post_run_reports(
     output: Path | None = None,
     title: str | None = None,
     figures_dir: Path | None = None,
+    profile: dict | None = None,
+    profiles_dir: Path | None = None,
 ) -> PostRunReports:
     errors = []
     benchmark = tracing = None
@@ -31,6 +33,8 @@ def generate_post_run_reports(
             artifacts_dir,
             output or artifacts_dir / "reports/run.html",
             title=title,
+            profile=profile,
+            profiles_dir=profiles_dir,
             **({"figures_dir": figures_dir} if figures_dir is not None else {}),
         )
     except Exception as exc:

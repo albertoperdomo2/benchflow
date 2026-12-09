@@ -70,14 +70,22 @@ def resolve_inputs(
     timeout: str | None = None,
     changes: tuple[str, ...] = (),
     configure: bool | Callable[[ResolvedRunPlan], bool] = False,
+    seal: bool = False,
+    benchflow_image: str | None = None,
 ) -> list[ResolvedRunPlan]:
     if source and run_plan_json:
         raise ValidationError("Choose either an input file or --run-plan-json")
+    packed = None
     if run_plan_json is not None:
         try:
             raw = json.loads(run_plan_json)
         except ValueError as exc:
             raise ValidationError(f"Invalid RunPlan JSON: {exc}") from exc
+    elif source is not None and source.is_dir():
+        from ..replay.pack import read_pack
+
+        packed = read_pack(source)
+        raw = [plan.to_dict() for plan in packed]
     elif source is not None:
         raw = read_document(source)
     else:
@@ -109,7 +117,19 @@ def resolve_inputs(
             isinstance(item, dict) and item.get("kind") == "RunPlan" for item in items
         ):
             raise ValidationError("Expected a RunPlan or a nonempty array of RunPlans")
-        return [load_run_plan_data(item) for item in items]
+        plans = (
+            packed
+            if packed is not None
+            else [load_run_plan_data(item) for item in items]
+        )
+        if benchflow_image and any(
+            plan.replay and plan.replay.runner_image != benchflow_image
+            for plan in plans
+        ):
+            raise ValidationError(
+                "The runner image differs from the sealed RunPlan. Resolve a new Experiment to change it."
+            )
+        return plans
     if not isinstance(raw, dict) or raw.get("kind") != "Experiment":
         raise ValidationError("Expected an Experiment or RunPlan document")
     spec, metadata = raw.setdefault("spec", {}), raw.setdefault("metadata", {})
@@ -150,8 +170,12 @@ def resolve_inputs(
     if configure:
         from ..kube.namespaces import configure_plan
 
-        return [
+        plans = [
             configure_plan(plan) if configure is True or configure(plan) else plan
             for plan in plans
         ]
+    if seal:
+        from ..replay.locking import seal_plans
+
+        return seal_plans(plans, benchflow_image=benchflow_image)
     return plans

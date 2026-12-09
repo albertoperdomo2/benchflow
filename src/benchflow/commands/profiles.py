@@ -9,7 +9,7 @@ from .shared import dump, format_profile_list
 
 @click.group("profiles")
 def profiles_group():
-    """Inspect installed profiles and additional profile directories."""
+    """Inspect the effective profiles from installed, checkout and user catalogs."""
 
 
 @profiles_group.command("list")

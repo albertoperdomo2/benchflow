@@ -26,7 +26,7 @@ from ..reporting.html import (
     render_report_html as _render_report_html,
 )
 
-from ..resources import builtin_profiles
+from ..config.profiles import AIPERF_REPORT_PROFILE, named_document
 
 
 from ..benchmarks.readers.aiperf import _nested_metric_value
@@ -39,6 +39,8 @@ from ..contracts.models import ValidationError
 from ..reporting.metric_profiles import (
     build_run_metric_panels,
     find_metrics_artifacts_dir,
+    load_report_metrics_spec,
+    parse_report_metrics_spec,
 )
 
 if TYPE_CHECKING:
@@ -507,18 +509,6 @@ def _summary_table_figure(summary: dict[str, Any]) -> go.Figure:
     return figure
 
 
-def _default_report_metrics_yaml_path() -> Path | None:
-    return builtin_profiles() / "report-metrics/cpu-kv-offload.yaml"
-
-
-def _resolved_run_report_metrics_yaml_path(
-    metrics_yaml_path: Path | None,
-) -> Path | None:
-    if metrics_yaml_path is not None:
-        return metrics_yaml_path
-    return _default_report_metrics_yaml_path()
-
-
 def read_run_evidence(
     artifacts_dir: Path,
     benchmark_path: Path | None,
@@ -602,6 +592,8 @@ def generate_run_report(
     output_dir: Path | None,
     output_file: Path | None,
     metrics_yaml_path: Path | None = None,
+    profile: dict | None = None,
+    profiles_dir: Path | None = None,
     benchmark_path: Path | None = None,
     manifest: BundleManifest | None = None,
     title: str | None = None,
@@ -623,19 +615,26 @@ def generate_run_report(
     )
     distributions = session_analysis["distributions"]
     session_metrics = session_analysis["session_metrics"]
-    report_metrics_yaml_path = _resolved_run_report_metrics_yaml_path(metrics_yaml_path)
-    metric_panels = [
-        panel
-        for panel in build_run_metric_panels(
-            metrics_yaml_path=report_metrics_yaml_path,
-            metrics_dir=(
-                artifacts_dir / manifest.evidence["metrics"]
-                if manifest and "metrics" in manifest.evidence
-                else find_metrics_artifacts_dir(artifacts_dir)
-            ),
+    metrics_dir = (
+        artifacts_dir / manifest.evidence["metrics"]
+        if manifest and "metrics" in manifest.evidence
+        else find_metrics_artifacts_dir(artifacts_dir)
+    )
+    metric_panels = []
+    if metrics_dir is not None:
+        if metrics_yaml_path is not None:
+            panel_spec = load_report_metrics_spec(
+                metrics_yaml_path, profiles_dir=profiles_dir
+            )
+        else:
+            if profile is None:
+                profile = named_document(
+                    AIPERF_REPORT_PROFILE, "report-metrics", profiles_dir
+                ).data["spec"]
+            panel_spec = parse_report_metrics_spec(profile)
+        metric_panels = build_run_metric_panels(
+            spec=panel_spec, metrics_dir=metrics_dir
         )
-        if list(getattr(panel, "traces", []) or [])
-    ]
 
     figures = [_summary_table_figure(summary)] if summary else []
     for metric_name, distribution_title in (

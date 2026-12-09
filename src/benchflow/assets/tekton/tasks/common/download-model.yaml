@@ -29,6 +29,8 @@ spec:
       image: $(params.IMAGE)
       imagePullPolicy: Always
       env:
+        - name: BENCHFLOW_REPLAY_CACHE
+          value: $(workspaces.models-storage.path)/.benchflow-replay
         - name: HF_TOKEN
           valueFrom:
             secretKeyRef:

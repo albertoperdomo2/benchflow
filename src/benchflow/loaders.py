@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +11,13 @@ from typing import Any
 from .llmd_layout import validate_repo_ref
 from .platforms.options import platform_options
 from .config.schema import validate_experiment_fields
-from .config.profiles import documents, file_document, read_mapping
+from .config.profiles import (
+    AIPERF_REPORT_PROFILE,
+    documents,
+    file_document,
+    named_document,
+    read_mapping,
+)
 from .contracts.deployment import (
     DeploymentRequest,
     DeploymentSource,
@@ -1379,9 +1385,9 @@ def _platform_id(value: object) -> str:
 
 
 def load_deployment_profile(
-    path: Path, *, raw: dict | None = None
+    path: Path, *, raw: dict | None = None, profiles_dir: Path | None = None
 ) -> DeploymentProfile:
-    raw = file_document(path) if raw is None else raw
+    raw = file_document(path, profiles_dir) if raw is None else raw
     if raw.get("kind") != "DeploymentProfile":
         raise ValidationError(f"{path} is not a DeploymentProfile")
 
@@ -1423,8 +1429,10 @@ def load_deployment_profile(
     )
 
 
-def load_benchmark_profile(path: Path, *, raw: dict | None = None) -> BenchmarkProfile:
-    raw = file_document(path) if raw is None else raw
+def load_benchmark_profile(
+    path: Path, *, raw: dict | None = None, profiles_dir: Path | None = None
+) -> BenchmarkProfile:
+    raw = file_document(path, profiles_dir) if raw is None else raw
     if raw.get("kind") != "BenchmarkProfile":
         raise ValidationError(f"{path} is not a BenchmarkProfile")
 
@@ -1533,8 +1541,10 @@ def _metrics_spec(spec: dict, field: str, prometheus_url: str) -> MetricsProfile
     )
 
 
-def load_metrics_profile(path: Path, *, raw: dict | None = None) -> MetricsProfile:
-    raw = file_document(path) if raw is None else raw
+def load_metrics_profile(
+    path: Path, *, raw: dict | None = None, profiles_dir: Path | None = None
+) -> MetricsProfile:
+    raw = file_document(path, profiles_dir) if raw is None else raw
     if raw.get("kind") != "MetricsProfile":
         raise ValidationError(f"{path} is not a MetricsProfile")
 
@@ -1689,9 +1699,14 @@ def _run_plan_metrics(
 
 
 def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
+    from .contracts.replay import ReplayLock
+    from .contracts.transport import unpack_run_plan
+
+    raw = unpack_run_plan(raw)
     if raw.get("kind") != "RunPlan":
         raise ValidationError("document is not a RunPlan")
 
+    lock = ReplayLock.from_plan(raw)
     metadata = parse_metadata(raw)
     model = parse_model_spec(raw.get("model") or {})
     model_names = normalize_model_names(model.name, "model.name")
@@ -1718,9 +1733,18 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
     benchmark_raw = raw.get("benchmark") or {}
     benchmark = _resolved_benchmark_profile_spec_from_dict(benchmark_raw)
 
+    report_metrics = raw.get("report_metrics")
+    if report_metrics is not None:
+        from .reporting.metric_profiles import parse_report_metrics_spec
+
+        parse_report_metrics_spec(report_metrics)
     plan = ResolvedRunPlan(
+        report_metrics=report_metrics,
         resources=NamespaceResources.from_dict(raw.get("resources")),
-        api_version=str(raw.get("apiVersion", "benchflow.io/v1alpha1")),
+        api_version=str(
+            raw.get("api_version", raw.get("apiVersion", "benchflow.io/v1alpha1"))
+        ),
+        replay=lock,
         kind="RunPlan",
         metadata=metadata,
         profiles=profiles,
@@ -1755,6 +1779,10 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
 
     if plan.stages.benchmark:
         validate_replay_target(plan)
+    if lock is not None:
+        from .replay.locking import validate_locked_plan
+
+        validate_locked_plan(plan)
     return validate_features(plan)
 
 
@@ -1776,18 +1804,25 @@ class ProfileIndexEntry:
 def list_profile_entries(
     profiles_dir: Path | None = None, *, kind: str | None = None
 ) -> list[ProfileIndexEntry]:
+    from .resources import builtin_profiles
+
+    shipped = builtin_profiles().resolve()
     entries: list[ProfileIndexEntry] = []
 
     selected = documents(profiles_dir, kinds=(kind,) if kind else ())
     for (kind, name), document in selected.items():
         spec = document.data["spec"]
-        relative_path = str(document.path.relative_to(document.root))
+        display_path = str(
+            document.path.relative_to(shipped)
+            if document.root == shipped
+            else document.path
+        )
         if kind == "ReportMetricsProfile":
             entries.append(
                 ProfileIndexEntry(
                     name,
                     "report-metrics",
-                    relative_path,
+                    display_path,
                     {"metric_count": len(spec.get("metrics", []))},
                 )
             )
@@ -1798,7 +1833,7 @@ def list_profile_entries(
             }
             entries.append(
                 ProfileIndexEntry(
-                    name=name, kind="deployment", path=relative_path, details=details
+                    name=name, kind="deployment", path=display_path, details=details
                 )
             )
         elif kind == "BenchmarkProfile":
@@ -1831,7 +1866,7 @@ def list_profile_entries(
                     details["profile"] = str(profile or "")
             entries.append(
                 ProfileIndexEntry(
-                    name=name, kind="benchmark", path=relative_path, details=details
+                    name=name, kind="benchmark", path=display_path, details=details
                 )
             )
         elif kind == "MetricsProfile":
@@ -1841,7 +1876,7 @@ def list_profile_entries(
             }
             entries.append(
                 ProfileIndexEntry(
-                    name=name, kind="metrics", path=relative_path, details=details
+                    name=name, kind="metrics", path=display_path, details=details
                 )
             )
 
@@ -1861,6 +1896,22 @@ class ProfileCatalog:
     deployments: dict[str, DeploymentProfile]
     benchmarks: dict[str, BenchmarkProfile]
     metrics: dict[str, MetricsProfile]
+    profiles_dir: Path | None = None
+    _report_profiles: dict[str, dict] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def aiperf_report_profile(self) -> dict:
+        if AIPERF_REPORT_PROFILE not in self._report_profiles:
+            from .reporting.metric_profiles import parse_report_metrics_spec
+
+            document = named_document(
+                AIPERF_REPORT_PROFILE, "report-metrics", self.profiles_dir
+            )
+            spec = document.data["spec"]
+            parse_report_metrics_spec(spec)
+            self._report_profiles[AIPERF_REPORT_PROFILE] = spec
+        return self._report_profiles[AIPERF_REPORT_PROFILE]
 
     @classmethod
     def load(
@@ -1902,7 +1953,12 @@ class ProfileCatalog:
                 profile = load_metrics_profile(path, raw=raw)
                 metrics[profile.metadata.name] = profile
 
-        return cls(deployments=deployments, benchmarks=benchmarks, metrics=metrics)
+        return cls(
+            deployments=deployments,
+            benchmarks=benchmarks,
+            metrics=metrics,
+            profiles_dir=profiles_dir,
+        )
 
     def require_deployment(self, name: str) -> DeploymentProfile:
         if name not in self.deployments:

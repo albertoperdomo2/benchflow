@@ -187,10 +187,24 @@ def finalize(
         )
     manifest = attempt("record deployment outcome", record)
     if publish:
+        panel_options = {}
+        if plan.benchmark.tool in {"aiperf", "agentx"}:
+            if plan.report_metrics is not None:
+                panel_options["profile"] = plan.report_metrics
+            else:
+                # Earlier plans used the bundled default. Keep replay independent
+                # of the active checkout and user catalog on the execution host.
+                from ..resources import builtin_profiles
+
+                panel_options["metrics_yaml_path"] = (
+                    builtin_profiles() / "report-metrics/cpu-kv-offload.yaml"
+                )
         attempt(
             "generate report",
             lambda: report_run(
-                root, root / "reports" / "full_run_artifacts_report.html"
+                root,
+                root / "reports" / "full_run_artifacts_report.html",
+                **panel_options,
             ),
         )
         manifest = attempt("record final outcome", record)

@@ -29,6 +29,9 @@ from ..node_exclusive import NODE_EXCLUSIVE_RELEASE_LABEL, lease_owner
 from ..plans import scope_execution_release, scope_matrix_child_release
 from ..platform_state import setup_key_for_plan
 from .matrix_payloads import (
+    _run_plans_json_from_manifest,
+    expand_matrix_payload,
+    is_matrix_manifest,
     adopt_matrix_run_plans_configmap,
     create_matrix_results_configmap,
     delete_matrix_run_plans_configmap,
@@ -37,7 +40,9 @@ from .matrix_payloads import (
 )
 from .matrix_results import print_matrix_results_summary
 from ..ui import detail, step, success, warning
-from .tekton import TektonOrchestrator, cancellation_requested
+from ..contracts.transport import run_plan_argument
+from .templates import recorded_pipeline_name
+from .tekton import TektonOrchestrator, cancellation_requested, pipeline_parameter
 
 DEFAULT_EXECUTION_NAME = "benchflow-e2e"
 DEFAULT_MATRIX_EXECUTION_NAME = "benchflow-matrix"
@@ -48,14 +53,16 @@ MATRIX_SIZE_LABEL = "benchflow.io/matrix-size"
 _TEKTON = TektonOrchestrator()
 
 
-def _materialize_execution_name(manifest: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def _materialize_execution_name(
+    manifest: dict[str, Any], namespace: str | None = None
+) -> tuple[dict[str, Any], str]:
     rendered = copy.deepcopy(manifest)
     metadata = rendered.setdefault("metadata", {})
     explicit_name = str(metadata.get("name") or "").strip()
     if explicit_name:
         labels = metadata.setdefault("labels", {})
         labels["benchflow.io/execution-name"] = explicit_name
-        _scope_manifest_run_plan(rendered, explicit_name)
+        _scope_manifest_run_plan(rendered, explicit_name, namespace)
         return rendered, explicit_name
 
     raw_prefix = str(metadata.get("generateName") or "benchflow-").strip().rstrip("-")
@@ -65,11 +72,13 @@ def _materialize_execution_name(manifest: dict[str, Any]) -> tuple[dict[str, Any
     metadata.pop("generateName", None)
     labels = metadata.setdefault("labels", {})
     labels["benchflow.io/execution-name"] = execution_name
-    _scope_manifest_run_plan(rendered, execution_name)
+    _scope_manifest_run_plan(rendered, execution_name, namespace)
     return rendered, execution_name
 
 
-def _scope_manifest_run_plan(manifest: dict[str, Any], execution_name: str) -> None:
+def _scope_manifest_run_plan(
+    manifest: dict[str, Any], execution_name: str, namespace: str | None = None
+) -> None:
     """Scope a single-run manifest's RunPlan to its concrete execution name."""
     params = (manifest.get("spec", {}) or {}).get("params", []) or []
     for param in params:
@@ -85,10 +94,15 @@ def _scope_manifest_run_plan(manifest: dict[str, Any], execution_name: str) -> N
                 "execution manifest has an invalid RUN_PLAN param"
             ) from exc
         plan = load_run_plan_data(payload)
+        if getattr(plan, "replay", None):
+            expected = render_execution_manifest(
+                plan,
+                execution_name=recorded_pipeline_name(manifest)
+                or DEFAULT_EXECUTION_NAME,
+            )
+            _validate_sealed_bindings(manifest, expected, namespace)
         scoped_plan = scope_execution_release(plan, execution_name=execution_name)
-        param["value"] = json.dumps(
-            scoped_plan.to_dict(), separators=(",", ":"), sort_keys=True
-        )
+        param["value"] = run_plan_argument(scoped_plan.to_dict())
         # Some shared services (LMCache) have execution-scoped compatibility.
         manifest.setdefault("metadata", {}).setdefault("annotations", {})[
             "benchflow.io/setup-key"
@@ -103,6 +117,42 @@ def _scope_manifest_run_plan(manifest: dict[str, Any], execution_name: str) -> N
                 scoped_plan.target_cluster.coordination_namespace
             )
         return
+
+
+def _validate_sealed_bindings(manifest, expected, namespace):
+    """Reject changes to the execution identity, admission request or sealed code before queuing."""
+    metadata = manifest["metadata"]
+    if (namespace and expected["metadata"]["namespace"] != namespace) or metadata.get(
+        "namespace"
+    ) != expected["metadata"]["namespace"]:
+        raise ValidationError(
+            "The submission namespace differs from the sealed RunPlan"
+        )
+    for key, value in expected["metadata"]["labels"].items():
+        if metadata.get("labels", {}).get(key) != value:
+            raise ValidationError(
+                f"PipelineRun label {key} differs from the sealed RunPlan"
+            )
+    spec = manifest["spec"]
+    for key in spec.keys() | expected["spec"].keys():
+        if key != "params" and spec.get(key) != expected["spec"].get(key):
+            raise ValidationError(f"PipelineRun {key} differs from the sealed RunPlan")
+    names = [param["name"] for param in spec["params"]]
+    allowed = {param["name"] for param in expected["spec"]["params"]}
+    if metadata.get("labels", {}).get(MATRIX_PARENT_EXECUTION_LABEL):
+        allowed.add(MATRIX_RESULTS_CONFIGMAP_PARAM)
+    if len(set(names)) != len(names) or set(names) - allowed:
+        raise ValidationError(
+            "Unexpected or duplicate PipelineRun parameters for the sealed RunPlan"
+        )
+    for param in expected["spec"]["params"]:
+        if (
+            param["name"] not in {"RUN_PLAN", "RUN_PLANS_CONFIGMAP"}
+            and pipeline_parameter(manifest, param["name"]) != param["value"]
+        ):
+            raise ValidationError(
+                f"PipelineRun {param['name']} differs from the sealed RunPlan"
+            )
 
 
 def _pending_execution_summary(namespace: str, name: str) -> dict[str, Any] | None:
@@ -335,7 +385,28 @@ def stream_execution_logs(
 
 
 def submit_execution_manifest(manifest: dict[str, Any], namespace: str) -> str:
-    manifest, execution_name = _materialize_execution_name(manifest)
+    manifest, execution_name = _materialize_execution_name(manifest, namespace)
+    if is_matrix_manifest(manifest):
+        raw = json.loads(_run_plans_json_from_manifest(manifest))
+        if (
+            isinstance(raw, dict)
+            and raw.get("kind") == "SealedMatrixPlans"
+            or (
+                isinstance(raw, list)
+                and raw
+                and isinstance(raw[0], dict)
+                and raw[0].get("replay")
+            )
+        ):
+            plans = [load_run_plan_data(data) for data in expand_matrix_payload(raw)]
+            expected = render_matrix_execution_manifest(
+                plans,
+                execution_name=recorded_pipeline_name(manifest)
+                or DEFAULT_MATRIX_EXECUTION_NAME,
+                child_execution_name=pipeline_parameter(manifest, "CHILD_PIPELINE_NAME")
+                or DEFAULT_EXECUTION_NAME,
+            )
+            _validate_sealed_bindings(manifest, expected, namespace)
     labels = {
         str(key): str(value)
         for key, value in (manifest.get("metadata", {}) or {}).get("labels", {}).items()

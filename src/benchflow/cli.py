@@ -52,9 +52,24 @@ for group in (
     cli.add_command(group)
 
 
+def _recorded_worker_plan(namespace: str, name: str) -> str:
+    from .orchestration.service import get_execution
+    from .orchestration.tekton import pipeline_parameter
+
+    plan = pipeline_parameter(get_execution(namespace, name), "RUN_PLAN")
+    if not plan:
+        raise ValidationError(f"PipelineRun {namespace}/{name} has no recorded RunPlan")
+    return plan
+
+
 def main(argv: list[str] | None = None) -> int:
+    from .contracts.transport import local_worker_args
+
     try:
-        result = cli.main(args=argv, prog_name="bflow", standalone_mode=False)
+        args = local_worker_args(
+            sys.argv[1:] if argv is None else argv, _recorded_worker_plan
+        )
+        result = cli.main(args=args, prog_name="bflow", standalone_mode=False)
     except KeyboardInterrupt:
         return 130
     except click.Abort:

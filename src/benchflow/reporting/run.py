@@ -27,6 +27,8 @@ def report_run(
     title: str | None = None,
     columns: int = 3,
     metrics_yaml_path: Path | None = None,
+    profile: dict | None = None,
+    profiles_dir: Path | None = None,
     figures_dir: Path | None = None,
 ) -> Path:
     """Write a standalone HTML report using only evidence in the bundle."""
@@ -36,6 +38,10 @@ def report_run(
     benchmark = bundle / location if location else None
     tool = TOOLS.get(manifest.tool)
     kind = tool.report_kind if tool else None
+    if profile is not None and kind != "aiperf":
+        raise ValidationError(
+            "Single-run panel profiles apply to AIPerf and AgentX results"
+        )
     partial = manifest.outcome in {"failed", "cancelled", "killed"}
     files = tool.reader.files(benchmark) if benchmark is not None and tool else ()
     if figures_dir is not None and (kind != "guidellm" or not files):
@@ -57,6 +63,8 @@ def report_run(
             output_dir=None,
             output_file=output,
             metrics_yaml_path=metrics_yaml_path,
+            profile=profile,
+            profiles_dir=profiles_dir,
             benchmark_path=benchmark,
             manifest=manifest,
             title=title,

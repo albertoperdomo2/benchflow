@@ -732,12 +732,33 @@ def benchmark_for_release(
 ) -> ResolvedRunPlan:
     """Measure an existing release with its sealed serving configuration."""
     if profile is None:
-        if isinstance(source, ResolvedRunPlan):
+        if not isinstance(source, ResolvedRunPlan):
+            raise ValidationError(
+                "This release was deployed independently. Supply --benchmark-profile to select its workload."
+            )
+        if source.replay is None or source.stages.benchmark:
             return source
-        raise ValidationError(
-            "This release was deployed independently. Supply --benchmark-profile to select its workload."
-        )
+        # A deploy-only sealed source recorded no client workload inputs.
+        from .contracts.models import Metadata
 
+        profile = BenchmarkProfile(
+            source.api_version,
+            "BenchmarkProfile",
+            Metadata(source.profiles.benchmark),
+            source.benchmark,
+        )
+    plan = release_measurement_plan(source, profile)
+    if isinstance(source, ResolvedRunPlan) and source.replay is not None:
+        from .replay.locking import seal_release_measurement
+
+        return seal_release_measurement(plan, source)
+    return plan
+
+
+def release_measurement_plan(
+    source: DeploymentSource, profile: BenchmarkProfile
+) -> ResolvedRunPlan:
+    """Compose the workload and its serving owner without reading external sources."""
     required = profile.spec.requirements.min_max_model_len
     _, configured = _strip_max_model_len(
         source.deployment.runtime.vllm_args,
@@ -755,12 +776,26 @@ def benchmark_for_release(
     if isinstance(source, ResolvedRunPlan):
         plan = replace(
             source,
+            replay=None,
+            report_metrics=source.report_metrics
+            if profile.spec.tool in {"aiperf", "agentx"}
+            else None,
             stages=stages,
             benchmark=profile.spec,
             profiles=replace(source.profiles, benchmark=profile.metadata.name),
             mlflow=replace(
                 source.mlflow,
-                tags={**source.mlflow.tags, "benchmark_profile": profile.metadata.name},
+                tags={
+                    **source.mlflow.tags,
+                    "benchmark_profile": profile.metadata.name,
+                    **(
+                        {
+                            "benchflow.deployment.owner_replay_sha256": source.replay.digest
+                        }
+                        if source.replay
+                        else {}
+                    ),
+                },
             ),
         )
     else:
@@ -1474,6 +1509,8 @@ def resolve_run_plan(
     )
     if plan.stages.benchmark:
         validate_replay_target(plan)
+        if plan.stages.collect and benchmark.tool in {"aiperf", "agentx"}:
+            plan.report_metrics = deepcopy(catalog.aiperf_report_profile())
     from .profiling.nsys import validate as validate_nsys
 
     validate_nsys(plan)

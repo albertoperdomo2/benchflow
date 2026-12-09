@@ -44,6 +44,15 @@ Give each sample its native name, load step and recorded timestamp. Add unit
 labels to the plotting layer. Choose a fixture from the real output format. Test
 import, reporting and the MLflow round trip using a local tracking store.
 
+Register a ``SealedWorkload`` alongside each executable tool. Its
+``select(profile, model)`` returns the client's named ``InputRequest`` objects
+and seed. Its ``bind`` function points a working copy of the native profile at
+the verified local files. Keep dataset formats, tokenizer flags and seed
+settings in ``benchflow.benchmarks.workloads`` beside the matching selector.
+The replay store resolves, verifies and transports those inputs. Exercise
+both functions with a local dataset and the upstream source removed before
+execution.
+
 Add a report or diagnostic
 --------------------------
 

@@ -17,11 +17,23 @@ from ..cluster import (
     run_command,
     run_json_command,
 )
+from ..contracts.replay import bind_wire_digest
 from ..contracts import ExecutionSummary, ResolvedRunPlan, ValidationError
+from ..contracts.transport import run_plan_argument
 from ..kube import MOUNTED_TARGET_KUBECONFIG
 from ..kueue import execution_labels_for_matrix, execution_labels_for_plan
 from ..platform_state import SETUP_KEY_ANNOTATION, setup_key_for_plan
-from .matrix_payloads import RUN_PLANS_ANNOTATION, RUN_PLANS_CONFIGMAP_PARAM
+from ..replay.runner_image import runner_node_selector
+from .matrix_payloads import (
+    RUN_PLANS_ANNOTATION,
+    RUN_PLANS_CONFIGMAP_PARAM,
+    matrix_payload_json,
+)
+from .templates import (
+    PIPELINE_ANNOTATION,
+    pipeline_binding,
+    packaged_pipeline_specs as packaged_pipeline_specs,
+)
 from ..ui import detail, step, success, warning
 
 _SPINNER_FRAMES = ("◐", "◓", "◑", "◒")
@@ -39,11 +51,11 @@ def pipeline_parameter(payload: dict[str, object], param_name: str) -> str:
         if str((param or {}).get("name") or "").strip() != param_name:
             continue
         return str((param or {}).get("value") or "").strip()
-    for param in (payload.get("status", {}).get("pipelineSpec") or {}).get(
-        "params", []
-    ):
-        if param.get("name") == param_name:
-            return str(param.get("default") or "").strip()
+    for source in ("spec", "status"):
+        pipeline = (payload.get(source) or {}).get("pipelineSpec") or {}
+        for param in pipeline.get("params", []):
+            if param.get("name") == param_name:
+                return str(param.get("default") or "").strip()
     return ""
 
 
@@ -63,13 +75,14 @@ def _common_annotations(plan: ResolvedRunPlan) -> dict[str, str]:
     }
 
 
-def _serialized_run_plan(plan: ResolvedRunPlan) -> str:
+def _worker_plan(plan: ResolvedRunPlan) -> dict:
     payload = plan.to_dict()
     target_cluster = dict(payload.get("target_cluster") or {})
     if plan.target_cluster.kubeconfig_secret:
         target_cluster["kubeconfig"] = MOUNTED_TARGET_KUBECONFIG
     payload["target_cluster"] = target_cluster
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    bind_wire_digest(payload)
+    return payload
 
 
 def _pod_host_aliases(host_aliases: dict[str, str]) -> list[dict[str, Any]]:
@@ -84,6 +97,18 @@ def _pod_host_aliases(host_aliases: dict[str, str]) -> list[dict[str, Any]]:
         {"ip": ip_address, "hostnames": hostnames}
         for ip_address, hostnames in by_ip.items()
     ]
+
+
+def _task_run_template(plan):
+    template = {"serviceAccountName": plan.service_account}
+    pod = {}
+    if aliases := _pod_host_aliases(plan.target_cluster.host_aliases):
+        pod["hostAliases"] = aliases
+    if getattr(plan, "replay", None):
+        pod["nodeSelector"] = runner_node_selector(plan.replay.runner_platform)
+    if pod:
+        template["podTemplate"] = pod
+    return template
 
 
 def _duration_ns(value: str) -> int:
@@ -182,7 +207,13 @@ def render_pipelinerun(
             "Tekton execution requires a registered target_cluster.kubeconfig_secret. "
             "Register the target with bflow cluster register and onboard its execution namespace."
         )
-    run_plan_json = _serialized_run_plan(plan)
+    binding, benchflow_image = pipeline_binding(plan, pipeline_name, benchflow_image)
+    if "pipelineSpec" in binding and skip_kueue_reservation:
+        raise ValidationError("A sealed single-run execution requires Kueue admission")
+    annotations = _common_annotations(plan)
+    if "pipelineSpec" in binding:
+        annotations[PIPELINE_ANNOTATION] = pipeline_name
+    run_plan_json = run_plan_argument(_worker_plan(plan))
     models_remote = (
         plan.target_cluster.enabled()
         or plan.execution.namespace != plan.deployment.namespace
@@ -207,10 +238,6 @@ def render_pipelinerun(
             "name": "target-kubeconfig",
             "secret": {"secretName": plan.target_cluster.kubeconfig_secret},
         }
-    task_run_template: dict[str, Any] = {"serviceAccountName": plan.service_account}
-    host_aliases = _pod_host_aliases(plan.target_cluster.host_aliases)
-    if host_aliases:
-        task_run_template["podTemplate"] = {"hostAliases": host_aliases}
     return {
         "apiVersion": "tekton.dev/v1",
         "kind": "PipelineRun",
@@ -223,11 +250,11 @@ def render_pipelinerun(
                     plan, skip_reservation=skip_kueue_reservation
                 ),
             },
-            "annotations": _common_annotations(plan),
+            "annotations": annotations,
         },
         "spec": {
-            "pipelineRef": {"name": pipeline_name},
-            "taskRunTemplate": task_run_template,
+            **binding,
+            "taskRunTemplate": _task_run_template(plan),
             "ttlSecondsAfterFinished": plan.ttl_seconds_after_finished,
             "timeouts": _execution_timeouts(plan.execution.timeout),
             "params": [
@@ -260,9 +287,6 @@ def render_matrix_pipelinerun(
     service_accounts = {plan.service_account for plan in plans}
     ttl_values = {plan.ttl_seconds_after_finished for plan in plans}
     kubeconfig_secrets = {plan.target_cluster.kubeconfig_secret for plan in plans}
-    inline_kubeconfigs = {
-        str(plan.target_cluster.kubeconfig or "").strip() for plan in plans
-    }
     if len(namespaces) != 1:
         raise ValidationError(
             "matrix submission requires all runs to target one namespace"
@@ -277,18 +301,42 @@ def render_matrix_pipelinerun(
         raise ValidationError(
             "matrix submission requires all runs to use the same target kubeconfig secret"
         )
-    if inline_kubeconfigs - {""}:
+    if any(
+        plan.target_cluster.kubeconfig and not plan.target_cluster.kubeconfig_secret
+        for plan in plans
+    ):
         raise ValidationError(
             "Tekton matrix submission requires a registered target_cluster.kubeconfig_secret. "
             "Register the target with bflow cluster register and onboard its execution namespace."
         )
 
     first_plan = plans[0]
-    run_plans_json = json.dumps(
-        [json.loads(_serialized_run_plan(plan)) for plan in plans],
-        separators=(",", ":"),
-        sort_keys=True,
+    binding, benchflow_image = pipeline_binding(
+        first_plan, pipeline_name, benchflow_image
     )
+    first_lock = getattr(first_plan, "replay", None)
+    for plan in plans:
+        lock = getattr(plan, "replay", None)
+        if (lock is None) != (first_lock is None) or (
+            lock is not None
+            and (
+                lock.runner_image != first_lock.runner_image
+                or lock.runner_platform != first_lock.runner_platform
+                or lock.pipelines != first_lock.pipelines
+            )
+        ):
+            raise ValidationError(
+                "Matrix children must share one sealed runner image and Tekton template set"
+            )
+    if first_lock:
+        pipeline_binding(first_plan, child_pipeline_name, benchflow_image)
+    annotations = {
+        RUN_PLANS_ANNOTATION: matrix_payload_json(
+            [_worker_plan(plan) for plan in plans]
+        )
+    }
+    if first_lock:
+        annotations[PIPELINE_ANNOTATION] = pipeline_name
     workspaces: list[dict[str, Any]] = [{"name": "target-kubeconfig", "emptyDir": {}}]
     kubeconfig_secret = next(iter(kubeconfig_secrets))
     if kubeconfig_secret:
@@ -296,12 +344,6 @@ def render_matrix_pipelinerun(
             "name": "target-kubeconfig",
             "secret": {"secretName": kubeconfig_secret},
         }
-    task_run_template: dict[str, Any] = {
-        "serviceAccountName": next(iter(service_accounts))
-    }
-    host_aliases = _pod_host_aliases(first_plan.target_cluster.host_aliases)
-    if host_aliases:
-        task_run_template["podTemplate"] = {"hostAliases": host_aliases}
 
     return {
         "apiVersion": "tekton.dev/v1",
@@ -309,7 +351,7 @@ def render_matrix_pipelinerun(
         "metadata": {
             "namespace": first_plan.execution.namespace,
             "generateName": f"{first_plan.metadata.name}-matrix-",
-            "annotations": {RUN_PLANS_ANNOTATION: run_plans_json},
+            "annotations": annotations,
             "labels": {
                 "app.kubernetes.io/name": "benchflow",
                 "benchflow.io/experiment": first_plan.metadata.name,
@@ -321,8 +363,8 @@ def render_matrix_pipelinerun(
             },
         },
         "spec": {
-            "pipelineRef": {"name": pipeline_name},
-            "taskRunTemplate": task_run_template,
+            **binding,
+            "taskRunTemplate": _task_run_template(first_plan),
             "ttlSecondsAfterFinished": next(iter(ttl_values)),
             "timeouts": _execution_timeouts(_matrix_timeout(plans)),
             "params": [
@@ -453,24 +495,21 @@ def _pipeline_task_names(pipelinerun: dict[str, Any]) -> list[str]:
     spec = pipelinerun.get("spec", {}) or {}
     pipeline_ref = spec.get("pipelineRef", {}) or {}
     pipeline_name = str(pipeline_ref.get("name", "") or "").strip()
-    names: list[str] = []
-
-    if namespace and pipeline_name:
+    pipeline_spec = spec.get("pipelineSpec") or (pipelinerun.get("status") or {}).get(
+        "pipelineSpec"
+    )
+    if not pipeline_spec and namespace and pipeline_name:
         pipeline = _get_pipeline(namespace, pipeline_name)
-        if pipeline is not None:
-            pipeline_spec = pipeline.get("spec", {}) or {}
-            names.extend(
-                str(task.get("name", "") or "").strip()
-                for task in (pipeline_spec.get("tasks", []) or [])
-                if str(task.get("name", "") or "").strip()
-            )
-            names.extend(
-                str(task.get("name", "") or "").strip()
-                for task in (pipeline_spec.get("finally", []) or [])
-                if str(task.get("name", "") or "").strip()
-            )
-            if names:
-                return names
+        pipeline_spec = (pipeline or {}).get("spec")
+    if pipeline_spec:
+        names = [
+            task["name"]
+            for key in ("tasks", "finally")
+            for task in pipeline_spec.get(key, [])
+            if task.get("name")
+        ]
+        if names:
+            return names
 
     seen: list[str] = []
     child_refs = (pipelinerun.get("status", {}) or {}).get("childReferences", []) or []

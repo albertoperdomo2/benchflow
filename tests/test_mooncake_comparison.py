@@ -379,7 +379,7 @@ def test_hbm_baseline_has_no_external_cache_in_rendered_deployment(cohort):
 
 
 @pytest.mark.parametrize("slug", ["qwen36", "nemotron253"])
-def test_cli_can_launch_only_the_missing_hbm_arm(slug):
+def test_cli_can_launch_only_the_missing_hbm_arm(slug, rhoai_inventory, replay_origins):
     result = CliRunner().invoke(
         cli,
         [

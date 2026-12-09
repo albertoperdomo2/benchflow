@@ -11,8 +11,10 @@ from typing import Any
 import yaml
 
 from ..contracts.models import ValidationError
-from ..resources import builtin_profiles
+from ..resources import builtin_profiles, checkout_profiles
 
+
+AIPERF_REPORT_PROFILE = "cpu-kv-offload"
 
 KINDS = {
     "DeploymentProfile": "deployment",
@@ -59,37 +61,62 @@ class ProfileDocument:
     data: dict
 
 
-def documents(
-    extra: Path | None = None,
-    *,
-    kinds: tuple[str, ...] = (),
-    selected: set[tuple[str, str]] | None = None,
-) -> dict[tuple[str, str], ProfileDocument]:
-    packaged = builtin_profiles().resolve()
-    roots = [packaged]
-    if extra is not None:
-        roots.append(extra)
-    else:
-        roots.extend(
+def _roots(
+    extra: Path | None, file: Path | None = None
+) -> tuple[list[Path], Path | None]:
+    user = (
+        [extra]
+        if extra is not None
+        else [
             Path(p)
             for p in os.environ.get("BENCHFLOW_PROFILES_PATH", "").split(os.pathsep)
             if p
-        )
-    source: dict[tuple[str, str], ProfileDocument] = {}
-    resolved: dict[tuple[str, str], ProfileDocument] = {}
-    duplicates: dict[tuple[str, str], Path] = {}
-    for root in dict.fromkeys(path.expanduser().resolve() for path in roots):
+        ]
+    )
+    installed = [checkout_profiles(), builtin_profiles()]
+    roots = [p.expanduser().resolve() for p in [*user, *installed] if p is not None]
+    siblings = None
+    if file is not None and not any(file.is_relative_to(root) for root in roots):
+        # A directly opened file may inherit from other files beside it. Recurse
+        # only within a named catalog, never throughout an arbitrary parent like /tmp.
+        nearby = next((p for p in file.parents if p.name == "profiles"), None)
+        if nearby is None:
+            siblings = nearby = file.parent
+        roots.insert(len(user), nearby)
+    # An explicit path or a symlink can identify a catalog already in the list.
+    return list(dict.fromkeys(roots)), siblings
+
+
+def _documents(
+    extra: Path | None,
+    kinds: tuple[str, ...],
+    selected: set[tuple[str, str]] | None,
+    file: Path | None = None,
+) -> dict[tuple[str, str], ProfileDocument]:
+    packaged = builtin_profiles().resolve()
+    roots, siblings = _roots(extra, file)
+    # Candidates are ordered from highest to lowest priority. Keep lower
+    # definitions available for a same-name child that extends its base.
+    source: dict[tuple[str, str], list[ProfileDocument]] = {}
+    seen: set[Path] = set()
+    explicit: ProfileDocument | None = None
+    for root in roots:
         if not root.is_dir():
             raise ValidationError(f"Profiles directory does not exist: {root}")
-        for path in sorted(root.rglob("*.yaml")):
-            # The wheel organizes each kind in its own directory. Additional
-            # catalogs can also be flat, so identify those documents by content.
+        search = root.glob if root == siblings else root.rglob
+        for path in sorted([*search("*.yaml"), *search("*.yml")]):
+            directory = path.relative_to(root).parts[0]
             if (
                 kinds
                 and root == packaged
-                and path.relative_to(root).parts[0] not in kinds
+                and directory in KINDS.values()
+                and directory not in kinds
             ):
                 continue
+            physical = path.resolve()
+            if physical in seen:
+                continue
+            seen.add(physical)
             raw = read_mapping(path)
             kind = raw.get("kind")
             if kind not in KINDS or (kinds and KINDS[kind] not in kinds):
@@ -98,81 +125,93 @@ def documents(
             name = metadata.get("name") if isinstance(metadata, dict) else None
             if not isinstance(name, str) or not name.strip():
                 if selected is not None:
-                    continue  # An unnamed document cannot be this profile or its parent.
+                    continue
                 raise ValidationError(f"{path} needs a nonempty metadata.name")
-            key = kind, name
-            if key in source:
-                duplicates[key] = path
-                continue
-            source[key] = ProfileDocument(path, root, raw)
+            document = ProfileDocument(path, root, raw)
+            source.setdefault((kind, name), []).append(document)
+            if physical == file:
+                explicit = document
 
-    def resolve(key: tuple[str, str], trail: tuple[str, ...]) -> ProfileDocument:
-        if key in resolved:
-            return resolved[key]
-        kind, name = key
-        if key in duplicates:
-            raise ValidationError(
-                f"Duplicate {kind} {name!r} in {source[key].path} and {duplicates[key]}"
-            )
-        if name in trail:
-            raise ValidationError(
-                f"{kind} inheritance cycle: {' -> '.join((*trail, name))}"
-            )
-        if key not in source:
-            raise ValidationError(f"Unknown parent {kind} {name!r} for {trail[-1]!r}")
-        current = source[key]
+    resolved: dict[Path, ProfileDocument] = {}
+
+    def resolve(
+        current: ProfileDocument, trail: tuple[ProfileDocument, ...]
+    ) -> ProfileDocument:
+        if current.path in resolved:
+            return resolved[current.path]
         raw = current.data
+        kind, name = raw["kind"], raw["metadata"]["name"]
+        if any(ancestor.path == current.path for ancestor in trail):
+            chain = " -> ".join(d.data["metadata"]["name"] for d in (*trail, current))
+            raise ValidationError(f"{kind} inheritance cycle: {chain}")
+        versions = source[kind, name]
+        by_root = {}
+        for candidate in versions:
+            if other := by_root.get(candidate.root):
+                raise ValidationError(
+                    f"Duplicate {kind} {name!r} in {other} and {candidate.path}"
+                )
+            by_root[candidate.root] = candidate.path
         if "extends" in raw:
             parent = raw["extends"]
             if not isinstance(parent, str) or not parent.strip():
                 raise ValidationError(
                     f"{current.path}: extends must name one parent profile"
                 )
-            parent_doc = resolve((kind, parent), (*trail, name))
+            if parent == name:
+                index = versions.index(current) + 1
+                parent_doc = versions[index] if index < len(versions) else current
+            else:
+                parents = source.get((kind, parent))
+                if not parents:
+                    raise ValidationError(
+                        f"Unknown parent {kind} {parent!r} for {name!r}"
+                    )
+                parent_doc = parents[0]
+            base = resolve(parent_doc, (*trail, current))
             if not isinstance(raw.get("spec", {}), dict):
                 raise ValidationError(f"Expected a spec mapping in {current.path}")
             raw = {k: v for k, v in raw.items() if k != "extends"}
-            raw["spec"] = _merge(parent_doc.data["spec"], raw.get("spec", {}))
+            raw["spec"] = _merge(base.data["spec"], raw.get("spec", {}))
         if not isinstance(raw.get("spec"), dict):
             raise ValidationError(f"Expected a spec mapping in {current.path}")
         result = ProfileDocument(current.path, current.root, raw)
-        resolved[key] = result
+        resolved[current.path] = result
         return result
 
+    if file is not None:
+        if explicit is None:
+            raise ValidationError(f"Unknown profile kind or name in {file}")
+        return {
+            (explicit.data["kind"], explicit.data["metadata"]["name"]): resolve(
+                explicit, ()
+            )
+        }
     return {
-        key: resolve(key, ()) for key in source if selected is None or key in selected
+        key: resolve(versions[0], ())
+        for key, versions in source.items()
+        if selected is None or key in selected
     }
 
 
-def file_document(path: Path) -> dict:
+def documents(
+    extra: Path | None = None,
+    *,
+    kinds: tuple[str, ...] = (),
+    selected: set[tuple[str, str]] | None = None,
+) -> dict[tuple[str, str], ProfileDocument]:
+    return _documents(extra, kinds, selected)
+
+
+def file_document(path: Path, extra: Path | None = None) -> dict:
     raw = read_mapping(path)
     if "extends" not in raw:
         return raw
-    path = path.resolve()
-    if path.is_relative_to(builtin_profiles()):
-        catalog = documents()
-    else:
-        roots = [
-            Path(p).expanduser().resolve()
-            for p in os.environ.get("BENCHFLOW_PROFILES_PATH", "").split(os.pathsep)
-            if p
-        ]
-        if any(path.is_relative_to(root) for root in roots):
-            catalog = documents()
-        else:
-            local = next(
-                (
-                    directory
-                    for directory in path.parents
-                    if directory.name == "profiles"
-                ),
-                path.parent,
-            )
-            catalog = documents(local)
-    key = raw.get("kind"), (raw.get("metadata") or {}).get("name")
-    if key not in catalog:
-        raise ValidationError(f"Unknown profile kind or name in {path}")
-    return catalog[key].data
+    kind = raw.get("kind")
+    if kind not in KINDS:
+        raise ValidationError(f"Unknown profile kind in {path}")
+    docs = _documents(extra, (KINDS[kind],), set(), path.resolve())
+    return next(iter(docs.values())).data
 
 
 def named_document(

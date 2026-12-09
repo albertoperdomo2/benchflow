@@ -113,6 +113,10 @@ class Platform(ABC):
     def render(self, plan: DeploymentSource, output: Path) -> list[dict]:
         output.mkdir(parents=True, exist_ok=True)
         docs = self.documents(plan, output)
+        if lock := getattr(plan, "replay", None):
+            from ..replay.images import apply_image_pins
+
+            apply_image_pins(docs, lock.images)
         for doc in docs:
             if doc["kind"] not in {"ClusterRole", "ClusterRoleBinding"}:
                 doc["metadata"].setdefault("namespace", plan.deployment.namespace)
@@ -271,6 +275,9 @@ class RhoaiPlatform(Platform):
     def prepare_apply(self, plan):
         from ..deploy.rhoai import _require_rhoai_inference_pool_api
 
+        if getattr(plan, "replay", None):
+            from ..replay.rhoai import verify_rhoai
+            verify_rhoai(plan)
         super().prepare_apply(plan)
         if plan.deployment.target.resource_kind == "LLMInferenceService":
             _require_rhoai_inference_pool_api(require_any_command("oc", "kubectl"))

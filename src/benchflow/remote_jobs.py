@@ -25,9 +25,11 @@ from .cluster import (
     run_json_command,
     use_kubeconfig,
 )
+from .contracts.replay import bind_wire_digest
 from .contracts.deployment import DeploymentSource, source_labels
 from .contracts.model_cache import ModelCacheRequest, workload_namespace
 from .contracts.models import sanitize_name
+from .contracts.transport import remote_worker_args, run_plan_argument
 from .ui import detail, warning
 
 DEFAULT_REMOTE_IMAGE = "ghcr.io/albertoperdomo2/benchflow:latest"
@@ -110,7 +112,9 @@ def _create_manifest_idempotently(
     )
 
 
-def _remote_image() -> str:
+def _remote_image(plan=None) -> str:
+    if replay := getattr(plan, "replay", None):
+        return replay.runner_image
     return (
         os.environ.get("BENCHFLOW_REMOTE_IMAGE")
         or os.environ.get("BENCHFLOW_IMAGE")
@@ -125,7 +129,8 @@ def remote_run_plan_json(plan: DeploymentSource | ModelCacheRequest) -> str:
         "kubeconfig": "",
         "kubeconfig_secret": "",
     }
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    bind_wire_digest(payload)
+    return run_plan_argument(payload)
 
 
 def _job_labels(plan, *, require_release: bool = True) -> dict[str, str]:
@@ -181,22 +186,46 @@ def _create_remote_job(
     volumes: list[dict[str, Any]] | None = None,
 ) -> None:
     safe_kind = sanitize_name(job_kind, max_length=20)
+    if getattr(plan, "replay", None) and job_kind in {"benchmark", "model-download"}:
+        env = {
+            **(env or {}),
+            "BENCHFLOW_REPLAY_CACHE": "/models-storage/.benchflow-replay",
+            "BENCHFLOW_RUNNER_IMAGE": plan.replay.runner_image,
+        }
+        volume_mounts = _merge_volume_mounts(
+            volume_mounts, [{"name": "models-storage", "mountPath": "/models-storage"}]
+        )
+        volumes = _merge_volumes(
+            volumes,
+            [
+                {
+                    "name": "models-storage",
+                    "persistentVolumeClaim": {
+                        "claimName": plan.deployment.model_storage.pvc_name
+                    },
+                }
+            ],
+        )
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
         "serviceAccountName": plan.resources.target_service_account,
         "containers": [
             {
                 "name": "main",
-                "image": _remote_image(),
+                "image": _remote_image(plan),
                 "imagePullPolicy": "Always",
                 "command": ["bflow"],
-                "args": args,
+                "args": remote_worker_args(args),
                 "env": _remote_env(plan, env),
                 "volumeMounts": volume_mounts or [],
             }
         ],
         "volumes": volumes or [],
     }
+    if lock := getattr(plan, "replay", None):
+        from .replay.runner_image import runner_node_selector
+
+        pod_spec["nodeSelector"] = runner_node_selector(lock.runner_platform)
     manifest = {
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -457,11 +486,14 @@ class ResultsVolume:
     experiment: str
     kubeconfig: str = ""
     owner_reference: dict | None = None
+    runner_platform: str = ""
 
 
 def _create_reader_pod(
     volume: ResultsVolume, *, pod_name: str, read_only: bool
 ) -> None:
+    from .replay.runner_image import runner_node_selector
+
     lifetime = max(1, math.ceil(remaining_command_time(READER_MAX_LIFETIME_SECONDS)))
     manifest = {
         "apiVersion": "v1",
@@ -478,6 +510,11 @@ def _create_reader_pod(
         "spec": {
             "restartPolicy": "Never",
             "activeDeadlineSeconds": lifetime,
+            **(
+                {"nodeSelector": runner_node_selector(volume.runner_platform)}
+                if volume.runner_platform
+                else {}
+            ),
             "serviceAccountName": volume.service_account,
             "automountServiceAccountToken": False,
             "containers": [
@@ -820,9 +857,12 @@ def copy_remote_results_directory(
         workload_namespace(plan),
         plan.resources.target_results_pvc,
         plan.resources.target_service_account,
-        _remote_image(),
+        _remote_image(plan),
         plan.metadata.name,
         plan.target_cluster.kubeconfig,
+        runner_platform=plan.replay.runner_platform
+        if getattr(plan, "replay", None)
+        else "",
     )
     copy_results_volume(
         volume,
