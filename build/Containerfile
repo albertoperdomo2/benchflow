@@ -19,7 +19,8 @@ USER root
 
 RUN mkdir -p /tmp/.huggingface && chmod -R 777 /tmp/.huggingface
 
-RUN dnf install -y ca-certificates curl git rsync tar gzip \
+# AIPerf's crick dependency builds from source on arm64/Python 3.13.
+RUN dnf install -y ca-certificates curl git rsync tar gzip gcc python3-devel \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
