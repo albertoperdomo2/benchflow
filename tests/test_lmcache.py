@@ -708,7 +708,7 @@ def test_readback_gate_requires_new_stores_and_successful_loads(
 
 
 def test_readback_gate_failure_preserves_benchmark_identity(
-    plan, monkeypatch, tmp_path
+    plan, monkeypatch, tmp_path, discovered_serving_endpoint
 ):
     from benchflow.toolbox import benchmark
 
@@ -732,8 +732,6 @@ def test_readback_gate_failure_preserves_benchmark_identity(
     with pytest.raises(
         benchmark.BenchmarkRunFailed, match="no successful readback"
     ) as caught:
-        benchmark.run_plan_benchmark(
-            runtime_plan, target_url="http://example.test", bundle=tmp_path
-        )
+        benchmark.run_plan_benchmark(runtime_plan, bundle=tmp_path)
     assert caught.value.start_time
     assert caught.value.end_time

@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Iterator
 
 from .cluster import CommandError
+from .contracts.deployment import DeploymentSource
+from .contracts.model_cache import ModelCacheRequest, model_storage
 from .contracts.models import (
     ModelSpec,
     ModelStorageSpec,
-    ResolvedRunPlan,
     model_storage_relative_path,
 )
 from .ui import detail, step, success, warning
@@ -122,14 +123,14 @@ def _is_complete_model_cache(target_dir: Path) -> bool:
 
 
 def download_model(
-    plan: ResolvedRunPlan,
+    plan: DeploymentSource | ModelCacheRequest,
     *,
     models_storage_path: Path,
     skip_if_exists: bool = True,
 ) -> Path:
     return download_model_files(
         plan.model,
-        plan.deployment.model_storage,
+        model_storage(plan),
         models_storage_path=models_storage_path,
         skip_if_exists=skip_if_exists,
         managed_storage=True,

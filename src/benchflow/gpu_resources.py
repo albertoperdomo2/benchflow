@@ -5,8 +5,17 @@ from __future__ import annotations
 import re
 
 from .contracts.models import ResolvedDeployment, RuntimeSpec, ValidationError
+from .runtime_images import is_inference_sim_image
 
 NVIDIA_GPU_RESOURCE = "nvidia.com/gpu"
+
+
+def deployment_gpus(deployment: ResolvedDeployment) -> int:
+    """Physical GPU capacity reserved for the complete serving deployment."""
+    if is_inference_sim_image(deployment.runtime.image):
+        return 0
+    replicas = max(1, int(deployment.runtime.replicas or 1))
+    return replicas * gpu_count_per_pod(deployment)
 
 
 def reported_gpu_count(recorded: object, tp: object, replicas: object) -> int | None:

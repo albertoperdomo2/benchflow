@@ -10,7 +10,13 @@ from pathlib import Path, PurePosixPath
 from ..runtime_images import is_inference_sim_image
 from ..benchmarks.registry import TOOLS
 from ..contracts import BundleManifest, ValidationError
-from ..contracts.endpoint import TARGET_SOURCE_TAG, external_target
+from ..contracts.endpoint import (
+    TARGET_SOURCE_TAG,
+    external_target,
+    redirected_target,
+    same_endpoint,
+)
+from ..gpu_resources import deployment_gpus
 from ..json_io import read_object, write_object
 
 
@@ -67,13 +73,36 @@ def _archived_object(root: Path, name: str) -> dict:
     return {}
 
 
-def _recorded_gpu_count(metadata: dict) -> int | None:
-    count = metadata.get("gpu_count")
-    if type(count) is int and count >= 0:
-        return count
+def _recorded_count(count: object, minimum: int) -> int | None:
     if isinstance(count, str) and count.strip().isascii() and count.strip().isdigit():
-        return int(count)
-    return None
+        count = int(count)
+    return count if type(count) is int and count >= minimum else None
+
+
+def _archived_allocation(plan: dict, deployment: dict) -> int | None:
+    """Only sealed, complete deployments establish a reservation before artifact collection."""
+    runtime = _section(deployment, "runtime")
+    if plan.get("kind") != "RunPlan" or not {
+        "replicas",
+        "tensor_parallelism",
+        "pipeline_parallelism",
+        "resources",
+    }.issubset(runtime):
+        return None
+    from ..loaders import load_resolved_deployment
+
+    try:
+        serving = load_resolved_deployment(
+            deployment,
+            model_name=_section(plan, "model").get("name", ""),
+            coordination_namespace=_section(plan, "target_cluster").get(
+                "coordination_namespace", ""
+            ),
+        )
+        return deployment_gpus(serving)
+    except (ValueError, TypeError, AttributeError):
+        # Older archives can omit fields required by a current deployment.
+        return None
 
 
 def evidence_path(root: Path, name: str, relative: object) -> Path:
@@ -138,41 +167,69 @@ def _manifest(root: Path, data: dict) -> BundleManifest:
     }
     tags = _strings(data, "tags")
     params = _strings(data, "params")
-    plan = _archived_object(
-        root, f"{evidence.get('metadata', 'metadata')}/run-plan.json"
+    for fields in (optional, tags, params):
+        accelerator = fields.get("accelerator")
+        if isinstance(accelerator, str) and accelerator.strip().lower() in {
+            "",
+            "unknown",
+        }:
+            fields.pop("accelerator", None)
+    optional["accelerator"] = (
+        optional.get("accelerator")
+        or tags.get("accelerator")
+        or params.get("accelerator")
     )
+    inputs = evidence.get("metadata", "metadata")
+    plan = _archived_object(root, f"{inputs}/run-plan.json")
+    if (
+        not plan
+        and _archived_object(root, f"{inputs}/endpoint-benchmark.json").get("kind")
+        == "EndpointBenchmark"
+    ):
+        # Older URL-only runs predate the external-target tag.
+        tags[TARGET_SOURCE_TAG] = "external"
     deployment = _section(plan, "deployment")
-    plan_tags = _section(_section(plan, "mlflow"), "tags")
+    tracking = _section(plan, "mlflow")
+    plan_tags = _section(tracking, "tags")
     planned_source = plan_tags.get(TARGET_SOURCE_TAG)
     if not planned_source and tags.get(TARGET_SOURCE_TAG) == "deployment-ref":
         planned_source = "deployment-ref"
+    target = _section(deployment, "target")
     planned_external = external_target(
         planned_source,
         deploy=_section(plan, "stages").get("deploy"),
-        discovery=_section(deployment, "target").get("discovery"),
+        discovery=target.get("discovery"),
     )
     external = planned_external or tags.get(TARGET_SOURCE_TAG) == "external"
+    runtime = _section(deployment, "runtime")
     simulator = tags.get("runtime_kind") == "inference-sim" or is_inference_sim_image(
-        _section(deployment, "runtime").get("image", "")
+        runtime.get("image", "")
     )
+    metadata = _archived_object(root, evidence.get("metadata.json", "metadata.json"))
     if topology["gpu_count"] is None:
-        topology["gpu_count"] = _recorded_gpu_count(
-            _archived_object(root, evidence.get("metadata.json", "metadata.json"))
-        )
+        topology["gpu_count"] = _recorded_count(metadata.get("gpu_count"), 0)
+    pp = _recorded_count(
+        metadata.get("pipeline_parallelism", runtime.get("pipeline_parallelism")), 1
+    )
+    if pp is not None and not external:
+        params.setdefault("pp", str(pp))
+    grafana = _strings(data, "grafana")
     if external:
         # Older full Experiments copied the deployment profile into the archive
         # even when BenchFlow only sent requests to somebody else's server.
         topology.update(tp=None, replicas=None)
-        if (simulator and topology["gpu_count"] == 0) or (
-            plan and not planned_external
-        ):
+        redirected = bool(plan) and redirected_target(
+            external=True,
+            planned_external=planned_external,
+            planned=target.get("base_url"),
+            measured=params.get("target"),
+        )
+        if (simulator and topology["gpu_count"] == 0) or redirected:
             # A benchmark URL override can point away from an owned release.
             # In that case even a hardware count collected from the release is unrelated.
             topology["gpu_count"] = None
         optional["accelerator"] = None
         tags[TARGET_SOURCE_TAG] = "external"
-        for key in ("runtime_kind", "accelerator", "deployment_type"):
-            tags.pop(key, None)
         for key in (
             "tp",
             "pp",
@@ -181,20 +238,55 @@ def _manifest(root: Path, data: dict) -> BundleManifest:
             "accelerator",
             "runtime_args",
             "deployment_type",
+            "runtime_kind",
+            "pipeline_parallelism",
+            "deployment_profile",
         ):
             params.pop(key, None)
+            tags.pop(key, None)
+        requested_profile = _section(plan, "profiles").get("deployment")
+        if isinstance(requested_profile, str) and requested_profile.strip():
+            tags["benchflow.plan.deployment_profile"] = requested_profile
+        if plan and (redirected or not target.get("metrics_release_name")):
+            grafana = {}
+            for key in ("namespace", "release", "grafana_url"):
+                params.pop(key, None)
+                tags.pop(key, None)
+        if planned_external and not tracking.get("version") and metadata.get("version"):
+            # The old artifact collector derived a release version from the selected deployment.
+            if optional["version_label"] == metadata["version"]:
+                optional["version_label"] = None
+            for fields in (params, tags):
+                if fields.get("version") == metadata["version"]:
+                    fields.pop("version")
+        if redirected:
+            optional["version_label"] = None
+            for key in ("version", "vllm_version", "topology"):
+                params.pop(key, None)
+                tags.pop(key, None)
+            if same_endpoint(
+                params.get("target"), metadata.get("vllm_version_endpoint")
+            ):
+                if value := metadata.get("vllm_version"):
+                    params["vllm_version"] = str(value)
     elif simulator:
         topology["gpu_count"] = 0
+    elif topology["gpu_count"] is None and (
+        planned_source == "deployment-ref"
+        or _section(plan, "stages").get("deploy") is True
+    ):
+        topology["gpu_count"] = _archived_allocation(plan, deployment)
     return BundleManifest(
         producer=data["producer"],
         tool=data["tool"],
         evidence=dict(evidence),
         mlflow_lifecycle=dict(lifecycle),
+        grafana=grafana,
         tags=tags,
         params=params,
         **optional,
         **topology,
-        **{k: _strings(data, k) for k in ("measurement_window", "grafana", "steps")},
+        **{k: _strings(data, k) for k in ("measurement_window", "steps")},
     )
 
 
@@ -302,14 +394,10 @@ def inspect_bundle(
         ("tp", runtime.get("tensor_parallelism")),
         ("gpu_count", None),
     ):
-        value = metadata.get(key, fallback)
-        if (
-            isinstance(value, str)
-            and value.strip().isascii()
-            and value.strip().isdigit()
-        ):
-            value = int(value.strip())
-        if type(value) is int and value >= (0 if key == "gpu_count" else 1):
+        value = _recorded_count(
+            metadata.get(key, fallback), 0 if key == "gpu_count" else 1
+        )
+        if value is not None:
             topology[key] = value
     tags = _strings(tracking, "tags")
     if is_inference_sim_image(runtime.get("image", "")):

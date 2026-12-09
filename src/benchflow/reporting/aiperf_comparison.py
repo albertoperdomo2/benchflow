@@ -12,6 +12,7 @@ from ..plotting import REPORT_COLOR_PALETTE
 from .aiperf import (
     _full_label_for_run,
     _render_session_profile_table,
+    _session_identity,
     read_run_evidence,
 )
 from .sources import ComparisonRun
@@ -221,14 +222,10 @@ def comparison_content(inputs: list[ComparisonRun], baseline: str):
         m = source.manifest
         runs.append(
             {
-                "version": source.label,
+                **_session_identity(m, source.label),
                 "summary": summary,
                 "session_metrics": analysis["session_metrics"],
                 "distributions": analysis["distributions"],
-                "accelerator": m.accelerator or "unknown",
-                "tp": m.tp or "—",
-                "replicas": m.replicas or "—",
-                "pp": m.params.get("pp") or m.tags.get("pipeline_parallelism") or "—",
                 "color": REPORT_COLOR_PALETTE[index % len(REPORT_COLOR_PALETTE)],
             }
         )

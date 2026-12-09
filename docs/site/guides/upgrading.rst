@@ -58,7 +58,9 @@ Keep the catalog with your copy of the experiment.
 
 For a prepared runtime image, set the deployment profile's ``runtime.image``
 or use ``--set overrides.images.runtime=IMAGE`` on the Experiment command.
-The three LMCache examples require a compatible image.
+Deploying the three LMCache examples requires a compatible serving image.
+You can prepare the weights on the profile's model PVC first. See
+:doc:`lifecycle`.
 
 Refresh registered targets
 --------------------------

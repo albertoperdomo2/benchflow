@@ -11,6 +11,7 @@ from ..contracts.endpoint import (
     TARGET_SOURCE_TAG,
     endpoint_base_url,
     plan_targets_external,
+    same_endpoint,
 )
 from ..ui import detail, step
 from .run_bundle import now, record_step, start_benchmark
@@ -21,9 +22,28 @@ def _requires_target_capture(plan: ResolvedRunPlan) -> bool:
     return bool(enabled_captures(plan) or (guidellm and guidellm.replay))
 
 
+def _verify_capture_endpoint(plan: ResolvedRunPlan, endpoint: str | None) -> bool:
+    if endpoint:
+        endpoint_base_url(endpoint)
+    if plan.benchmark.guidellm.replay or not enabled_captures(plan):
+        return False
+    target = plan.deployment.target
+    if plan_targets_external(plan) or (
+        endpoint
+        and target.discovery == "static"
+        and not same_endpoint(target.base_url, endpoint)
+    ):
+        raise ValidationError(
+            "Serving diagnostics, profiling and cache readback require a benchmark on the owned deployment's endpoint. "
+            "Use its deployment reference without --target-url to discover it."
+        )
+    return bool(endpoint)
+
+
 def requires_configuration(plan: ResolvedRunPlan, endpoint: str | None) -> bool:
     from ..kube.executors import endpoint_is_internal
 
+    _verify_capture_endpoint(plan, endpoint)
     return (
         _requires_target_capture(plan)
         or endpoint_is_internal(plan, endpoint)
@@ -102,6 +122,9 @@ def run_plan_benchmark(
         if execution_name
         else {}
     )
+    verify_capture = isinstance(plan, ResolvedRunPlan) and _verify_capture_endpoint(
+        plan, target_url
+    )
     if isinstance(plan, ResolvedRunPlan) and plan.benchmark.guidellm.replay:
         from ..plans import validate_replay_target
 
@@ -109,12 +132,13 @@ def run_plan_benchmark(
     elif (
         isinstance(plan, ResolvedRunPlan)
         and target_url
+        and not verify_capture
         and not plan_targets_external(plan)
     ):
         target = plan.deployment.target
-        if target.discovery != "static" or endpoint_base_url(
-            target_url
-        ) != endpoint_base_url(target.base_url):
+        if target.discovery != "static" or not same_endpoint(
+            target_url, target.base_url
+        ):
             # An override can direct the load generator to a different server.
             # The sealed release describes hardware only for its own endpoint.
             tags[TARGET_SOURCE_TAG] = "external"
@@ -130,7 +154,7 @@ def run_plan_benchmark(
     started = now()
     params = {}
     window = {"start": started}
-    start_benchmark(plan, root, started, tags=tags)
+    start_benchmark(plan, root, started, tags=tags, target_url=target_url)
     try:
         # Discovery needs the target API. Only resolve it inside the selected worker.
         def local(scoped):
@@ -140,13 +164,15 @@ def run_plan_benchmark(
             else:
                 from .platform import resolve_target_url
 
-                if scoped.benchmark.guidellm.replay:
+                if scoped.benchmark.guidellm.replay or verify_capture:
                     endpoint, _ = resolve_target_url(scoped)
-                    if target_url and endpoint_base_url(
-                        target_url
-                    ) != endpoint_base_url(endpoint):
+                    if target_url and not same_endpoint(target_url, endpoint):
+                        tags[TARGET_SOURCE_TAG] = "external"
                         raise ValidationError(
                             "Fixed-GPU replay must measure the verified serving release's endpoint"
+                            if scoped.benchmark.guidellm.replay
+                            else "Serving captures require the discovered deployment endpoint. "
+                            "Use its deployment reference without --target-url."
                         )
                 else:
                     endpoint, _ = resolve_target_url(scoped, target_url=target_url)

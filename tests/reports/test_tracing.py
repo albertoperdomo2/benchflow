@@ -236,6 +236,30 @@ def test_generate_trace_distribution_report_skips_missing_traces(
     assert generate_trace_distribution_report(artifacts_dir=tmp_path) is None
 
 
+def test_external_trace_header_does_not_attribute_the_sources_serving_topology(
+    tmp_path,
+):
+    from benchflow.bundle import write_manifest
+    from benchflow.contracts import BundleManifest
+
+    _write_trace_artifacts(tmp_path)
+    write_manifest(
+        tmp_path,
+        BundleManifest(
+            producer="benchflow",
+            tool="aiperf",
+            evidence={"traces": "traces", "metadata": "metadata"},
+            tags={"benchflow.target_source": "external"},
+        ),
+    )
+    page = generate_trace_distribution_report(artifacts_dir=tmp_path).read_text()
+    assert "End-to-end latency" in page
+    assert (
+        "RHOAI 3.5 | H200" not in page
+        and "rhoai-distributed-default-tracing" not in page
+    )
+
+
 def test_trace_report_uses_declared_bundle_paths(tmp_path):
     from benchflow.bundle import BundleManifest, write_manifest
 

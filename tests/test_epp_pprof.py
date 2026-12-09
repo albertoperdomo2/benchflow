@@ -362,7 +362,7 @@ def test_mlflow_fallback_preserves_pprof_subtree() -> None:
 
 
 def test_benchmark_starts_pprof_at_load_generator_launch(
-    monkeypatch, tmp_path: Path, tracing_plan
+    monkeypatch, tmp_path: Path, tracing_plan, discovered_serving_endpoint
 ) -> None:
     monkeypatch.setenv("BENCHFLOW_TARGET_JOB", "1")
     tracing_plan.metrics.epp_pprof = EppPprofSpec(
@@ -389,7 +389,6 @@ def test_benchmark_starts_pprof_at_load_generator_launch(
 
     outcome = benchmark_toolbox.run_plan_benchmark(
         tracing_plan,
-        target_url="http://example.test",
         bundle=tmp_path,
     )
 
@@ -403,7 +402,7 @@ def test_benchmark_starts_pprof_at_load_generator_launch(
 
 
 def test_successful_benchmark_fails_when_required_pprof_is_incomplete(
-    monkeypatch, tmp_path: Path, tracing_plan
+    monkeypatch, tmp_path: Path, tracing_plan, discovered_serving_endpoint
 ) -> None:
     monkeypatch.setenv("BENCHFLOW_TARGET_JOB", "1")
     tracing_plan.metrics.epp_pprof = EppPprofSpec(start_delay_seconds=0)
@@ -428,7 +427,6 @@ def test_successful_benchmark_fails_when_required_pprof_is_incomplete(
     with pytest.raises(BenchmarkRunFailed, match="capture requirement failed") as exc:
         benchmark_toolbox.run_plan_benchmark(
             tracing_plan,
-            target_url="http://example.test",
             bundle=tmp_path,
         )
 

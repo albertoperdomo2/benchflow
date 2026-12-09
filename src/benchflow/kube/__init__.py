@@ -10,6 +10,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from ..contracts.model_cache import workload_namespace
+from ..contracts.platform import PlatformTarget
 
 from ..cluster import (
     CommandError,
@@ -50,8 +52,13 @@ def _registered_file(plan) -> bool:
 
 def _runner_credentials(plan) -> bytes:
     """Issue a short-lived target-runner token on the local control cluster."""
-    namespace = plan.deployment.namespace
-    runner = plan.resources.target_service_account
+    if isinstance(plan, PlatformTarget):
+        namespace, runner = plan.runner_namespace, plan.runner_service_account
+    else:
+        namespace, runner = (
+            workload_namespace(plan),
+            plan.resources.target_service_account,
+        )
     binary = require_any_command("oc", "kubectl")
     token = run_command(
         [binary, "create", "token", runner, "-n", namespace, "--duration=4h"],

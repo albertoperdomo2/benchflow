@@ -12,13 +12,36 @@ from ..benchmarks.metrics import metric_history_path
 from ..contracts import BundleManifest, ResolvedRunPlan, ValidationError
 from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark
 from ..contracts.deployment import DeploymentSource
-from ..contracts.endpoint import TARGET_SOURCE_TAG
+from ..contracts.endpoint import TARGET_SOURCE_TAG, has_serving_scope
 from ..json_io import read_object, write_object
 from ..ui import warning
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _same_benchmark_inputs(expected: dict, recorded: dict) -> bool:
+    if expected == recorded:
+        return True
+    if "instrumentation" not in expected or "metrics" not in recorded:
+        return False
+    # Match the exact representation written by earlier standalone release
+    # benchmarks. Never rewrite their archived inputs or relax owner checks.
+    legacy = dict(expected)
+    legacy["profiles"] = {
+        **expected["profiles"],
+        "metrics": expected["profiles"].get("metrics", ""),
+    }
+    legacy["metrics"] = {
+        "prometheus_url": "",
+        "query_step": "15s",
+        "query_timeout": "30s",
+        "verify_tls": False,
+        "queries": {},
+        **legacy.pop("instrumentation"),
+    }
+    return legacy == recorded
 
 
 def collection_plan_for_release(
@@ -34,14 +57,22 @@ def collection_plan_for_release(
         raise ValidationError(
             "Expected the benchmark RunPlan inside the bundle metadata directory"
         )
-    raw = read_object(plan_path)
-    if isinstance(owner, ResolvedRunPlan) and owner.to_dict() == raw:
-        return owner
     from ..contracts.models import BenchmarkProfile, Metadata
     from ..loaders import load_run_plan_data
     from ..plans import benchmark_for_release
 
-    measured = load_run_plan_data(raw)
+    raw = read_object(plan_path)
+    exact = isinstance(owner, ResolvedRunPlan) and owner.to_dict() == raw
+    measured = owner if exact else load_run_plan_data(raw)
+    if (root / "bundle.json").is_file() and not has_serving_scope(
+        measured, load_bundle(root)
+    ):
+        raise ValidationError(
+            "The measured endpoint has no association with this deployment reference. "
+            "Select the endpoint's monitoring source or workload selector directly."
+        )
+    if exact:
+        return measured
     workload = BenchmarkProfile(
         measured.api_version,
         "BenchmarkProfile",
@@ -49,7 +80,7 @@ def collection_plan_for_release(
         measured.benchmark,
     )
     candidate = benchmark_for_release(owner, workload)
-    if candidate.to_dict() != raw:
+    if not _same_benchmark_inputs(candidate.to_dict(), raw):
         raise ValidationError(
             "This benchmark bundle belongs to a different deployment or execution"
         )
@@ -109,7 +140,7 @@ def _prepared(plan: BenchmarkSource, root: Path) -> BundleManifest:
     inputs = plan.to_dict()
     if not plan_path.exists():
         write_object(plan_path, inputs)
-    elif read_object(plan_path) != inputs:
+    elif not _same_benchmark_inputs(inputs, read_object(plan_path)):
         raise ValidationError(
             f"The bundle already belongs to a different {inputs['kind']}: {root}"
         )
@@ -126,6 +157,7 @@ def start_benchmark(
     started: str,
     *,
     tags: dict[str, str] | None = None,
+    target_url: str = "",
 ) -> None:
     """Claim the bundle for one benchmark attempt, preserving existing evidence on refusal."""
     root.mkdir(parents=True, exist_ok=True)
@@ -162,6 +194,10 @@ def start_benchmark(
                 manifest,
                 steps={**manifest.steps, "benchmark": "running"},
                 tags={**manifest.tags, **(tags or {})},
+                params={
+                    **manifest.params,
+                    **({"target": target_url} if target_url else {}),
+                },
                 outcome="running",
                 measurement_window={"start": started},
             ),

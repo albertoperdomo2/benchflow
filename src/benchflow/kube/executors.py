@@ -20,6 +20,7 @@ from ..bundle.manifest import EVIDENCE_ROOTS, locked_bundle
 from ..cluster import CommandError, remaining_command_time, resolve_target_base_url
 from ..contracts import ValidationError
 from ..contracts.deployment import DeploymentSource
+from ..contracts.model_cache import ModelCacheRequest, workload_namespace
 from ..json_io import read_object, write_object
 from ..remote_jobs import (
     RemoteJobFailed,
@@ -35,7 +36,7 @@ from ..waiting import wait_for_completions, wait_for_endpoint
 from . import target_plan
 
 T = TypeVar("T")
-Source = TypeVar("Source", bound=DeploymentSource)
+Source = TypeVar("Source", bound=DeploymentSource | ModelCacheRequest)
 _POD_NAMESPACE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 
 
@@ -283,13 +284,15 @@ def _validate_job_record(plan, job, record):
         for name in evidence
     ):
         raise ValidationError(f"Invalid evidence for target Job {job!r}")
+    if isinstance(plan, ModelCacheRequest) and (kind != "model-download" or evidence):
+        raise ValidationError(f"Unexpected Job in model cache recovery: {job!r}")
     remote = str(Path(remote_job_results_dir(job)) / "bundle") if evidence else None
     if record.get("remote_path") != remote:
         raise ValidationError(f"Invalid result directory for target Job {job!r}")
 
 
 def recover_target_jobs(
-    plan: DeploymentSource,
+    plan: DeploymentSource | ModelCacheRequest,
     bundle: Path,
     *,
     cancel_running: bool = True,
@@ -392,7 +395,7 @@ def endpoint_is_internal(plan: DeploymentSource, endpoint: str | None = None) ->
 
 
 def select_executor(
-    plan: DeploymentSource,
+    plan: DeploymentSource | ModelCacheRequest,
     *,
     network: bool = False,
     endpoint: str | None = None,
@@ -415,11 +418,12 @@ def select_executor(
         models_path is None
         or not models_path.is_dir()
         or (in_cluster and remote)
-        or (in_cluster and caller_namespace != plan.deployment.namespace)
+        or (in_cluster and caller_namespace != workload_namespace(plan))
     ):
         return TargetJobExecutor()
-    internal = endpoint_is_internal(plan, endpoint)
-    if (target_api or (network and internal)) and (remote or not in_cluster):
+    if (target_api or (network and endpoint_is_internal(plan, endpoint))) and (
+        remote or not in_cluster
+    ):
         return TargetJobExecutor()
     return LocalExecutor(
         requires_context=target_api

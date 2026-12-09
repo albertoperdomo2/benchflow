@@ -8,6 +8,7 @@ from pathlib import Path
 from ..contracts.bundle import measurement_times
 from ..contracts import ResolvedRunPlan, ValidationError
 from ..contracts.deployment import DeploymentSource
+from ..contracts.endpoint import has_serving_scope
 from ..contracts.models import MetricsProfile
 from ..bundle.collection import collect_into_bundle
 from ..metrics.archive import ArchivedQueries
@@ -168,8 +169,9 @@ def collect_plan_metrics(
     benchmark_start_time: str = "",
     benchmark_end_time: str = "",
 ) -> Path:
-    from ..kube.executors import select_executor
+    from ..kube.executors import LocalExecutor, select_executor
 
+    profile = plan.collection_profile()
     root = Path(bundle)
     manifest = prepare_bundle(plan, root)
     start = benchmark_start_time or manifest.measurement_window.get("start")
@@ -179,23 +181,57 @@ def collect_plan_metrics(
             raise ValidationError(
                 "Metrics collection needs a measurement window in the bundle or --start and --end"
             )
-        executor = select_executor(plan, target_api=True)
+        if has_serving_scope(plan, manifest):
+            executor = select_executor(plan, target_api=True)
+            worker_args = ["--run-plan-json", remote_run_plan_json(plan)]
+
+            def local(scoped):
+                return collect_metrics(
+                    scoped,
+                    benchmark_start_time=start,
+                    benchmark_end_time=end,
+                    artifacts_dir=root,
+                )
+        else:
+            # The Prometheus server and fully specified queries still belong to the
+            # Experiment. Its release, pod and scheduler selectors do not describe an override.
+            try:
+                request = metrics_request(profile.spec, profile.metadata.name)
+            except ValidationError as exc:
+                raise ValidationError(
+                    f"The measured endpoint has no verified metrics release in this RunPlan. {exc} "
+                    "Use collect metrics --metrics-profile with the endpoint's selectors."
+                ) from exc
+            target_service = cluster_service(request.prometheus_url)
+            executor = (
+                select_executor(plan, network=True, endpoint=request.prometheus_url)
+                if target_service
+                else LocalExecutor(requires_context=False)
+            )
+            worker_args = [
+                "--metrics-request-json",
+                json.dumps(asdict(request), separators=(",", ":"), sort_keys=True),
+            ]
+
+            def local(_scoped):
+                return collect_prometheus(
+                    request,
+                    start=start,
+                    end=end,
+                    artifacts_dir=root,
+                    target_credentials=target_service,
+                )
+
         executor.run_bundle(
             plan,
             job_kind="metrics",
             bundle=root,
             evidence=("metrics",),
-            local=lambda scoped: collect_metrics(
-                scoped,
-                benchmark_start_time=start,
-                benchmark_end_time=end,
-                artifacts_dir=root,
-            ),
+            local=local,
             args=lambda remote: [
                 "collect",
                 "metrics",
-                "--run-plan-json",
-                remote_run_plan_json(plan),
+                *worker_args,
                 "--bundle",
                 str(remote),
                 "--start",

@@ -234,12 +234,29 @@ def _resolve_output_path(
 
 
 def _full_label_for_run(run_payload: dict[str, Any]) -> str:
-    version = str(run_payload.get("version") or "unknown").strip()
-    accelerator = str(run_payload.get("accelerator") or "unknown").strip()
-    tp = run_payload.get("tp")
-    pp = run_payload.get("pp")
-    replicas = run_payload.get("replicas")
-    return f"{version} | {accelerator} | tp={tp} | pp={pp} | r={replicas}"
+    parts = [str(run_payload.get("version") or "Run")]
+    for key, prefix in (
+        ("accelerator", ""),
+        ("tp", "tp="),
+        ("pp", "pp="),
+        ("replicas", "r="),
+    ):
+        value = run_payload.get(key)
+        if value is not None and str(value).strip() not in {"", "unknown", "—"}:
+            parts.append(f"{prefix}{value}")
+    return " | ".join(parts)
+
+
+def _session_identity(manifest: BundleManifest | None, label: str) -> dict:
+    if manifest is None:
+        return {"version": label}
+    return {
+        "version": label,
+        "accelerator": manifest.accelerator or manifest.tags.get("accelerator"),
+        "tp": manifest.tp,
+        "pp": manifest.params.get("pp") or manifest.tags.get("pipeline_parallelism"),
+        "replicas": manifest.replicas,
+    }
 
 
 def _comparison_model_name(runs_data: list[dict[str, Any]]) -> str:
@@ -691,10 +708,11 @@ def generate_run_report(
             _render_session_profile_table(
                 [
                     {
-                        "version": "run",
-                        "accelerator": "unknown",
-                        "tp": "unknown",
-                        "replicas": "unknown",
+                        **_session_identity(
+                            manifest,
+                            (manifest.version_label if manifest else None)
+                            or artifacts_dir.name,
+                        ),
                         "summary": summary,
                         "session_metrics": session_metrics,
                     }

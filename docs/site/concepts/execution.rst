@@ -40,9 +40,12 @@ Choosing an entry point
    * - Install and onboard
      - Cluster credentials and the namespaces or targets to register
      - ``bflow bootstrap``, ``bflow cluster status``
-   * - Manage a shared platform
-     - A deployment profile and access to its target
-     - ``bflow platform setup|status|teardown``
+   * - Set up a shared platform
+     - A deployment profile and access to the target
+     - ``bflow platform setup``
+   * - Inspect or remove the installed platform
+     - Access to the target and its recorded platform state
+     - ``bflow platform status|teardown``
    * - Download weights
      - A model ID and a local cache root, or its target storage profile
      - ``bflow model download``
@@ -50,7 +53,7 @@ Choosing an entry point
      - Model, deployment profile and target for creation. A reference for wait or deletion
      - ``bflow deploy render|apply|wait|list|delete``
    * - Check or measure an endpoint
-     - A reachable URL to check. A served model and benchmark profile to measure it
+     - A reachable URL to check. Measurement also needs a served model, a benchmark profile and its load generator
      - ``bflow benchmark check|run``
    * - Collect pod evidence
      - Kubernetes credentials, a workload namespace and label selector, or a deployment reference
@@ -62,11 +65,17 @@ Choosing an entry point
      - Native benchmark files, a bundle or saved metrics archives
      - ``bflow bundle init``, ``bflow report run|compare|metrics``
    * - Publish or restore
-     - A tracking store and a local bundle or MLflow run ID
+     - Access to the tracking and artifact stores, plus a local bundle to publish or a run ID to restore
      - ``bflow mlflow publish|download``
    * - Coordinate an experiment
      - An Experiment or saved RunPlan and an onboarded execution namespace
      - ``bflow experiment run``
+
+A standalone operation records the inputs it uses. You can render a report
+from native benchmark output on disk. A known GPU count enables per-GPU
+rates, and a Prometheus archive enables infrastructure plots. Include those
+inputs when you have them. A full Experiment RunPlan preserves the
+configuration for running the entire pipeline. See :ref:`saved-run-plans`.
 
 You can inspect local profiles with ``bflow profiles list`` and preview a
 PipelineRun with ``bflow experiment render``. Cluster access is needed to

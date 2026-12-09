@@ -348,7 +348,9 @@ def test_post_warmup_hook_order(monkeypatch, tmp_path):
     assert order == ["warmup", "capture", "measurement"]
 
 
-def test_toolbox_connects_capture_lifecycle(plan, tmp_path, monkeypatch):
+def test_toolbox_connects_capture_lifecycle(
+    plan, tmp_path, monkeypatch, discovered_serving_endpoint
+):
     monkeypatch.setenv("BENCHFLOW_TARGET_JOB", "1")
     calls = []
 
@@ -372,7 +374,7 @@ def test_toolbox_connects_capture_lifecycle(plan, tmp_path, monkeypatch):
         return "run-id", "start", "end"
 
     monkeypatch.setattr(toolbox, "run_benchmark", run)
-    toolbox.run_plan_benchmark(plan, target_url="http://example", bundle=tmp_path)
+    toolbox.run_plan_benchmark(plan, bundle=tmp_path)
     assert calls == ["prepare", "start", "finish"]
     assert (
         json.loads((tmp_path / "bundle.json").read_text())["tags"][

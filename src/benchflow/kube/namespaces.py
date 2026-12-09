@@ -11,6 +11,13 @@ from typing import TYPE_CHECKING, TypeVar
 
 from ..cluster import require_any_command, run_command
 from ..contracts.deployment import DeploymentRequest
+from ..contracts.model_cache import (
+    ModelCacheRequest,
+    ModelWorkerResources,
+    model_storage,
+    workload_namespace,
+)
+from ..contracts.platform import PlatformTarget
 from ..contracts.models import (
     ClusterTargetSpec,
     ExecutionSpec,
@@ -24,7 +31,14 @@ from ..contracts.models import (
 if TYPE_CHECKING:
     from ..platforms.request import PlatformRequest
 
-_Plan = TypeVar("_Plan", ResolvedRunPlan, DeploymentRequest, "PlatformRequest")
+_Plan = TypeVar(
+    "_Plan",
+    ResolvedRunPlan,
+    DeploymentRequest,
+    "PlatformRequest",
+    PlatformTarget,
+    ModelCacheRequest,
+)
 
 CONFIG_NAME = "benchflow-config"
 TARGETS_NAME = "benchflow-targets"
@@ -115,26 +129,74 @@ def configure_plan(
             f"Target {name!r} is not onboarded in namespace {execution}"
         )
     target = json.loads(registration)
-    resources = NamespaceResources.from_dict(json.loads(config.get("resources", "{}")))
-    workload = plan.deployment.namespace
-    if not plan.deployment._namespace_explicit:
-        workload = target.get("deployment_namespace") or workload
+    execution_spec = replace(plan.execution, namespace=execution)
+    target_spec = replace(
+        plan.target_cluster,
+        name=name,
+        grafana_url=target.get("grafana_url", ""),
+        coordination_namespace=resource_name(
+            target["coordination_namespace"], "coordination_namespace"
+        ),
+        kubeconfig_secret=target.get("secret", ""),
+        host_aliases=target.get("host_aliases") or plan.target_cluster.host_aliases,
+    )
+    workload = target["deployment_namespace"]
+    if not isinstance(plan, PlatformTarget):
+        namespace_settings = (
+            plan if isinstance(plan, ModelCacheRequest) else plan.deployment
+        )
+        if namespace_settings._namespace_explicit:
+            workload = workload_namespace(plan)
     binding = json.loads(config.get(f"workload.{name}.{workload}") or "{}")
     if not binding and workload != target["deployment_namespace"]:
         raise ValidationError(
             f"Target {name!r} is onboarded for {target['deployment_namespace']!r} in {execution}"
         )
+    configured = json.loads(config.get("resources", "{}"))
+    runner = binding.get("target_service_account") or configured.get(
+        "target_service_account"
+    )
+    if isinstance(plan, PlatformTarget):
+        return replace(
+            plan,
+            execution=execution_spec,
+            target_cluster=target_spec,
+            runner_namespace=resource_name(workload, "runner_namespace"),
+            runner_service_account=resource_name(
+                runner or plan.runner_service_account, "target_service_account"
+            ),
+        )
+    storage = model_storage(plan)
+    model_claim = (
+        (binding.get("models_pvc") or config.get("models-pvc"))
+        if storage.pvc_name == "models-storage"
+        else None
+    )
+    storage = replace(storage, pvc_name=model_claim or storage.pvc_name)
+    if isinstance(plan, ModelCacheRequest):
+        return replace(
+            plan,
+            namespace=workload,
+            storage=storage,
+            execution=execution_spec,
+            target_cluster=target_spec,
+            resources=ModelWorkerResources(
+                target_service_account=resource_name(
+                    runner or plan.resources.target_service_account,
+                    "target_service_account",
+                ),
+                hf_secret=resource_name(
+                    configured.get("hf_secret") or plan.resources.hf_secret, "hf_secret"
+                ),
+            ),
+        )
+    resources = NamespaceResources.from_dict(configured)
     if binding:
         resources = replace(
             resources,
             target_results_pvc=binding["target_results_pvc"],
             target_service_account=binding["target_service_account"],
         )
-    model_claim = (
-        (binding.get("models_pvc") or config.get("models-pvc"))
-        if plan.deployment.model_storage.pvc_name == "models-storage"
-        else None
-    )
     updates = {}
     if isinstance(plan.deployment, ResolvedDeployment):
         from ..plans import deployment_target
@@ -146,12 +208,9 @@ def configure_plan(
         plan.deployment,
         namespace=workload,
         **updates,
-        model_storage=replace(
-            plan.deployment.model_storage,
-            pvc_name=model_claim or plan.deployment.model_storage.pvc_name,
-        ),
+        model_storage=storage,
     )
-    if configure_services:
+    if configure_services and deployment.options.get("lmcache") is not None:
         from ..lmcache import configure_lmcache
 
         deployment = configure_lmcache(
@@ -164,18 +223,9 @@ def configure_plan(
         plan,
         deployment=deployment,
         resources=resources,
-        execution=replace(plan.execution, namespace=execution),
+        execution=execution_spec,
         service_account=config.get("runner", plan.service_account),
-        target_cluster=replace(
-            plan.target_cluster,
-            name=name,
-            grafana_url=target.get("grafana_url", ""),
-            coordination_namespace=resource_name(
-                target["coordination_namespace"], "coordination_namespace"
-            ),
-            kubeconfig_secret=target.get("secret", ""),
-            host_aliases=target.get("host_aliases") or plan.target_cluster.host_aliases,
-        ),
+        target_cluster=target_spec,
     )
 
 

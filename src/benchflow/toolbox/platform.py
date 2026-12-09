@@ -5,7 +5,8 @@ from typing import Any
 import json
 
 from ..cluster import require_any_command, resolve_target_base_url, use_kubeconfig
-from ..contracts import ExecutionContext, ResolvedRunPlan
+from ..contracts import ExecutionContext, ResolvedRunPlan, ValidationError
+from ..contracts.platform import PlatformTarget
 from ..features.services import SERVICES, LMCACHE, active_services
 from ..platforms import named_platform, platform_for
 from ..platform_state import (
@@ -15,6 +16,8 @@ from ..platform_state import (
     persist_cluster_platform_state,
     platform_prepare_lock,
     setup_key_for_plan,
+    teardown_state_digest,
+    validate_teardown_ownership,
 )
 from ..setup import (
     load_setup_state,
@@ -81,6 +84,7 @@ def _reset_platform_for_state(
     platform = str(setup_state.get("platform") or "").strip()
     if platform in {"", "unknown"}:
         return
+    validate_teardown_ownership(setup_state)
     kubectl = require_any_command("oc", "kubectl")
     persist_cluster_platform_state(
         kubectl,
@@ -94,7 +98,11 @@ def _reset_platform_for_state(
         if service.name in owned_services:
             service.remove(kubectl, plan.target_cluster.coordination_namespace)
     for name in ("llm-d", "rhoai") if platform == "mixed" else (platform,):
-        named_platform(name).reset(plan, setup_state, workspace_dir=workspace_dir)
+        named_platform(name).reset(
+            None if isinstance(plan, PlatformTarget) else plan,
+            setup_state,
+            workspace_dir=workspace_dir,
+        )
 
 
 def _ensure_llmd_main_repo_head(
@@ -170,7 +178,7 @@ def setup_platform(
             requested_key = setup_key_for_plan(plan)
             holder_identity = (
                 context.execution_name if context is not None else ""
-            ) or f"{plan.metadata.name}-{plan.deployment.release_name}"
+            ) or plan.metadata.name
             with platform_prepare_lock(
                 kubectl_cmd,
                 plan.target_cluster.coordination_namespace,
@@ -354,35 +362,48 @@ def cleanup_lmcache(
 
 
 def teardown_platform(
-    plan: ResolvedRunPlan,
+    plan: ResolvedRunPlan | PlatformTarget,
     state: dict[str, Any],
     *,
     context: ExecutionContext | None = None,
-) -> None:
+) -> str | None:
     workspace_dir = context.workspace_dir if context is not None else None
     if not state and context is not None and context.state_path is not None:
         state = load_setup_state(context.state_path)
 
+    target_only = isinstance(plan, PlatformTarget)
     with use_kubeconfig(plan.target_cluster.kubeconfig):
-        if platform_for(plan).manages_prerequisites:
+        if target_only or platform_for(plan).manages_prerequisites:
             kubectl_cmd = require_any_command("oc", "kubectl")
             holder_identity = (
                 context.execution_name if context is not None else ""
-            ) or f"{plan.metadata.name}-{plan.deployment.release_name}"
+            ) or ("" if target_only else plan.metadata.name)
             with platform_prepare_lock(
                 kubectl_cmd,
                 plan.target_cluster.coordination_namespace,
                 holder_identity=holder_identity,
             ):
                 cluster_state = load_cluster_platform_state(
-                    kubectl_cmd, plan.target_cluster.coordination_namespace
+                    kubectl_cmd,
+                    plan.target_cluster.coordination_namespace,
+                    **({"include_uid": True} if target_only else {}),
                 )
                 current_state = dict(cluster_state.get("setup_state") or {}) or dict(
                     state or {}
                 )
                 platform = str(current_state.get("platform") or "").strip()
+                if target_only:
+                    if not current_state and not cluster_state.get("installed_key"):
+                        return None
+                    try:
+                        current_digest = teardown_state_digest(cluster_state)
+                    except ValidationError as exc:
+                        return str(exc)
+                    if current_digest != plan.expected_setup_digest:
+                        return "The installed platform changed while teardown was waiting. Its replacement was preserved. Inspect platform status before requesting teardown again."
                 if (
-                    platform in {"llm-d", "rhoai"}
+                    not target_only
+                    and platform in {"llm-d", "rhoai"}
                     and platform != plan.deployment.platform
                 ):
                     detail(

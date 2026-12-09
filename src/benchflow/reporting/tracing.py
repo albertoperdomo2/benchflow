@@ -15,6 +15,7 @@ from .html import html_document
 from plotly.subplots import make_subplots
 
 from ..plotting import REPORT_COLOR_PALETTE
+from ..contracts.endpoint import TARGET_SOURCE_TAG, external_target
 
 
 _REPORT_FILENAME = "trace_distribution_report.html"
@@ -592,26 +593,39 @@ def _metadata_lines_with_run_plan(
     metadata: dict[str, Any],
     summary: dict[str, Any],
     run_plan: dict[str, Any],
+    *,
+    external: bool = False,
 ) -> list[str]:
     services = summary.get("services") or []
     profiles = run_plan.get("profiles") or {}
     runtime = (run_plan.get("deployment") or {}).get("runtime") or {}
-    tp = metadata.get("tp", runtime.get("tensor_parallelism", "unknown"))
-    pp = runtime.get("pipeline_parallelism", 1)
-    replicas = metadata.get("replicas", runtime.get("replicas", "unknown"))
+    tp = metadata.get("tp", runtime.get("tensor_parallelism"))
+    pp = metadata.get(
+        "pipeline_parallelism",
+        runtime.get("pipeline_parallelism", 1 if runtime else None),
+    )
+    replicas = metadata.get("replicas", runtime.get("replicas"))
     profile_values = (
-        _display_value(profiles.get("deployment"), ""),
+        _display_value(profiles.get("deployment"), "") if not external else "",
         _display_value(profiles.get("benchmark") or metadata.get("profile"), ""),
         _display_value(profiles.get("metrics"), ""),
     )
-    lines = [
-        f"Model: {metadata.get('model_name') or 'unknown'}",
-        (
-            f"{_platform_label(metadata)} | {_accelerator(metadata, run_plan)}"
-            f" | TP {tp} | PP {pp} | R {replicas}"
-        ),
-        "Profiles:",
-    ]
+    lines = [f"Model: {metadata.get('model_name') or 'unknown'}"]
+    if not external:
+        serving = [
+            s
+            for s in (_platform_label(metadata), _accelerator(metadata, run_plan))
+            if s != "unknown"
+        ]
+        serving.extend(
+            f"{label} {value}"
+            for label, value in (("TP", tp), ("PP", pp), ("R", replicas))
+            if value is not None and value != "unknown"
+        )
+        if serving:
+            lines.append(" | ".join(serving))
+    if any(profile_values):
+        lines.append("Profiles:")
     lines.extend(
         f"\u2003\u2003• {label}: {value}"
         for label, value in zip(
@@ -679,10 +693,12 @@ def generate_trace_distribution_report(
     artifacts_dir: Path,
     output_file: Path | None = None,
 ) -> Path | None:
+    manifest = None
     if (artifacts_dir / "bundle.json").is_file():
         from ..bundle import load_bundle
 
-        evidence = load_bundle(artifacts_dir).evidence
+        manifest = load_bundle(artifacts_dir)
+        evidence = manifest.evidence
     else:
         evidence = {}
     trace_dir = artifacts_dir / evidence.get("traces", "traces")
@@ -702,6 +718,16 @@ def generate_trace_distribution_report(
         artifacts_dir / evidence.get("metadata", "metadata") / "run-plan.json"
     )
     run_plan = _load_json(run_plan_path) if run_plan_path.exists() else {}
+    source = (manifest.tags.get(TARGET_SOURCE_TAG) if manifest else None) or (
+        (run_plan.get("mlflow") or {}).get("tags") or {}
+    ).get(TARGET_SOURCE_TAG)
+    external = external_target(
+        source,
+        deploy=(run_plan.get("stages") or {}).get("deploy"),
+        discovery=((run_plan.get("deployment") or {}).get("target") or {}).get(
+            "discovery"
+        ),
+    )
     resolved_output = output_file or (artifacts_dir / "reports" / _REPORT_FILENAME)
     resolved_output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -711,7 +737,9 @@ def generate_trace_distribution_report(
     ]
     header_html = _header_figure(
         title="Bench Flow Tracing Distribution Report",
-        subtitle_lines=_metadata_lines_with_run_plan(metadata, summary, run_plan),
+        subtitle_lines=_metadata_lines_with_run_plan(
+            metadata, summary, run_plan, external=external
+        ),
     ).to_html(include_plotlyjs=False, full_html=False, config=_PLOTLY_CONFIG)
     parts.append(f"<tr><td colspan='2'>{header_html}</td></tr>")
     parts.append(

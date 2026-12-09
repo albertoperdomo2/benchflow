@@ -561,7 +561,14 @@ def _load_report_metadata(
     if manifest and manifest.tags.get(TARGET_SOURCE_TAG) == "external":
         # A legacy metadata.json can describe the selected profile, while the
         # manifest records the hardware actually known about the endpoint.
-        for key in ("replicas", "tp", "gpu_count", "accelerator", "runtime_args"):
+        for key in (
+            "replicas",
+            "tp",
+            "gpu_count",
+            "accelerator",
+            "runtime_args",
+            "version",
+        ):
             metadata.pop(key, None)
 
     args = benchmark["args"]

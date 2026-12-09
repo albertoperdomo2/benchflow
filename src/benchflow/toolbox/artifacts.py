@@ -21,7 +21,13 @@ from ..cluster import (
 )
 from ..contracts import ResolvedRunPlan, ValidationError
 from ..contracts.deployment import DeploymentSource
-from ..contracts.endpoint import TARGET_SOURCE_TAG, plan_targets_external
+from ..contracts.endpoint import (
+    TARGET_SOURCE_TAG,
+    endpoint_base_url,
+    has_serving_scope,
+    plan_targets_external,
+)
+from ..json_io import write_object
 from ..contracts.models import resource_name
 from ..kube import target_plan
 from ..platforms import platform_for
@@ -183,20 +189,27 @@ def _grafana_base_url(namespace: str) -> str:
     return ""
 
 
-def _capture_versions(plan: ResolvedRunPlan) -> dict[str, str]:
+def _capture_versions(
+    plan: ResolvedRunPlan, *, measured_target: str | None = None
+) -> dict[str, str]:
     versions = {}
-    if plan.benchmark.tool == "guidellm":
+    if measured_target is None and plan.benchmark.tool == "guidellm":
         try:
             versions["guidellm_version"] = version("guidellm")
         except PackageNotFoundError:
             if value := os.environ.get("GUIDELLM_VERSION"):
                 versions["guidellm_version"] = value
     try:
-        base_url = resolve_target_base_url(
-            plan.deployment.target, plan.deployment.namespace
+        base_url = (
+            resolve_target_base_url(plan.deployment.target, plan.deployment.namespace)
+            if measured_target is None
+            else measured_target
         )
+        if not base_url:
+            return versions
+        base_url = endpoint_base_url(base_url)
         response = requests.get(
-            f"{base_url.rstrip('/')}/version",
+            f"{base_url}/version",
             timeout=remaining_command_time(3),
             verify=False,
         )
@@ -204,6 +217,7 @@ def _capture_versions(plan: ResolvedRunPlan) -> dict[str, str]:
         value = response.json().get("version")
         if isinstance(value, str) and value:
             versions["vllm_version"] = value
+            versions["vllm_version_endpoint"] = base_url
     except (CommandError, requests.RequestException, ValueError, AttributeError):
         pass
     return versions
@@ -217,15 +231,38 @@ def collect_plan_artifacts(
     benchmark_start_time: str = "",
     benchmark_end_time: str = "",
 ) -> Path:
-    from ..kube.executors import select_executor, TargetJobExecutor
+    from ..kube.executors import LocalExecutor, select_executor, TargetJobExecutor
 
     root = Path(bundle)
     manifest = prepare_bundle(plan, root)
     start = benchmark_start_time or manifest.measurement_window.get("start", "")
     end = benchmark_end_time or manifest.measurement_window.get("end", "")
-    executor = select_executor(plan, target_api=True)
+    serving_scope = has_serving_scope(plan, manifest)
+    executor = (
+        select_executor(plan, target_api=True)
+        if serving_scope
+        else LocalExecutor(requires_context=False)
+    )
 
     def local(scoped):
+        if not serving_scope:
+            # Only the measured URL and the execution's own logs describe this run.
+            metadata = {
+                "model_name": scoped.model.resolved_name(),
+                "profile": scoped.profiles.benchmark,
+                **_capture_versions(
+                    scoped, measured_target=manifest.params.get("target", "")
+                ),
+            }
+            if execution_name:
+                metadata.update(
+                    execution_name=execution_name,
+                    execution_pods=collect_execution_logs(
+                        scoped, artifacts_dir=root, execution_name=execution_name
+                    ),
+                )
+            write_object(root / "metadata.json", metadata)
+            return
         external = manifest.tags.get(
             TARGET_SOURCE_TAG
         ) == "external" or plan_targets_external(scoped)

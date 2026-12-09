@@ -22,6 +22,7 @@ from ..contracts.deployment import DeploymentSource
 from ..contracts.models import MetricsProfileSpec, ResolvedRunPlan, ValidationError
 from ..ui import detail, step, success, warning
 from .request import (
+    DEFAULT_QUERY_VALUES,
     PrometheusRequest,
     cluster_service,
     duration_seconds,
@@ -30,7 +31,6 @@ from .request import (
 )
 
 _NO_POD_MATCH = "a^"
-_HOST_PATH_FILESYSTEM_TYPES = "tmpfs|overlay|squashfs|proc|sysfs|devtmpfs|cgroup2"
 
 
 def _promql_regex_escape(value: str) -> str:
@@ -179,7 +179,6 @@ def _query_template_values(
         "scheduler_pod_regex": scheduler_pod_regex,
         "scheduler_endpoint_regex": scheduler_endpoint_regex,
         "hostpath_mount_regex": _hostpath_mount_regex(plan),
-        "hostpath_filesystem_exclude_regex": _HOST_PATH_FILESYSTEM_TYPES,
         "runtime_pvc_regex": _runtime_pvc_regex(plan),
         "ceph_pvc_regex": _ceph_pvc_regex(plan),
         "ceph_pool_regex": _ceph_pool_regex(plan),
@@ -284,7 +283,7 @@ def metrics_request(
     """Resolve static query inputs. A scheduler lookup, if needed, runs on the target."""
     supplied = dict(query_values or {})
     needed = variables(spec.queries)
-    context = {"hostpath_filesystem_exclude_regex": _HOST_PATH_FILESYSTEM_TYPES}
+    context = dict(DEFAULT_QUERY_VALUES)
     scheduler_gateway = None
     if deployment is not None:
         serving_namespace = deployment.deployment.namespace
@@ -343,8 +342,9 @@ def collect_metrics(
     benchmark_end_time: str,
     artifacts_dir: Path,
 ) -> Path:
+    profile = plan.collection_profile()
     return collect_prometheus(
-        metrics_request(plan.metrics, plan.profiles.metrics, deployment=plan),
+        metrics_request(profile.spec, profile.metadata.name, deployment=plan),
         start=benchmark_start_time,
         end=benchmark_end_time,
         artifacts_dir=artifacts_dir,

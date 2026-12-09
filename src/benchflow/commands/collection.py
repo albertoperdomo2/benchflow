@@ -198,14 +198,7 @@ def metrics(
         )
         return
     if isinstance(plan, ResolvedRunPlan) and not metrics_profile:
-        from ..contracts.models import Metadata, MetricsProfile
-
-        profile = MetricsProfile(
-            plan.api_version,
-            "MetricsProfile",
-            Metadata(name=plan.profiles.metrics),
-            plan.metrics,
-        )
+        profile = plan.collection_profile()
     else:
         selected = metrics_profile or (
             plan.metrics_profile if isinstance(plan, DeploymentRequest) else None

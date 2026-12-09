@@ -131,3 +131,56 @@ def test_shared_lmcache_lives_in_coordination_namespace_and_restricts_ingress_to
     assert "team-a" in str(policy["spec"]["ingress"])
     other = replace(plan, deployment=replace(plan.deployment, namespace="team-b"))
     assert setup_key_for_plan(other) != setup_key_for_plan(plan)
+
+
+def test_target_teardown_pins_configmap_uid_and_validates_owned_resources(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from benchflow import platform_state as state
+    from benchflow.contracts import ValidationError
+
+    resource = {
+        "metadata": {"uid": "first"},
+        "data": {
+            state.PLATFORM_STATE_DATA_KEY: json.dumps(
+                {
+                    "installed_key": "rhoai:version",
+                    "setup_state": {
+                        "platform": "rhoai",
+                        "operator_namespace_created": False,
+                    },
+                }
+            )
+        },
+    }
+    monkeypatch.setattr(
+        state,
+        "run_command",
+        lambda *_, **__: SimpleNamespace(stdout=json.dumps(resource)),
+    )
+
+    def read():
+        return state.load_cluster_platform_state("test-kubectl", "ns", include_uid=True)
+
+    observed = read()
+    first = state.teardown_state_digest(observed)
+    assert "configmap_uid" not in state.load_cluster_platform_state(
+        "test-kubectl", "ns"
+    )
+    assert state.teardown_state_digest({**observed, "installed_key": ""}) == first
+    resource["metadata"]["uid"] = "replacement"
+    assert state.teardown_state_digest(read()) != first
+    for field, value in {
+        "operator_namespace_created": "false",
+        "operator_csv_name": ["csv"],
+        "gateway_dependencies_managed": 1,
+        "shared_services": "lmcache",
+        "lmcache": "false",
+        "gateway_crds_before": [],
+        "patched_istio_crds": [{"name": "crd", "labels": "wrong"}],
+        "restorable_manifests": [{"metadata": {}}],
+    }.items():
+        with pytest.raises(ValidationError, match=field):
+            state.teardown_state_digest(
+                {**observed, "setup_state": {"platform": "rhoai", field: value}}
+            )

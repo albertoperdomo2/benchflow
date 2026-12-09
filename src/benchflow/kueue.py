@@ -22,7 +22,7 @@ from .cluster import (
     use_kubeconfig,
 )
 from .contracts import ExecutionSummary, ResolvedRunPlan, ValidationError
-from .gpu_resources import gpu_count_per_pod
+from .gpu_resources import deployment_gpus
 from .loaders import load_run_plan_data
 from .contracts.models import sanitize_name
 from .node_exclusive import (
@@ -31,7 +31,6 @@ from .node_exclusive import (
     reserve_nodes,
 )
 from .platform_state import SETUP_KEY_ANNOTATION
-from .runtime_images import is_inference_sim_image
 
 from .ui import detail, step, success, warning
 
@@ -114,13 +113,6 @@ def requested_gpus(plan: ResolvedRunPlan) -> int:
     if not plan.stages.deploy:
         return 0
     return deployment_gpus(plan.deployment)
-
-
-def deployment_gpus(deployment) -> int:
-    if is_inference_sim_image(deployment.runtime.image):
-        return 0
-    replicas = max(1, int(deployment.runtime.replicas or 1))
-    return replicas * gpu_count_per_pod(deployment)
 
 
 def requested_gpus_for_matrix(plans: list[ResolvedRunPlan]) -> int:

@@ -63,7 +63,7 @@ def documents(
     extra: Path | None = None,
     *,
     kinds: tuple[str, ...] = (),
-    selected_name: str | None = None,
+    selected: set[tuple[str, str]] | None = None,
 ) -> dict[tuple[str, str], ProfileDocument]:
     packaged = builtin_profiles().resolve()
     roots = [packaged]
@@ -97,7 +97,7 @@ def documents(
             metadata = raw.get("metadata")
             name = metadata.get("name") if isinstance(metadata, dict) else None
             if not isinstance(name, str) or not name.strip():
-                if selected_name is not None:
+                if selected is not None:
                     continue  # An unnamed document cannot be this profile or its parent.
                 raise ValidationError(f"{path} needs a nonempty metadata.name")
             key = kind, name
@@ -139,10 +139,9 @@ def documents(
         resolved[key] = result
         return result
 
-    for key in source:
-        if selected_name is None or key[1] == selected_name:
-            resolve(key, ())
-    return resolved
+    return {
+        key: resolve(key, ()) for key in source if selected is None or key in selected
+    }
 
 
 def file_document(path: Path) -> dict:
@@ -179,10 +178,13 @@ def file_document(path: Path) -> dict:
 def named_document(
     name: str, kind: str | None = None, extra: Path | None = None
 ) -> ProfileDocument:
+    selected = (
+        {(key, name) for key, label in KINDS.items() if label == kind} if kind else None
+    )
     matches = [
         doc
         for (_, doc_name), doc in documents(
-            extra, kinds=(kind,) if kind else (), selected_name=name if kind else None
+            extra, kinds=(kind,) if kind else (), selected=selected
         ).items()
         if doc_name == name
     ]

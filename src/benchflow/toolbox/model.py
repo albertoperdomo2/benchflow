@@ -4,6 +4,7 @@ from pathlib import Path
 
 from ..contracts import ExecutionContext, ValidationError
 from ..contracts.deployment import DeploymentRequest, DeploymentSource
+from ..contracts.model_cache import ModelCacheRequest, model_storage
 from ..kube.executors import TargetCommand, select_executor
 from ..model import download_model, download_model_files
 from ..contracts.models import ModelSpec, ModelStorageSpec, model_storage_relative_path
@@ -32,14 +33,15 @@ def download_local_model(
 
 
 def download_cached_model(
-    plan: DeploymentSource,
+    plan: DeploymentSource | ModelCacheRequest,
     *,
     context: ExecutionContext,
     skip_if_exists: bool = True,
     bundle: Path | None = None,
 ) -> Path:
-    if isinstance(plan, DeploymentRequest):
+    if isinstance(plan, (DeploymentRequest, ModelCacheRequest)):
         _validate_model_id(plan.model.resolved_name())
+    storage = model_storage(plan)
     executor = select_executor(
         plan, require_models=True, models_path=context.models_storage_path
     )
@@ -65,11 +67,9 @@ def download_cached_model(
             *([] if skip_if_exists else ["--no-skip-if-exists"]),
         ],
         timeout_seconds=None,
-        models_pvc=plan.deployment.model_storage.pvc_name,
+        models_pvc=storage.pvc_name,
     )
     downloaded = executor.run_step(plan, command=command, local=local, bundle=bundle)
     if downloaded is not None:
         return downloaded
-    return Path("/models-storage") / model_storage_relative_path(
-        plan.deployment.model_storage, plan.model
-    )
+    return Path("/models-storage") / model_storage_relative_path(storage, plan.model)

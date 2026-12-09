@@ -344,7 +344,7 @@ def test_diagnostics_upload_keeps_event_streams_and_metadata_together():
     "outcome", ["success", "benchmark-failure", "interrupted", "capture-failure"]
 )
 def test_toolbox_starts_and_stops_both_capture_sessions(
-    plans, tmp_path, monkeypatch, outcome
+    plans, tmp_path, monkeypatch, outcome, discovered_serving_endpoint
 ):
     from benchflow.toolbox import benchmark
     from benchflow.benchmark.common import BenchmarkRunFailed
@@ -387,7 +387,6 @@ def test_toolbox_starts_and_stops_both_capture_sessions(
     monkeypatch.setattr(benchmark, "run_benchmark", run)
     kwargs = dict(
         plan=plans[-1],
-        target_url="http://localhost:8000",
         bundle=tmp_path,
     )
     if outcome == "success":

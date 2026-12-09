@@ -3,9 +3,10 @@ from pathlib import Path
 
 import click
 
-from ..config.deployment import request_for_deployment
+from ..config.deployment import request_for_model_cache
 from ..contracts import ExecutionContext, ValidationError
 from ..contracts.deployment import DeploymentSource
+from ..contracts.model_cache import ModelCacheRequest
 from ..loaders import load_deployment_source
 from ..kube.executors import probe_endpoint
 from ..toolbox.model import download_cached_model, download_local_model
@@ -14,7 +15,7 @@ from .inputs import plan_source_options, single_plan
 
 def _worker_source(
     source: Path | None, run_plan_json: str | None, profiles_dir: Path | None
-) -> DeploymentSource:
+) -> DeploymentSource | ModelCacheRequest:
     if run_plan_json is not None:
         if source:
             raise ValidationError("Choose either an input file or --run-plan-json")
@@ -26,6 +27,11 @@ def _worker_source(
             raw = raw[0]
         if not isinstance(raw, dict):
             raise ValidationError("Expected one deployment source")
+        if raw.get("kind") == "ModelCacheRequest":
+            try:
+                return ModelCacheRequest.from_dict(raw)
+            except (TypeError, KeyError) as exc:
+                raise ValidationError(f"Invalid model cache request: {exc}") from exc
         return load_deployment_source(raw)
     return single_plan(source, profiles_dir=profiles_dir, configure=True)
 
@@ -78,7 +84,7 @@ def download_command(
             raise click.UsageError(
                 "Use --deployment-profile with --model and target storage. An input file or --models-storage-path selects a different source."
             )
-        plan = request_for_deployment(
+        plan = request_for_model_cache(
             deployment_profile,
             model=model,
             profiles_dir=profiles_dir,
@@ -125,6 +131,8 @@ def download_command(
 @click.option("--retry-interval", type=click.IntRange(min=1), default=10)
 def probe_command(source, run_plan_json, profiles_dir, timeout_seconds, retry_interval):
     plan = _worker_source(source, run_plan_json, profiles_dir)
+    if isinstance(plan, ModelCacheRequest):
+        raise ValidationError("Endpoint probing requires a serving target")
     click.echo(
         probe_endpoint(
             plan, timeout_seconds=timeout_seconds, retry_interval=retry_interval

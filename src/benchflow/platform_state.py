@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import socket
 from contextvars import copy_context
 from threading import Event, Thread
@@ -11,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .cluster import CommandError, run_command
-from .contracts import ResolvedRunPlan
+from .contracts import ResolvedRunPlan, ValidationError
 
 SETUP_KEY_ANNOTATION = "benchflow.io/setup-key"
 PLATFORM_STATE_CONFIGMAP_NAME = "benchflow-platform-state"
@@ -76,7 +78,115 @@ def _empty_cluster_platform_state() -> dict[str, Any]:
     }
 
 
-def load_cluster_platform_state(kubectl_cmd: str, namespace: str) -> dict[str, Any]:
+def validate_teardown_ownership(state: dict) -> None:
+    """Check fields the teardown handlers use to select resources or issue mutations."""
+
+    def invalid(field):
+        raise ValidationError(
+            f"Invalid platform ownership field {field!r}. Inspect the recorded platform state before teardown."
+        )
+
+    flags = (
+        "gateway_managed",
+        "gatewayclass_managed",
+        "datasciencecluster_managed",
+        "operator_subscription_managed",
+        "operatorgroup_managed",
+        "operator_namespace_created",
+        "istio_releases_managed",
+        "gateway_dependencies_managed",
+    )
+    for field in flags:
+        if field in state and not isinstance(state[field], bool):
+            invalid(field)
+
+    csv = state.get("operator_csv_name", "")
+    if not isinstance(csv, str) or (
+        csv and not re.fullmatch(r"[a-z0-9](?:[-.a-z0-9]*[a-z0-9])?", csv)
+    ):
+        invalid("operator_csv_name")
+    if "shared_services" in state:
+        from .features.services import SERVICES
+
+        known = {service.name for service in SERVICES}
+        services = state["shared_services"]
+        if not isinstance(services, list) or not all(
+            isinstance(item, str) and item in known for item in services
+        ):
+            invalid("shared_services")
+    if "lmcache" in state:
+        cache = state["lmcache"]
+        if not isinstance(cache, dict) or (
+            cache and cache.get("name") != "benchflow-lmcache"
+        ):
+            invalid("lmcache")
+    for field in ("gateway_crds_before", "gateway_crds_created"):
+        if field in state:
+            crds = state[field]
+            if not isinstance(crds, dict) or not all(
+                isinstance(name, str) and name and isinstance(uid, str) and uid
+                for name, uid in crds.items()
+            ):
+                invalid(field)
+    for field in ("patched_istio_crds", "restorable_manifests"):
+        entries = state.get(field, [])
+        if not isinstance(entries, list):
+            invalid(field)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                invalid(field)
+            if field == "patched_istio_crds":
+                if (
+                    not isinstance(entry.get("name"), str)
+                    or not entry["name"]
+                    or not all(
+                        isinstance(entry.get(key, {}), dict)
+                        for key in ("labels", "annotations")
+                    )
+                ):
+                    invalid(field)
+            elif not all(
+                isinstance(entry.get(key), str) and entry[key]
+                for key in ("apiVersion", "kind")
+            ) or not (
+                isinstance(entry.get("metadata"), dict)
+                and isinstance(entry["metadata"].get("name"), str)
+                and entry["metadata"]["name"]
+            ):
+                invalid(field)
+
+
+def teardown_state_digest(record: dict) -> str:
+    """Pin the recorded ownership that a target-only teardown may remove."""
+    state = record.get("setup_state") or {}
+    if state or record.get("installed_key"):
+        if state.get("platform") not in {"llm-d", "rhoai"}:
+            raise ValidationError(
+                "Platform teardown needs an ownership record identifying llm-d or RHOAI. Inspect platform status."
+            )
+        if state["platform"] == "llm-d" and state.get("gateway") not in {
+            "istio",
+            "standalone",
+        }:
+            raise ValidationError(
+                "The llm-d ownership record has no supported gateway. Inspect platform status and use the owning deployment profile for this historical setup."
+            )
+        validate_teardown_ownership(state)
+    uid = record.get("configmap_uid")
+    if not isinstance(uid, str) or not uid:
+        raise ValidationError(
+            "The installed platform ownership record has no ConfigMap UID. Inspect platform status."
+        )
+    # Reset checkpoints clear the setup key while retaining this ConfigMap and
+    # its owned resources. Deleting and recreating it starts a new installation.
+    return hashlib.sha256(
+        json.dumps([uid, state], sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def load_cluster_platform_state(
+    kubectl_cmd: str, namespace: str, *, include_uid: bool = False
+) -> dict[str, Any]:
     result = run_command(
         [
             kubectl_cmd,
@@ -108,6 +218,11 @@ def load_cluster_platform_state(kubectl_cmd: str, namespace: str) -> dict[str, A
         **_empty_cluster_platform_state(),
         **state,
         "setup_state": dict(state.get("setup_state") or {}),
+        **(
+            {"configmap_uid": (payload.get("metadata") or {}).get("uid")}
+            if include_uid
+            else {}
+        ),
     }
 
 

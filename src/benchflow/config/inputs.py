@@ -145,7 +145,8 @@ def resolve_inputs(
         raise
     except (ValueError, TypeError, AttributeError) as exc:
         raise ValidationError(f"Invalid experiment field: {exc}") from exc
-    plans = resolve_experiment_matrix(experiment, ProfileCatalog.load(profiles_dir))
+    catalog = ProfileCatalog.load(profiles_dir, experiment=experiment)
+    plans = resolve_experiment_matrix(experiment, catalog)
     if configure:
         from ..kube.namespaces import configure_plan
 

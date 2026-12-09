@@ -103,6 +103,10 @@ def test_standalone_endpoint_uses_native_adapter_and_records_only_known_metadata
     data = load_bundle(root)
     assert data.model == MODEL and data.tool == tool
     assert data.tags["benchmark_profile"] == profile
+    assert (
+        "benchflow.plan.deployment_profile" not in data.tags
+        and "deployment_profile" not in data.tags
+    )
     assert data.params["target"] == ENDPOINT
     assert data.outcome == data.steps["benchmark"] == "succeeded"
     assert data.measurement_window["start"] <= data.measurement_window["end"]

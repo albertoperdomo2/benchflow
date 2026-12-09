@@ -116,6 +116,28 @@ def test_direct_target_selection_is_portable_and_renders_offline():
     assert plan.target_cluster.kubeconfig_secret == "gpu-a"
 
 
+def test_experiment_only_requires_prometheus_for_the_selected_collector(tmp_path):
+    profile(
+        tmp_path,
+        "serving-instrumentation",
+        {"tracing": {"mode": "off"}},
+        kind="MetricsProfile",
+    )
+    profile(
+        tmp_path,
+        "collector",
+        {"prometheus_url": "http://metrics.example"},
+        "serving-instrumentation",
+        kind="MetricsProfile",
+    )
+    (plan,) = resolve_inputs(SMOKE, metrics_profile="collector", profiles_dir=tmp_path)
+    assert plan.collection_profile().spec.prometheus_url == "http://metrics.example"
+    with pytest.raises(ValidationError, match="spec.prometheus_url"):
+        resolve_inputs(
+            SMOKE, metrics_profile="serving-instrumentation", profiles_dir=tmp_path
+        )
+
+
 def test_yaml_and_direct_fields_use_one_schema(tmp_path):
     raw = yaml.safe_load(SMOKE.read_text())
     raw["spec"].update(service_account="team-runner", ttl_seconds_after_finished=0)

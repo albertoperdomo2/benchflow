@@ -193,22 +193,101 @@ def test_partial_apply_retry_handles_owned_pvc_and_refuses_foreign_replacements(
     assert cluster.object("persistentvolumeclaim", claim["name"]) is foreign
 
 
+def _admitted_workload(plan, metadata=None):
+    from benchflow.orchestration.service import render_execution_manifest
+
+    if metadata is None:
+        metadata = render_execution_manifest(plan)["metadata"]
+    workload = kueue._workload_json(
+        namespace=metadata["namespace"],
+        cluster_name=kueue.cluster_name_from_plan(plan),
+        execution_prefix="run",
+        execution_name="run",
+        submission_configmap_name="run-submission",
+        requested_gpu_count=kueue.requested_gpus(plan),
+        priority=plan.execution.priority,
+        execution_labels=metadata["labels"],
+        execution_annotations=metadata["annotations"],
+    )
+    workload["metadata"]["name"] = "original"
+    workload["status"] = {
+        "conditions": [{"type": "Admitted", "status": "True"}],
+        "admissionChecks": [
+            {"name": kueue.REMOTE_CAPACITY_ADMISSION_CHECK, "state": "Ready"}
+        ],
+    }
+    return life._create_or_get(workload)
+
+
+def test_pipeline_stages_accept_the_materialized_reservation_for_a_historical_plan(
+    cluster, plan, tmp_path, monkeypatch
+):
+    from benchflow.loaders import load_run_plan_data
+    from benchflow.orchestration.service import (
+        _materialize_execution_name,
+        render_execution_manifest,
+    )
+    from benchflow.orchestration.tekton import pipeline_parameter
+
+    original = plan.to_dict()
+    original["deployment"]["platform"] = "rhaiis"
+    original["target_cluster"].update(name="east", kubeconfig_secret="east-access")
+    manifest = render_execution_manifest(load_run_plan_data(original))
+    manifest["metadata"]["name"] = "run"
+    manifest, name = _materialize_execution_name(manifest)
+    scoped = load_run_plan_data(json.loads(pipeline_parameter(manifest, "RUN_PLAN")))
+    hold = _admitted_workload(scoped, manifest["metadata"])
+    monkeypatch.setattr(life, "_registered", lambda _: True)
+    monkeypatch.setattr(
+        kueue, "reservation_workload_by_execution_name", lambda *_: hold
+    )
+    monkeypatch.setattr(
+        life, "_act_on_platform", lambda action, request, holder: holder
+    )
+    assert life.platform_operation(scoped, "setup", execution_name=name) == name
+    ref = life.apply_deployment(
+        scoped, reference=tmp_path / "ref.json", execution_name=name
+    )
+    assert ref.reservation == hold["metadata"]["name"]
+
+
+@pytest.mark.parametrize("changed", ["queue", "secret", "setup"])
+def test_pipeline_stages_reject_another_reservation_before_recording_or_mutating(
+    cluster, plan, tmp_path, monkeypatch, changed
+):
+    plan.target_cluster.name = "east"
+    plan.target_cluster.kubeconfig_secret = "east-access"
+    hold = _admitted_workload(plan)
+    if changed == "queue":
+        plan.target_cluster.name = "west"
+    elif changed == "secret":
+        plan.target_cluster.kubeconfig_secret = "other-access"
+    else:
+        plan = single_plan(Path("experiments/smoke/qwen3-06b-llm-d-smoke.yaml"))
+        plan.target_cluster.name = "east"
+        plan.target_cluster.kubeconfig_secret = "east-access"
+    monkeypatch.setattr(life, "_registered", lambda _: True)
+    monkeypatch.setattr(
+        kueue, "reservation_workload_by_execution_name", lambda *_: hold
+    )
+    monkeypatch.setattr(
+        life, "target_plan", lambda *_: pytest.fail("opened target before admission")
+    )
+    existing_writes = list(cluster.writes)
+    ref = tmp_path / "ref.json"
+    with pytest.raises(ValidationError, match="was admitted for a different"):
+        life.platform_operation(plan, "setup", execution_name="run")
+    with pytest.raises(ValidationError, match="was admitted for a different"):
+        life.apply_deployment(plan, reference=ref, execution_name="run")
+    assert cluster.writes == existing_writes and not ref.exists()
+
+
 @pytest.mark.parametrize("cleanup", [True, False])
 def test_pipeline_cancellation_holds_until_deleted_or_transferred(
     cluster, plan, tmp_path, monkeypatch, cleanup
 ):
     plan = replace(plan, stages=replace(plan.stages, cleanup=cleanup))
-    workload = {
-        "apiVersion": kueue.KUEUE_API_VERSION,
-        "kind": "Workload",
-        "metadata": {
-            "name": "original",
-            "namespace": "benchflow",
-            "labels": {kueue.EXECUTION_NAME_LABEL: "run"},
-        },
-        "status": {"conditions": [{"type": "Admitted", "status": "True"}]},
-    }
-    workload = life._create_or_get(workload)
+    workload = _admitted_workload(plan)
     monkeypatch.setattr(life, "_registered", lambda plan: True)
     monkeypatch.setattr(
         kueue, "reservation_workload_by_execution_name", lambda ns, name: workload
@@ -577,18 +656,7 @@ def test_unready_or_partial_run_cleans_owned_objects_before_releasing_gpu(
 ):
     """Retaining a healthy model never transfers quota to an unfinished apply."""
     plan = replace(plan, stages=replace(plan.stages, cleanup=False))
-    hold = life._create_or_get(
-        {
-            "apiVersion": kueue.KUEUE_API_VERSION,
-            "kind": "Workload",
-            "metadata": {
-                "name": "original",
-                "namespace": "benchflow",
-                "labels": {kueue.EXECUTION_NAME_LABEL: "run"},
-            },
-            "status": {"conditions": [{"type": "Admitted", "status": "True"}]},
-        }
-    )
+    hold = _admitted_workload(plan)
     monkeypatch.setattr(life, "_registered", lambda _p: True)
     monkeypatch.setattr(
         kueue, "reservation_workload_by_execution_name", lambda *_: hold
@@ -804,6 +872,215 @@ def test_profile_platform_commands_select_direct_target_and_journal_no_benchmark
         == 0
     )
     assert [action for action, _ in calls] == ["setup", "teardown"]
+
+
+def test_platform_setup_loads_only_selected_profile_and_optional_tracing(
+    tmp_path, cluster
+):
+    from benchflow.platforms.request import PlatformRequest, request_for_profile
+
+    (tmp_path / "unused.yaml").write_text(
+        "kind: DeploymentProfile\nmetadata: {name: unrelated-invalid}\nspec: {platform: invalid}\n"
+    )
+    (tmp_path / "trace.yaml").write_text(
+        "kind: MetricsProfile\nmetadata: {name: trace-only}\n"
+        "spec: {tracing: {mode: detailed}, epp_pprof: not-used-by-platform}\n"
+    )
+    selected = request_for_profile(
+        "rhoai-distributed-default",
+        action="setup",
+        namespace="coord",
+        cluster=None,
+        target_kubeconfig=None,
+        model=None,
+        metrics_profile="trace-only",
+        profiles_dir=tmp_path,
+    )
+    saved = selected.to_dict()
+    assert selected.metrics.tracing.mode == "detailed"
+    assert "model" not in saved and "release_name" not in saved["deployment"]
+    assert "prometheus_url" not in saved["metrics"]
+    assert PlatformRequest.from_dict(saved).to_dict() == saved
+    # Older operation owners always contain an empty model plus the profile name as release.
+    saved["model"] = {"name": ""}
+    saved["deployment"]["release_name"] = "rhoai-distributed-default"
+    recovered = PlatformRequest.from_dict(saved)
+    assert recovered.model is None and recovered.metrics.tracing.mode == "detailed"
+
+
+def test_platform_status_and_teardown_need_only_the_target_and_owned_state(
+    cluster, tmp_path, monkeypatch
+):
+    from click.testing import CliRunner
+    from benchflow.commands.deployment import platform_group
+    from benchflow.contracts.platform import PlatformTarget
+    from benchflow.platforms import request as requests
+    from benchflow.toolbox import platform
+
+    monkeypatch.setattr(
+        requests, "named_document", lambda *_: pytest.fail("opened a profile catalog")
+    )
+    credentials = tmp_path / "target-config"
+    credentials.touch()
+    flags = ["--namespace", "shared", "--target-kubeconfig", str(credentials)]
+    state = {
+        "installed_key": "rhoai:RHOAI-4.1",
+        "setup_state": {"platform": "rhoai", "gateway_managed": True},
+    }
+    original = deepcopy(state)
+    calls = []
+
+    def load(_binary, namespace, *, include_uid=False):
+        assert namespace == "shared"
+        return {
+            **deepcopy(state),
+            **({"configmap_uid": "original-install"} if include_uid and state else {}),
+        }
+
+    def reset(plan, observed, **_):
+        assert plan is None
+        calls.append(observed)
+
+    monkeypatch.setattr("benchflow.platform_state.load_cluster_platform_state", load)
+    monkeypatch.setattr(platform, "load_cluster_platform_state", load)
+    monkeypatch.setattr(platform, "require_any_command", lambda *_: "test-kubectl")
+    monkeypatch.setattr(
+        platform, "platform_prepare_lock", lambda *_, **__: nullcontext()
+    )
+    monkeypatch.setattr(platform, "persist_cluster_platform_state", lambda *a: None)
+    monkeypatch.setattr(
+        platform, "clear_cluster_platform_state", lambda *a: state.clear()
+    )
+    monkeypatch.setattr(
+        "benchflow.platforms.RhoaiPlatform.reset",
+        lambda self, *args, **kw: reset(*args, **kw),
+    )
+    runner = CliRunner()
+    status = runner.invoke(platform_group, ["status", *flags], catch_exceptions=False)
+    assert json.loads(status.output) == original
+    for attempt in range(2):
+        before = deepcopy(cluster.objects)
+        result = runner.invoke(
+            platform_group, ["teardown", *flags], catch_exceptions=False
+        )
+        assert result.exit_code == 0 and "Completed" in result.output
+        if attempt:
+            assert "No shared platform" in result.output and cluster.objects == before
+    assert calls == [original["setup_state"]]
+    owner = next(iter(cluster.objects.values()))
+    document = json.loads(owner["data"]["run-plan.json"])
+    restored = PlatformTarget.from_dict(document)
+    assert restored.to_dict() == document and len(restored.expected_setup_digest) == 64
+    assert (
+        "model" not in document
+        and "deployment" not in document
+        and "metrics" not in document
+    )
+    state.update(installed_key="old", setup_state={"platform": "llm-d"})
+    blocked = runner.invoke(platform_group, ["teardown", *flags])
+    assert isinstance(blocked.exception, ValidationError) and "gateway" in str(
+        blocked.exception
+    )
+    assert state["installed_key"] == "old"
+    before = deepcopy(cluster.objects)
+    state["setup_state"] = {"platform": "rhoai", "operator_namespace_created": "false"}
+    malformed = runner.invoke(platform_group, ["teardown", *flags])
+    assert isinstance(malformed.exception, ValidationError)
+    assert "operator_namespace_created" in str(malformed.exception)
+    assert cluster.objects == before and calls == [original["setup_state"]]
+
+
+def test_target_teardown_admits_exclusively_and_preserves_a_replaced_installation(
+    cluster, tmp_path, monkeypatch
+):
+    from click.testing import CliRunner
+    from benchflow.commands.deployment import platform_group
+    from benchflow.contracts.platform import PlatformTarget
+    from benchflow.toolbox import platform
+
+    monkeypatch.setenv("KUBECONFIG", str(tmp_path / "offline"))
+    monkeypatch.setattr("benchflow.kube.namespaces.shutil.which", lambda name: name)
+    monkeypatch.setattr(
+        "benchflow.kube.namespaces.config_data",
+        lambda *_: {
+            "target.east": json.dumps(
+                {
+                    "deployment_namespace": "target-jobs",
+                    "coordination_namespace": "installed",
+                    "secret": "east-access",
+                }
+            ),
+            "workload.east.target-jobs": json.dumps(
+                {"target_service_account": "ops-runner"}
+            ),
+        },
+    )
+    monkeypatch.setattr(life, "_registered", lambda _: True)
+    record = {
+        "configmap_uid": "first-install",
+        "setup_state": {"platform": "rhoai", "gateway_managed": True},
+    }
+    monkeypatch.setattr(
+        "benchflow.platform_state.load_cluster_platform_state",
+        lambda *_, **__: deepcopy(record),
+    )
+    monkeypatch.setattr(
+        platform, "load_cluster_platform_state", lambda *_, **__: deepcopy(record)
+    )
+    monkeypatch.setattr(platform, "require_any_command", lambda *_: "test-kubectl")
+    monkeypatch.setattr(
+        platform, "platform_prepare_lock", lambda *_, **__: nullcontext()
+    )
+    monkeypatch.setattr(
+        platform,
+        "_reset_platform_for_state",
+        lambda *_a, **_kw: pytest.fail("removed a replacement"),
+    )
+    monkeypatch.setattr(
+        platform,
+        "clear_cluster_platform_state",
+        lambda *_: pytest.fail("cleared a replacement"),
+    )
+    flags = ["--namespace", "execution", "--cluster", "east"]
+
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(life.time, "sleep", interrupt)
+    cancelled = CliRunner().invoke(platform_group, ["teardown", *flags])
+    assert cancelled.exit_code == 1 and "Aborted" in cancelled.output
+    owner = next(o for (k, _, _), o in cluster.objects.items() if k == "configmap")
+    hold = next(o for (k, _, _), o in cluster.objects.items() if k == "workload")
+    target = PlatformTarget.from_dict(json.loads(owner["data"]["run-plan.json"]))
+    assert (
+        target.runner_namespace == "target-jobs"
+        and target.runner_service_account == "ops-runner"
+    )
+    assert (
+        target.target_cluster.coordination_namespace == "installed"
+        and target.target_cluster.kubeconfig_secret == "east-access"
+    )
+    assert (
+        hold["metadata"]["labels"][life.ACTION] == "teardown"
+        and hold["metadata"]["labels"][kueue.REQUESTED_GPUS_LABEL] == "0"
+    )
+    assert kueue.SETUP_KEY_ANNOTATION not in hold["metadata"]["annotations"]
+    # Reinstallation can produce the same settings on a different ConfigMap.
+    record["configmap_uid"] = "replacement-install"
+    hold["status"] = {"conditions": [{"type": "Admitted", "status": "True"}]}
+    life.recover_platform_operations(
+        "execution", lambda *_: pytest.fail("skipped capacity check")
+    )
+    hold["status"]["admissionChecks"] = [
+        {"name": kueue.REMOTE_CAPACITY_ADMISSION_CHECK, "state": "Ready"}
+    ]
+    life.recover_platform_operations("execution", lambda _, func, obj: func(obj))
+    observed = cluster.object("configmap", owner["metadata"]["name"], "execution")
+    assert (
+        observed["data"]["phase"] == "Completed"
+        and "preserved" in observed["data"]["message"]
+    )
+    assert not cluster.object("workload", hold["metadata"]["name"], "execution")
 
 
 def test_profile_platform_recovery_uses_sealed_profile_after_disconnect(

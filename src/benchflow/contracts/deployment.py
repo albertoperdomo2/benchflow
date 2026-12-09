@@ -5,21 +5,14 @@ from dataclasses import asdict, dataclass, field
 
 from .models import (
     ClusterTargetSpec,
-    EppPprofSpec,
     ExecutionSpec,
     Metadata,
     ModelSpec,
     NamespaceResources,
     ResolvedDeployment,
     ResolvedRunPlan,
-    TracingSpec,
+    ServingInstrumentation,
 )
-
-
-@dataclass(slots=True)
-class ServingInstrumentation:
-    tracing: TracingSpec = field(default_factory=TracingSpec)
-    epp_pprof: EppPprofSpec | None = None
 
 
 @dataclass(slots=True)

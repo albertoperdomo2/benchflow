@@ -18,6 +18,7 @@ from . import kueue
 from .cluster import CommandError, require_any_command, run_command, use_kubeconfig
 from .contracts import ExecutionContext, ValidationError
 from .contracts.deployment import DeploymentRef, DeploymentSource
+from .contracts.platform import PlatformTarget
 from .kube import target_plan
 from .kube.namespaces import TARGET_REGISTRATION_NAME, TARGET_REGISTRATION_NAMESPACE
 from .loaders import load_deployment_source, load_run_plan_data
@@ -35,6 +36,7 @@ from .platform_state import (
     base_setup_key_for_plan,
     platform_prepare_lock,
     setup_key_for_plan,
+    teardown_state_digest,
 )
 from .platforms import platform_for
 from .toolbox.platform import cleanup_lmcache, setup_platform, teardown_platform
@@ -195,6 +197,34 @@ def _registered(plan):
         kueue.ensure_queue_registration(plan.execution.namespace, name)
         return True
     return _verify_unmanaged(plan)
+
+
+def _execution_reservation(plan, execution_name: str) -> str:
+    """Bind the stage to the target and setup its PipelineRun was admitted for."""
+    workload = kueue.reservation_workload_by_execution_name(
+        plan.execution.namespace, execution_name
+    )
+    if not workload or not kueue.workload_can_start(workload):
+        raise ValidationError(f"Execution {execution_name} has no admitted reservation")
+
+    metadata = workload["metadata"]
+    labels = metadata.get("labels", {})
+    queue = kueue.cluster_name_from_plan(plan)
+    if (
+        workload.get("spec", {}).get("queueName") != queue
+        or kueue.queue_name_from_labels(labels) != queue
+        or labels.get(kueue.TARGET_KUBECONFIG_SECRET_LABEL, "")
+        != plan.target_cluster.kubeconfig_secret
+    ):
+        raise ValidationError(
+            f"Execution {execution_name} was admitted for a different target than {queue!r}"
+        )
+    setup_key = metadata.get("annotations", {}).get(kueue.SETUP_KEY_ANNOTATION)
+    if setup_key != setup_key_for_plan(plan):
+        raise ValidationError(
+            f"Execution {execution_name} was admitted for a different platform setup"
+        )
+    return metadata["name"]
 
 
 def _standalone_workload(plan, owner, name, action):
@@ -518,6 +548,11 @@ def _apply_deployment(plan, *, reference: Path, execution_name: str):
             raise ValidationError("The deployment preview is unfinished")
         reviewed = _read_manifests(output / "preview.yaml", record.manifest_digest)
     managed = _registered(plan)
+    reservation = (
+        _execution_reservation(plan, execution_name)
+        if managed and execution_name
+        else ""
+    )
     plan, ref = _scoped_request(plan, reference, execution_name, preview)
     if ref.phase in {"Deleted", "Deleting"}:
         raise ValidationError(
@@ -552,17 +587,9 @@ def _apply_deployment(plan, *, reference: Path, execution_name: str):
     if ref.phase in {"Deleting", "Deleted"}:
         raise ValidationError(f"Deployment {ref.release} is being deleted")
     if managed:
-        if execution_name:
-            workload = kueue.reservation_workload_by_execution_name(
-                ref.namespace, execution_name
-            )
-            if workload is None or not kueue.workload_can_start(workload):
-                raise ValidationError(
-                    f"Execution {execution_name} has no admitted reservation"
-                )
-            ref.reservation = workload["metadata"]["name"]
-        else:
-            ref.reservation = sanitize_name(ref.release + "-hold", max_length=63)
+        ref.reservation = reservation or sanitize_name(
+            ref.release + "-hold", max_length=63
+        )
         _save(owner, ref, reference)
         if execution_name:
             _enroll_workload(owner, ref)
@@ -827,13 +854,14 @@ def list_deployments(namespace):
     return [_ref(owner).to_dict() for owner in json.loads(payload.stdout)["items"]]
 
 
-def platform_status(plan):
+def platform_status(plan, *, include_uid=False):
     from .platform_state import load_cluster_platform_state
 
     with target_plan(plan) as scoped:
         return load_cluster_platform_state(
             require_any_command("oc", "kubectl"),
             scoped.target_cluster.coordination_namespace,
+            **({"include_uid": True} if include_uid else {}),
         )
 
 
@@ -841,13 +869,14 @@ def _act_on_platform(action, scoped, holder):
     context = ExecutionContext(execution_name=holder)
     if action == "setup":
         return setup_platform(scoped, context=context)
-    teardown_platform(scoped, {}, context=context)
-    return {}
+    return teardown_platform(scoped, {}, context=context)
 
 
 def _operation_key(plan, action):
     # Teardown drains every workload and removes the installed shared services.
     # It does not configure a new model-specific cache or tracing setup.
+    if isinstance(plan, PlatformTarget):
+        return ""
     return (
         base_setup_key_for_plan(plan)
         if action == "teardown"
@@ -857,6 +886,8 @@ def _operation_key(plan, action):
 
 def _operation_plan(data):
     document = json.loads(data["run-plan.json"])
+    if document.get("kind") == "PlatformTarget":
+        return PlatformTarget.from_dict(document)
     if document.get("kind") == "PlatformRequest":
         from .platforms.request import PlatformRequest
 
@@ -907,11 +938,16 @@ def _finish_platform_operation(owner, *, direct_kubeconfig=None):
             return
         control.run(_set_operation_phase, latest, "Running")
         try:
-            _act_on_platform(data["action"], scoped, name)
+            result = _act_on_platform(data["action"], scoped, name)
         except Exception as exc:
             control.run(_set_operation_phase, latest, "Retrying", str(exc))
             raise
-        control.run(_set_operation_phase, latest, "Completed")
+        # A replaced installation is a terminal result: do not leave the
+        # exclusive Workload in Retrying or remove the replacement on retry.
+        message = (
+            result if data["action"] == "teardown" and isinstance(result, str) else ""
+        )
+        control.run(_set_operation_phase, latest, "Completed", message)
     if data["reservation"]:
         _api(
             "delete",
@@ -934,23 +970,25 @@ def platform_operation(plan, action, *, execution_name="", timeout=86400):
 def _platform_operation(plan, action, *, execution_name, timeout):
     if action not in {"setup", "teardown"}:
         raise ValidationError(f"Unknown platform operation {action!r}")
+    if isinstance(plan, PlatformTarget) and action != "teardown":
+        raise ValidationError("Platform setup requires a deployment profile or RunPlan")
     if execution_name:
         if action == "teardown":
             raise ValidationError(
                 "Exclusive platform teardown must be submitted separately"
             )
         if _registered(plan):
-            reservation = kueue.reservation_workload_by_execution_name(
-                plan.execution.namespace, execution_name
-            )
-            if not reservation or not kueue.workload_can_start(reservation):
-                raise ValidationError(
-                    f"Execution {execution_name} has no admitted reservation"
-                )
+            _execution_reservation(plan, execution_name)
         with target_plan(plan) as scoped:
             return _act_on_platform(action, scoped, execution_name)
     ns = plan.execution.namespace
     target = kueue.cluster_name_from_plan(plan)
+    managed = _registered(plan)
+    if isinstance(plan, PlatformTarget):
+        installed = platform_status(plan, include_uid=True)
+        if not installed.get("setup_state") and not installed.get("installed_key"):
+            return {"phase": "Completed", "message": "No shared platform is installed."}
+        plan = replace(plan, expected_setup_digest=teardown_state_digest(installed))
     identity = _digest(
         [
             target,
@@ -960,7 +998,6 @@ def _platform_operation(plan, action, *, execution_name, timeout):
         ]
     )[:24]
     name = f"bflow-platform-{identity}"
-    managed = _registered(plan)
     # The slot is stable while work is active. Each later invocation starts a
     # fresh generation, so a disconnected caller cannot leave behind a stale teardown result.
     generation = uuid4().hex[:16]
@@ -1024,6 +1061,12 @@ def _platform_operation(plan, action, *, execution_name, timeout):
             )
         phase = status["data"]["phase"]
         # A new generation can replace ours only after completion on the target.
+        if (
+            status["data"].get("generation", "") == generation
+            and phase == "Completed"
+            and status["data"].get("message")
+        ):
+            raise ValidationError(status["data"]["message"])
         if status["data"].get("generation", "") != generation or phase == "Completed":
             return {"operation": name, "phase": "Completed"}
         if phase == "Retrying":

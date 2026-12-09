@@ -2,6 +2,7 @@
 
 from urllib.parse import urlsplit, urlunsplit
 
+from .bundle import BundleManifest
 from .models import ResolvedRunPlan, ValidationError
 
 
@@ -22,6 +23,55 @@ def plan_targets_external(plan: ResolvedRunPlan) -> bool:
         plan.mlflow.tags.get(TARGET_SOURCE_TAG),
         deploy=plan.stages.deploy,
         discovery=plan.deployment.target.discovery,
+    )
+
+
+def same_endpoint(first: str | None, second: str | None) -> bool:
+    if (
+        not isinstance(first, str)
+        or not isinstance(second, str)
+        or not first
+        or not second
+    ):
+        return False
+
+    def identity(url: str):
+        parts = urlsplit(endpoint_base_url(url))
+        default_port = 443 if parts.scheme == "https" else 80
+        return (
+            parts.scheme,
+            parts.hostname,
+            parts.port if parts.port is not None else default_port,
+            parts.path,
+        )
+
+    try:
+        return identity(first) == identity(second)
+    except ValidationError:
+        return False
+
+
+def redirected_target(
+    *, external: bool, planned_external: bool, planned: str | None, measured: str | None
+) -> bool:
+    """A benchmark can override either its owned release or a configured external URL."""
+    return external and (
+        not planned_external or bool(measured and not same_endpoint(measured, planned))
+    )
+
+
+def has_serving_scope(plan: ResolvedRunPlan, manifest: BundleManifest) -> bool:
+    """Whether this measurement can use the plan's serving and monitoring selectors."""
+    planned_external = plan_targets_external(plan)
+    external = planned_external or manifest.tags.get(TARGET_SOURCE_TAG) == "external"
+    if not external:
+        return True
+    target = plan.deployment.target
+    return bool(target.metrics_release_name) and not redirected_target(
+        external=True,
+        planned_external=planned_external,
+        planned=target.base_url,
+        measured=manifest.params.get("target"),
     )
 
 

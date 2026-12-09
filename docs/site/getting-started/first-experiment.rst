@@ -33,7 +33,8 @@ Check the namespace, runtime image and GPU requests in the rendered manifest.
 Once the target and namespace are onboarded, submit the experiment from a
 shell with access to the execution cluster. Submitting the Experiment reads
 the onboarded namespace settings. Submitting a saved RunPlan uses the
-resource names already recorded in that plan.
+resource names already recorded in that plan. See :ref:`saved-run-plans`
+for what replay preserves.
 
 .. code-block:: bash
 

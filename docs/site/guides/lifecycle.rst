@@ -18,14 +18,18 @@ target named ``gpu-1`` in execution namespace ``team-a``.
 
 Inspect ``release/rendered-manifests/preview.yaml`` before apply. Passing
 the same release directory verifies the preview before applying resources.
-llm-d rendering also needs the selected guide and chart, or a populated Git
-cache. Use ``--metrics-profile`` at creation time when the serving platform
-needs instrumentation specified by that profile.
+llm-d rendering reads its configured Git source and charts. An llm-d profile
+with hostPath volumes also reads the target namespace's security settings.
+Supply ``--metrics-profile`` at creation time to enable serving features such
+as tracing or llm-d EPP profiling. The owner records those settings so a
+later benchmark can identify the instrumentation that was deployed.
 
 The saved reference identifies the release, even after a partial apply.
 Choose a benchmark profile when you want to measure it. The benchmark records
-the time window that Prometheus will query. Run another benchmark on the
-same release by giving it a fresh bundle directory.
+the measurement window and serving instrumentation. Prometheus collection
+runs separately and needs a query profile and a reachable service. Select
+the profile at collection time, as below. Give each new benchmark its own
+bundle directory.
 
 .. code-block:: bash
 
@@ -55,8 +59,12 @@ Use the current kubeconfig or select one with ``--target-kubeconfig``.
 For Prometheus, select a metrics profile and a reachable base URL.
 The built-in ``default`` queries take a workload namespace and a release
 name. A custom profile with a fixed query such as ``up`` needs neither.
-Additional named query variables can be supplied with ``--query-value NAME=VALUE``.
-For authenticated HTTP access, set ``PROMETHEUS_BEARER_TOKEN`` in the calling environment.
+Supply additional query variables with ``--query-value NAME=VALUE``. For
+authenticated HTTP access, set ``PROMETHEUS_BEARER_TOKEN`` in the calling
+environment. An Experiment measuring an existing URL can use a profile
+with self-contained queries such as ``up`` directly. For queries that depend
+on the serving release, set ``spec.target.metrics_release_name`` to its actual
+name. Set ``spec.stages.collect: false`` to skip collection for that run.
 
 .. code-block:: bash
 
@@ -70,8 +78,8 @@ and preserves its original outcome. A repeat of the same completed request
 reuses its files. Use a fresh directory for a different workload or time
 range. The bundle can be published and restored through :doc:`publish`.
 
-Populate a local model cache
-----------------------------
+Populate a model cache
+----------------------
 
 To download weights into a directory your machine can write, supply a Hugging
 Face model ID and the cache root. This operation needs access to the model
@@ -82,27 +90,45 @@ repository, including ``HF_TOKEN`` for a gated model.
    bflow model download --model Qwen/Qwen3-0.6B --models-storage-path ./cache
 
 The command prints the prepared directory, ``cache/models/Qwen-Qwen3-0.6B``
-in this example. For a managed release, ``bflow model download smoke.yaml``
-uses the Experiment's configured models volume.
+in this example. To prepare weights on a target PVC, select the deployment
+profile that defines its model storage. The download uses the target
+workload namespace, claim and credentials. For example, you can populate
+the ``rhoai-lmcache-smoke`` cache before choosing the LMCache serving image.
+
+.. code-block:: bash
+
+   bflow model download --model Qwen/Qwen3-0.6B --deployment-profile rhoai-lmcache-smoke --namespace team-a --cluster gpu-1
+
+For a managed release, ``bflow model download smoke.yaml`` uses the
+Experiment's configured models volume.
 
 
 Manage only platform prerequisites
 ----------------------------------
 
-For RHOAI or llm-d, select a deployment profile to manage shared
-prerequisites. A registered target uses its onboarded execution and
-coordination namespaces. On an unregistered target with a direct kubeconfig, choose
-the target's journal namespace explicitly. The setup and teardown commands
-use the same ownership and reservation checks as an experiment.
+For RHOAI or llm-d, select a deployment profile for setup. To inspect or
+remove the installed platform, select the target. BenchFlow reads its
+ownership record in the coordination namespace. On a registered target,
+``--namespace`` selects the onboarded execution namespace. Teardown takes
+an exclusive reservation and waits for active users to finish.
 
 .. code-block:: bash
 
    bflow platform setup --deployment-profile rhoai-distributed-default --namespace team-a --cluster gpu-1
-   bflow platform status --deployment-profile rhoai-distributed-default --namespace team-a --cluster gpu-1
-   bflow platform teardown --deployment-profile rhoai-distributed-default --namespace team-a --cluster gpu-1
+   bflow platform status --namespace team-a --cluster gpu-1
+   bflow platform teardown --namespace team-a --cluster gpu-1
 
-For direct target access, use ``--target-kubeconfig ./gpu.kubeconfig`` in
-place of ``--cluster gpu-1``. Add ``--metrics-profile`` when provisioning
-shared tracing. An LMCache setup also requires its model name and a profile
-with a compatible runtime image. Direct vLLM releases use ``deploy`` and
-have no shared platform prerequisites.
+For an unregistered target, use ``--target-kubeconfig ./gpu.kubeconfig`` and
+select the coordination namespace with ``--namespace``. You can also use
+``bflow platform status`` or ``bflow platform teardown`` with the current
+context. Supplying ``--deployment-profile`` on teardown guards the
+operation by platform family. For example, a RHOAI profile preserves an
+installed llm-d platform. An empty target needs no teardown. If the
+ownership record is unclear or changes while teardown waits for admission,
+BenchFlow preserves the installation. Inspect it with ``bflow platform status``
+before retrying.
+
+Add ``--metrics-profile`` to setup when provisioning shared tracing.
+An LMCache setup also needs its model name and a profile with a compatible
+runtime image. Direct vLLM releases use ``bflow deploy`` and need no shared
+platform setup.

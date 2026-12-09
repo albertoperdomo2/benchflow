@@ -15,14 +15,16 @@ from ..contracts.models import (
     TracingSpec,
     ValidationError,
 )
+from ..contracts.platform import PlatformTarget
+from ..config.profiles import named_document
 from ..kube.namespaces import configure_profile_target, profile_target
 from ..lmcache import configure_lmcache
-from ..loaders import ProfileCatalog, load_deployment_profile
+from ..loaders import load_deployment_profile, load_tracing_spec
 
 
 @dataclass(slots=True)
 class PlatformDeployment(DeploymentProfileSpec):
-    release_name: str = ""
+    release_name: str | None = None
     _namespace_explicit: bool = False
 
 
@@ -39,13 +41,17 @@ class PlatformRequest:
     target_cluster: ClusterTargetSpec
     resources: NamespaceResources
     service_account: str
-    model: ModelSpec
+    model: ModelSpec | None
     metrics: PlatformMetrics
 
     def to_dict(self):
         data = asdict(self)
         data["execution"].pop("_namespace_explicit")
         data["deployment"].pop("_namespace_explicit")
+        if self.model is None:
+            data.pop("model")
+        if not self.deployment.release_name:
+            data["deployment"].pop("release_name")
         return {
             "api_version": "benchflow.io/v1alpha1",
             "kind": "PlatformRequest",
@@ -56,7 +62,8 @@ class PlatformRequest:
     def from_dict(cls, data):
         metadata = data["metadata"]
         spec = dict(data["deployment"])
-        release = spec.pop("release_name")
+        release = spec.pop("release_name", None)
+        model = data.get("model") or {}
         profile = load_deployment_profile(
             Path(metadata["name"]),
             raw={"kind": "DeploymentProfile", "metadata": metadata, "spec": spec},
@@ -68,7 +75,7 @@ class PlatformRequest:
             target_cluster=ClusterTargetSpec(**data["target_cluster"]),
             resources=NamespaceResources.from_dict(data["resources"]),
             service_account=data["service_account"],
-            model=ModelSpec(**data["model"]),
+            model=ModelSpec(**model) if model.get("name") else None,
             metrics=PlatformMetrics(TracingSpec(**data["metrics"]["tracing"])),
         )
 
@@ -84,6 +91,20 @@ def _deployment(profile, release, namespace):
     )
 
 
+def request_for_target(
+    *, namespace: str | None, cluster: str | None, target_kubeconfig: Path | None
+) -> PlatformTarget:
+    execution, target = profile_target(namespace, cluster, target_kubeconfig)
+    return configure_profile_target(
+        PlatformTarget(
+            execution,
+            target,
+            execution.namespace,
+            NamespaceResources().target_service_account,
+        )
+    )
+
+
 def request_for_profile(
     name: str,
     *,
@@ -95,27 +116,33 @@ def request_for_profile(
     cluster: str | None,
     target_kubeconfig: Path | None,
 ) -> PlatformRequest:
+    model = model.strip() if model else None
     execution, target = profile_target(namespace, cluster, target_kubeconfig)
-    kinds = ("deployment", "metrics") if metrics_profile else ("deployment",)
-    catalog = ProfileCatalog.load(profiles_dir, kinds=kinds)
-    profile = catalog.require_deployment(name)
-    deployment = _deployment(profile, name, execution.namespace)
-    tracing = (
-        catalog.require_metrics(metrics_profile).spec.tracing
-        if metrics_profile
-        else TracingSpec()
+    document = named_document(name, "deployment", profiles_dir)
+    profile = load_deployment_profile(document.path, raw=document.data)
+    cache_owner = (
+        profile.metadata.name
+        if profile.spec.options.get("lmcache") is not None
+        else None
     )
+    deployment = _deployment(profile, cache_owner, execution.namespace)
+    tracing = TracingSpec()
+    if action == "setup" and metrics_profile:
+        document = named_document(metrics_profile, "metrics", profiles_dir)
+        tracing = load_tracing_spec(
+            document.data["spec"].get("tracing"), "spec.tracing"
+        )
     if action != "status" and deployment.platform == "vllm":
         raise ValidationError(
             "The direct vLLM platform has no shared prerequisites to manage. Use bflow deploy for its release."
         )
-    if action == "setup":
-        if deployment.options.get("lmcache") is not None and not model:
+    if action == "setup" and cache_owner is not None:
+        if not model:
             raise ValidationError(
                 "LMCache platform setup requires --model for the cache identity"
             )
         deployment = configure_lmcache(
-            deployment, model_name=model or "", namespace=execution.namespace
+            deployment, model_name=model, namespace=execution.namespace
         )
     return configure_profile_target(
         PlatformRequest(
@@ -125,7 +152,7 @@ def request_for_profile(
             target_cluster=target,
             resources=NamespaceResources(),
             service_account="benchflow-runner",
-            model=ModelSpec(name=model or ""),
+            model=ModelSpec(name=model) if model else None,
             metrics=PlatformMetrics(tracing),
         ),
         configure_services=action == "setup",

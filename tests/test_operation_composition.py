@@ -23,6 +23,17 @@ START = "2026-12-01T10:00:00Z"
 END = "2026-12-01T10:05:00Z"
 
 
+def test_installed_platform_help_shows_target_inputs_and_teardown_guard():
+    runner = CliRunner()
+    for action in ("status", "teardown"):
+        help_text = runner.invoke(
+            cli, ["platform", action, "--help"], catch_exceptions=False
+        ).output
+        assert "--cluster" in help_text and "--target-kubeconfig" in help_text
+        assert "--model" not in help_text and "--metrics-profile" not in help_text
+        assert ("--deployment-profile" in help_text) == (action == "teardown")
+
+
 @pytest.fixture
 def release(tmp_path, monkeypatch):
     creds = tmp_path / "target"
@@ -61,9 +72,93 @@ def test_separate_release_can_choose_a_workload_through_cli(
     assert result.exit_code == 0
     (plan,) = captured
     assert plan.model == release.model and plan.deployment == release.deployment
-    assert plan.benchmark.tool == "aiperf" and plan.profiles.metrics == ""
-    assert load_run_plan_data(plan.to_dict()).to_dict() == plan.to_dict()
+    assert plan.benchmark.tool == "aiperf" and plan.profiles.metrics is None
+    raw = plan.to_dict()
+    assert raw["instrumentation"] == release.to_dict()["instrumentation"]
+    assert all("metrics" not in section for section in (raw, raw["profiles"]))
+    assert "metrics_profile" not in raw["mlflow"]["tags"]
+    assert load_run_plan_data(raw).to_dict() == raw
     assert load_deployment_source(release.to_dict()).to_dict() == release.to_dict()
+
+
+def test_release_measurement_preserves_only_the_selected_instrumentation(
+    release, tmp_path
+):
+    from dataclasses import replace
+
+    from benchflow.config.inputs import resolve_inputs
+    from benchflow.contracts.models import ServingInstrumentation, TracingSpec
+    from benchflow.remote_jobs import remote_run_plan_json
+
+    release = replace(
+        release,
+        metrics_profile="serving-traces",
+        instrumentation=ServingInstrumentation(tracing=TracingSpec(mode="standard")),
+    )
+    plan = benchmark_for_release(
+        release, resolve_benchmark_profile("aiperf-smoke", None)
+    )
+    worker = remote_run_plan_json(plan)
+    (restored,) = resolve_inputs(run_plan_json=worker, profiles_dir=tmp_path / "absent")
+    assert restored.to_dict() == json.loads(worker)
+    assert restored.metrics == release.instrumentation
+    assert (
+        restored.profiles.metrics
+        == restored.mlflow.tags["metrics_profile"]
+        == "serving-traces"
+    )
+    recorded = tmp_path / "measurement.json"
+    recorded.write_text(json.dumps(plan.to_dict()))
+    bundle = tmp_path / "bundle"
+    result = CliRunner().invoke(
+        cli, ["collect", "metrics", str(recorded), "--bundle", str(bundle)]
+    )
+    assert isinstance(result.exception, ValidationError)
+    assert "--metrics-profile" in str(result.exception) and not bundle.exists()
+    raw = restored.to_dict()
+    for modified in (
+        {**raw, "stages": {**raw["stages"], "collect": True}},
+        {**raw, "metrics": {}},
+        {**raw, "instrumentation": {"prometheus_url": "http://unused"}},
+    ):
+        with pytest.raises(ValidationError, match="instrumentation"):
+            load_run_plan_data(modified)
+
+
+@pytest.mark.parametrize("metrics_profile", [None, "serving-traces"])
+def test_collecting_a_legacy_measurement_preserves_its_saved_inputs(
+    release, tmp_path, metrics_profile
+):
+    from dataclasses import replace
+
+    from benchflow.toolbox.run_bundle import collection_plan_for_release, prepare_bundle
+
+    release = replace(release, metrics_profile=metrics_profile)
+    plan = benchmark_for_release(
+        release, resolve_benchmark_profile("aiperf-smoke", None)
+    )
+    raw = plan.to_dict()
+    raw["profiles"]["metrics"] = metrics_profile or ""
+    raw["metrics"] = {
+        "prometheus_url": "",
+        "query_step": "15s",
+        "query_timeout": "30s",
+        "verify_tls": False,
+        "queries": {},
+        **raw.pop("instrumentation"),
+    }
+    recorded = tmp_path / "metadata/run-plan.json"
+    recorded.parent.mkdir()
+    archived = json.dumps(raw)
+    recorded.write_text(archived)
+    assert load_run_plan_data(raw).to_dict() == raw
+    assert collection_plan_for_release(release, tmp_path) is None
+    prepare_bundle(plan, tmp_path)
+    assert recorded.read_text() == archived
+    raw["metrics"]["queries"] = {"unrelated": "up"}
+    recorded.write_text(json.dumps(raw))
+    with pytest.raises(ValidationError, match="different deployment"):
+        collection_plan_for_release(release, tmp_path)
 
 
 def test_measurement_honors_serving_context_length(release):
@@ -73,6 +168,42 @@ def test_measurement_honors_serving_context_length(release):
     with pytest.raises(ValidationError, match="4096.*2048"):
         benchmark_for_release(release, profile)
     assert release.deployment.runtime.vllm_args == ["--max-model-len", "2048"]
+
+
+def test_external_experiment_collects_self_contained_queries_without_a_release(
+    tmp_path,
+):
+    from benchflow.config.inputs import resolve_inputs
+    from benchflow.orchestration.service import render_execution_manifest
+
+    profile = {
+        "kind": "MetricsProfile",
+        "metadata": {"name": "uptime"},
+        "spec": {
+            "prometheus_url": "http://monitor.example",
+            "queries": {"uptime": 'up{job="engine"}'},
+        },
+    }
+    (tmp_path / "uptime.yaml").write_text(yaml.safe_dump(profile))
+    inputs = dict(
+        model="served",
+        deployment_profile="vllm",
+        benchmark_profile="aiperf-smoke",
+        profiles_dir=tmp_path,
+    )
+    target = ("target.base_url=https://server.example",)
+    (plan,) = resolve_inputs(**inputs, metrics_profile="uptime", changes=target)
+    assert plan.stages.collect and not plan.deployment.target.metrics_release_name
+    params = {
+        p["name"]: p["value"] for p in render_execution_manifest(plan)["spec"]["params"]
+    }
+    assert json.loads(params["RUN_PLAN"])["stages"]["collect"]
+    (disabled,) = resolve_inputs(
+        **inputs, metrics_profile="uptime", changes=(*target, "stages.collect=false")
+    )
+    assert not disabled.stages.collect
+    (scoped,) = resolve_inputs(**inputs, metrics_profile="default", changes=target)
+    assert not scoped.stages.collect
 
 
 def test_artifacts_and_prometheus_can_be_combined_and_retried(tmp_path):

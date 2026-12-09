@@ -853,24 +853,6 @@ def _runtime_from_dict(raw: dict[str, Any] | None) -> RuntimeSpec:
     )
 
 
-def _storage_from_dict(raw: dict[str, Any] | None) -> ModelStorageSpec:
-    raw = raw or {}
-    model_subpath = _optional_string(raw.get("model_subpath"))
-    if model_subpath and (
-        model_subpath.startswith("/")
-        or any(part in {"", ".", ".."} for part in model_subpath.split("/"))
-    ):
-        raise ValidationError(
-            "spec.model_storage.model_subpath must be a relative path without '.' or '..'"
-        )
-    return ModelStorageSpec(
-        pvc_name=str(raw.get("pvc_name", "models-storage")),
-        cache_dir=str(raw.get("cache_dir", "/models")),
-        mount_path=str(raw.get("mount_path", "/model-cache")),
-        model_subpath=model_subpath,
-    )
-
-
 def _vllm_options_from_dict(raw: Any) -> dict[str, Any]:
     raw = raw or {}
     if not isinstance(raw, dict):
@@ -1409,7 +1391,7 @@ def load_deployment_profile(
         platform=_platform_id(spec.get("platform", "")),
         mode=str(spec.get("mode", "")),
         runtime=_runtime_from_dict(spec.get("runtime")),
-        model_storage=_storage_from_dict(spec.get("model_storage")),
+        model_storage=ModelStorageSpec.from_dict(spec.get("model_storage")),
         namespace=spec.get("namespace"),
         repo_url=str(spec.get("repo_url", "https://github.com/llm-d/llm-d.git")),
         repo_ref=str(spec.get("repo_ref", "main")),
@@ -1457,7 +1439,7 @@ def load_benchmark_profile(path: Path, *, raw: dict | None = None) -> BenchmarkP
     )
 
 
-def _tracing_spec_from_dict(raw: object, field_name: str) -> TracingSpec:
+def load_tracing_spec(raw: object, field_name: str) -> TracingSpec:
     if raw is None:
         return TracingSpec()
     if not isinstance(raw, dict):
@@ -1529,10 +1511,25 @@ def _epp_pprof_spec_from_dict(raw: object, field_name: str) -> EppPprofSpec | No
 def load_serving_instrumentation(spec: dict, field: str) -> ServingInstrumentation:
     """Read only the fields that change the serving workload."""
     return ServingInstrumentation(
-        tracing=_tracing_spec_from_dict(spec.get("tracing"), f"{field}.tracing"),
+        tracing=load_tracing_spec(spec.get("tracing"), f"{field}.tracing"),
         epp_pprof=_epp_pprof_spec_from_dict(
             spec.get("epp_pprof"), f"{field}.epp_pprof"
         ),
+    )
+
+
+def _metrics_spec(spec: dict, field: str, prometheus_url: str) -> MetricsProfileSpec:
+    instrumentation = load_serving_instrumentation(spec, field)
+    return MetricsProfileSpec(
+        prometheus_url=prometheus_url,
+        query_step=str(spec.get("query_step", "15s")),
+        query_timeout=str(spec.get("query_timeout", "30s")),
+        verify_tls=_as_bool(spec.get("verify_tls"), False),
+        queries={
+            str(key): str(value) for key, value in (spec.get("queries") or {}).items()
+        },
+        tracing=instrumentation.tracing,
+        epp_pprof=instrumentation.epp_pprof,
     )
 
 
@@ -1543,18 +1540,7 @@ def load_metrics_profile(path: Path, *, raw: dict | None = None) -> MetricsProfi
 
     metadata = parse_metadata(raw)
     spec = raw.get("spec") or {}
-    instrumentation = load_serving_instrumentation(spec, "spec")
-    profile_spec = MetricsProfileSpec(
-        prometheus_url=str(spec.get("prometheus_url", "")),
-        query_step=str(spec.get("query_step", "15s")),
-        query_timeout=str(spec.get("query_timeout", "30s")),
-        verify_tls=_as_bool(spec.get("verify_tls"), False),
-        queries={
-            str(key): str(value) for key, value in (spec.get("queries") or {}).items()
-        },
-        tracing=instrumentation.tracing,
-        epp_pprof=instrumentation.epp_pprof,
-    )
+    profile_spec = _metrics_spec(spec, "spec", str(spec.get("prometheus_url") or ""))
     if not profile_spec.prometheus_url:
         raise ValidationError(f"{path} is missing spec.prometheus_url")
 
@@ -1582,7 +1568,7 @@ def load_resolved_deployment(
             _require(deployment_raw.get("release_name"), "deployment.release_name")
         ),
         runtime=_runtime_from_dict(deployment_raw.get("runtime")),
-        model_storage=_storage_from_dict(deployment_raw.get("model_storage")),
+        model_storage=ModelStorageSpec.from_dict(deployment_raw.get("model_storage")),
         repo_url=str(
             deployment_raw.get("repo_url", "https://github.com/llm-d/llm-d.git")
         ),
@@ -1665,6 +1651,43 @@ def load_deployment_source(raw: dict[str, Any]) -> DeploymentSource:
     return validate_features(request)
 
 
+def _run_plan_metrics(
+    raw: dict, stages: StageSpec, profile_name: str | None
+) -> tuple[str | None, MetricsProfileSpec | ServingInstrumentation]:
+    measurement_only = stages.benchmark and not any(
+        (stages.download, stages.deploy, stages.collect, stages.cleanup)
+    )
+    if "instrumentation" in raw:
+        if not measurement_only or "metrics" in raw:
+            raise ValidationError(
+                "A RunPlan with instrumentation alone must enable only the benchmark stage "
+                "and omit the metrics block."
+            )
+        instrumentation = raw["instrumentation"]
+        if not isinstance(instrumentation, dict) or instrumentation.keys() - {
+            "tracing",
+            "epp_pprof",
+        }:
+            raise ValidationError(
+                "instrumentation must be a mapping of serving instrumentation fields"
+            )
+        if profile_name is not None:
+            profile_name = str(_require(profile_name, "profiles.metrics"))
+        return profile_name, load_serving_instrumentation(
+            instrumentation, "instrumentation"
+        )
+
+    # Older release benchmarks explicitly recorded an empty profile or URL.
+    # Preserve the archived representation so bundle and owner digests still match.
+    if not (measurement_only and profile_name == ""):
+        profile_name = str(_require(profile_name, "profiles.metrics"))
+    metrics = raw.get("metrics") or {}
+    url = metrics.get("prometheus_url")
+    if not (measurement_only and url == ""):
+        url = _require(url, "metrics.prometheus_url")
+    return profile_name, _metrics_spec(metrics, "metrics", str(url))
+
+
 def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
     if raw.get("kind") != "RunPlan":
         raise ValidationError("document is not a RunPlan")
@@ -1678,16 +1701,11 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
 
     profiles_raw = raw.get("profiles") or {}
     stages = StageSpec.from_dict(raw.get("stages"))
-    # A benchmark on an existing DeploymentRef may have no collection profile.
-    measurement_only = stages.benchmark and not any(
-        (stages.download, stages.deploy, stages.collect, stages.cleanup)
-    )
+    metrics_name, metrics = _run_plan_metrics(raw, stages, profiles_raw.get("metrics"))
     profiles = ProfileRefs(
         deployment=str(_require(profiles_raw.get("deployment"), "profiles.deployment")),
         benchmark=str(_require(profiles_raw.get("benchmark"), "profiles.benchmark")),
-        metrics=""
-        if measurement_only and profiles_raw.get("metrics") == ""
-        else str(_require(profiles_raw.get("metrics"), "profiles.metrics")),
+        metrics=metrics_name,
     )
 
     deployment = load_resolved_deployment(
@@ -1699,26 +1717,6 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
     )
     benchmark_raw = raw.get("benchmark") or {}
     benchmark = _resolved_benchmark_profile_spec_from_dict(benchmark_raw)
-
-    metrics_raw = raw.get("metrics") or {}
-    metrics = MetricsProfileSpec(
-        prometheus_url=str(
-            ""
-            if measurement_only and metrics_raw.get("prometheus_url") == ""
-            else _require(metrics_raw.get("prometheus_url"), "metrics.prometheus_url")
-        ),
-        query_step=str(metrics_raw.get("query_step", "15s")),
-        query_timeout=str(metrics_raw.get("query_timeout", "30s")),
-        verify_tls=_as_bool(metrics_raw.get("verify_tls"), False),
-        queries={
-            str(key): str(value)
-            for key, value in (metrics_raw.get("queries") or {}).items()
-        },
-        tracing=_tracing_spec_from_dict(metrics_raw.get("tracing"), "metrics.tracing"),
-        epp_pprof=_epp_pprof_spec_from_dict(
-            metrics_raw.get("epp_pprof"), "metrics.epp_pprof"
-        ),
-    )
 
     plan = ResolvedRunPlan(
         resources=NamespaceResources.from_dict(raw.get("resources")),
@@ -1866,13 +1864,33 @@ class ProfileCatalog:
 
     @classmethod
     def load(
-        cls, profiles_dir: Path | None = None, *, kinds: tuple[str, ...] = ()
+        cls,
+        profiles_dir: Path | None = None,
+        *,
+        kinds: tuple[str, ...] = (),
+        experiment: Experiment | None = None,
     ) -> "ProfileCatalog":
         deployments: dict[str, DeploymentProfile] = {}
         benchmarks: dict[str, BenchmarkProfile] = {}
         metrics: dict[str, MetricsProfile] = {}
 
-        for (kind, _), document in documents(profiles_dir, kinds=kinds).items():
+        selected = None
+        if experiment is not None:
+            spec = experiment.spec
+            selected = {("DeploymentProfile", name) for name in spec.deployment_profile}
+            selected.update(
+                ("BenchmarkProfile", name) for name in spec.benchmark_profile
+            )
+            selected.update(("MetricsProfile", name) for name in spec.metrics_profile)
+            for name in spec.deployment_profile:
+                if name in _RENAMED_DEPLOYMENT_PROFILES:
+                    selected.add(
+                        ("DeploymentProfile", _RENAMED_DEPLOYMENT_PROFILES[name])
+                    )
+
+        for (kind, _), document in documents(
+            profiles_dir, kinds=kinds, selected=selected
+        ).items():
             path, raw = document.path, document.data
             if kind == "DeploymentProfile":
                 profile = load_deployment_profile(path, raw=raw)

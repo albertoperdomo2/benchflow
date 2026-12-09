@@ -26,6 +26,7 @@ from .cluster import (
     use_kubeconfig,
 )
 from .contracts.deployment import DeploymentSource, source_labels
+from .contracts.model_cache import ModelCacheRequest, workload_namespace
 from .contracts.models import sanitize_name
 from .ui import detail, warning
 
@@ -117,7 +118,7 @@ def _remote_image() -> str:
     )
 
 
-def remote_run_plan_json(plan: DeploymentSource) -> str:
+def remote_run_plan_json(plan: DeploymentSource | ModelCacheRequest) -> str:
     payload = plan.to_dict()
     payload["target_cluster"] = {
         **payload["target_cluster"],
@@ -127,8 +128,23 @@ def remote_run_plan_json(plan: DeploymentSource) -> str:
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
+def _job_labels(plan, *, require_release: bool = True) -> dict[str, str]:
+    # Standalone cache Jobs retain their original release label for recovery,
+    # even when no serving release has been created.
+    if isinstance(plan, ModelCacheRequest):
+        return {"benchflow.io/release": plan.metadata.name}
+    return {
+        **source_labels(plan),
+        **(
+            {"benchflow.io/release": plan.deployment.release_name}
+            if require_release
+            else {}
+        ),
+    }
+
+
 def _remote_env(
-    plan: DeploymentSource, extra_env: dict[str, str] | None = None
+    plan: DeploymentSource | ModelCacheRequest, extra_env: dict[str, str] | None = None
 ) -> list[dict[str, str]]:
     env: list[dict[str, str]] = []
     env.append({"name": "BENCHFLOW_TARGET_JOB", "value": "1"})
@@ -155,7 +171,7 @@ def _remote_env(
 
 
 def _create_remote_job(
-    plan: DeploymentSource,
+    plan: DeploymentSource | ModelCacheRequest,
     *,
     job_name: str,
     job_kind: str,
@@ -186,12 +202,11 @@ def _create_remote_job(
         "kind": "Job",
         "metadata": {
             "name": job_name,
-            "namespace": plan.deployment.namespace,
+            "namespace": workload_namespace(plan),
             "labels": {
                 "app.kubernetes.io/name": "benchflow",
-                **source_labels(plan),
+                **_job_labels(plan),
                 "benchflow.io/remote-job-kind": safe_kind,
-                "benchflow.io/release": plan.deployment.release_name,
             },
         },
         "spec": {
@@ -201,9 +216,8 @@ def _create_remote_job(
                 "metadata": {
                     "labels": {
                         "app.kubernetes.io/name": "benchflow",
-                        **source_labels(plan),
+                        **_job_labels(plan),
                         "benchflow.io/remote-job-kind": safe_kind,
-                        "benchflow.io/release": plan.deployment.release_name,
                     }
                 },
                 "spec": pod_spec,
@@ -215,14 +229,14 @@ def _create_remote_job(
     with use_kubeconfig(plan.target_cluster.kubeconfig):
         _create_manifest_idempotently(
             yaml.safe_dump(manifest, sort_keys=False),
-            namespace=plan.deployment.namespace,
+            namespace=workload_namespace(plan),
             kind="job",
             name=job_name,
         )
     detail(f"Created remote {job_kind} job {job_name}")
 
 
-def remote_job_prefix(plan: DeploymentSource, job_kind: str) -> str:
+def remote_job_prefix(plan: DeploymentSource | ModelCacheRequest, job_kind: str) -> str:
     safe_kind = sanitize_name(job_kind, max_length=20)
     # Leave twelve hex digits for identity and keep the Job-name label <= 63.
     safe_name = sanitize_name(
@@ -231,7 +245,9 @@ def remote_job_prefix(plan: DeploymentSource, job_kind: str) -> str:
     return f"benchflow-{safe_kind}-{safe_name}-"
 
 
-def generate_remote_job_name(plan: DeploymentSource, job_kind: str) -> str:
+def generate_remote_job_name(
+    plan: DeploymentSource | ModelCacheRequest, job_kind: str
+) -> str:
     return remote_job_prefix(plan, job_kind) + secrets.token_hex(6)
 
 
@@ -311,22 +327,28 @@ def _remote_job_logs(namespace: str, pod_name: str, kubeconfig: str) -> str:
 
 
 def stop_target_job(
-    plan: DeploymentSource, *, job_name: str, job_kind: str, cancel_running: bool = True
+    plan: DeploymentSource | ModelCacheRequest,
+    *,
+    job_name: str,
+    job_kind: str,
+    cancel_running: bool = True,
 ) -> None:
     """Stop only a matching active Job before reading its final PVC contents."""
     binary = require_any_command("oc", "kubectl")
-    namespace = plan.deployment.namespace
+    namespace = workload_namespace(plan)
     with use_kubeconfig(plan.target_cluster.kubeconfig):
         job = _resource_payload_or_none(namespace=namespace, kind="job", name=job_name)
         if not job:
             return  # The Job may have expired; evidence on the PVC survives its TTL.
         labels = job.get("metadata", {}).get("labels", {})
         release = labels.get("benchflow.io/release")
-        if (
-            any(labels.get(key) != value for key, value in source_labels(plan).items())
-            or labels.get("benchflow.io/remote-job-kind")
-            != sanitize_name(job_kind, max_length=20)
-            or (release is not None and release != plan.deployment.release_name)
+        if any(
+            labels.get(key) != value
+            for key, value in _job_labels(
+                plan, require_release=release is not None
+            ).items()
+        ) or labels.get("benchflow.io/remote-job-kind") != sanitize_name(
+            job_kind, max_length=20
         ):
             raise CommandError(
                 f"Job {namespace}/{job_name} does not belong to this operation"
@@ -359,7 +381,7 @@ def stop_target_job(
 
 
 def wait_for_remote_job(
-    plan: DeploymentSource,
+    plan: DeploymentSource | ModelCacheRequest,
     *,
     job_name: str,
     timeout_seconds: int | None = 3600,
@@ -384,7 +406,7 @@ def wait_for_remote_job(
                         "job",
                         job_name,
                         "-n",
-                        plan.deployment.namespace,
+                        workload_namespace(plan),
                         "-o",
                         "json",
                     ]
@@ -395,7 +417,7 @@ def wait_for_remote_job(
             status = payload.get("status", {}) or {}
             pod_names = _retry_transient_kubernetes_operation(
                 lambda: _list_job_pods(
-                    plan.deployment.namespace,
+                    workload_namespace(plan),
                     job_name,
                     plan.target_cluster.kubeconfig,
                 ),
@@ -413,7 +435,7 @@ def wait_for_remote_job(
             if int(status.get("failed", 0) or 0) > 0:
                 logs = (
                     _remote_job_logs(
-                        plan.deployment.namespace,
+                        workload_namespace(plan),
                         last_pod_name,
                         plan.target_cluster.kubeconfig,
                     )
@@ -795,7 +817,7 @@ def copy_remote_results_directory(
     allow_missing: bool = False,
 ) -> None:
     volume = ResultsVolume(
-        plan.deployment.namespace,
+        workload_namespace(plan),
         plan.resources.target_results_pvc,
         plan.resources.target_service_account,
         _remote_image(),
@@ -813,7 +835,7 @@ def copy_remote_results_directory(
 
 
 def run_remote_job(
-    plan: DeploymentSource,
+    plan: DeploymentSource | ModelCacheRequest,
     *,
     job_kind: str,
     args: list[str] | None = None,

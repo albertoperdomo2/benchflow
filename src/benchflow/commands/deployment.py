@@ -12,34 +12,46 @@ from ..contracts.deployment import DeploymentRequest
 from ..kube import target_plan
 from ..kube.executors import probe_endpoint
 from ..platforms import platform_for
-from ..platforms.request import request_for_profile
+from ..platforms.request import request_for_profile, request_for_target
 from .inputs import plan_source_options, single_plan
 
 
-def _serving_options(func):
+def _target_options(func):
     func = plan_source_options(func)
-    for name, help_text in (
-        (
-            "deployment-profile",
-            "Serving deployment profile.",
-        ),
-        ("cluster", "Target registered in the execution namespace."),
-        (
-            "namespace",
-            "Execution namespace; also the coordination namespace for a direct target.",
-        ),
-        (
-            "metrics-profile",
-            "Use the serving instrumentation configured by this metrics profile.",
-        ),
-        ("model", "Model ID to serve, or the model identity for shared cache setup."),
-    ):
-        func = click.option(f"--{name}", help=help_text)(func)
+    func = click.option(
+        "--cluster", help="Target registered in the execution namespace."
+    )(func)
+    func = click.option(
+        "--namespace",
+        help="Execution namespace and coordination namespace for a direct target.",
+    )(func)
     return click.option(
         "--target-kubeconfig",
         type=click.Path(exists=True, dir_okay=False, path_type=Path),
         help="Connect directly to this target through its kubeconfig.",
     )(func)
+
+
+def _serving_options(func):
+    func = _target_options(func)
+    func = click.option("--deployment-profile", help="Serving deployment profile.")(
+        func
+    )
+    func = click.option(
+        "--metrics-profile",
+        help="Use the serving instrumentation configured by this metrics profile.",
+    )(func)
+    return click.option(
+        "--model",
+        help="Model ID to serve, or the model identity for shared cache setup.",
+    )(func)
+
+
+def _installed_platform_options(func):
+    # Older profile-scoped invocations also supplied model and instrumentation.
+    func = _target_options(func)
+    func = click.option("--metrics-profile", hidden=True)(func)
+    return click.option("--model", hidden=True)(func)
 
 
 def _serving_input(
@@ -74,6 +86,14 @@ def _serving_input(
             run_plan_json=run_plan_json,
             profiles_dir=profiles_dir,
             configure=True,
+        )
+    if action == "status" or (action == "teardown" and not deployment_profile):
+        if not deployment_profile and (model or metrics_profile):
+            raise ValidationError(
+                "This target-wide operation needs only the target and namespace"
+            )
+        return request_for_target(
+            namespace=namespace, cluster=cluster, target_kubeconfig=target_kubeconfig
         )
     if not deployment_profile:
         raise ValidationError("Provide --deployment-profile or an Experiment/RunPlan")
@@ -183,7 +203,8 @@ def platform_group():
 
 
 @platform_group.command("status")
-@_serving_options
+@_installed_platform_options
+@click.option("--deployment-profile", hidden=True)
 def platform_status(**source):
     """Read the installed setup key and confirmed setup state from the target."""
     click.echo(
@@ -211,7 +232,11 @@ def platform_setup(execution_name, **source):
 
 
 @platform_group.command("teardown")
-@_serving_options
+@_installed_platform_options
+@click.option(
+    "--deployment-profile",
+    help="Only remove the platform family selected by this profile.",
+)
 def platform_teardown(**source):
     """Drain other reservations and remove the installed platform."""
     click.echo(

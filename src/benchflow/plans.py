@@ -194,17 +194,24 @@ def _validate_profiling_support(
 
 
 def _resolved_stage_spec(
-    experiment: Experiment, *, inference_sim: bool = False
+    experiment: Experiment, metrics: MetricsProfileSpec, *, inference_sim: bool = False
 ) -> StageSpec:
     if not experiment.spec.target.enabled():
         if inference_sim:
             return replace(experiment.spec.stages, download=False)
         return experiment.spec.stages
+    from .metrics.request import DEFAULT_QUERY_VALUES, variables
+
+    has_release = bool(str(experiment.spec.target.metrics_release_name or "").strip())
+    independent_queries = (
+        bool(metrics.queries)
+        and variables(metrics.queries) <= DEFAULT_QUERY_VALUES.keys()
+    )
     return StageSpec(
         download=False,
         deploy=False,
         benchmark=experiment.spec.stages.benchmark,
-        collect=bool(str(experiment.spec.target.metrics_release_name or "").strip()),
+        collect=experiment.spec.stages.collect and (has_release or independent_queries),
         cleanup=False,
     )
 
@@ -773,20 +780,14 @@ def benchmark_for_release(
             profiles=ProfileRefs(
                 source.deployment_profile,
                 profile.metadata.name,
-                source.metrics_profile or "",
+                source.metrics_profile,
             ),
             execution=source.execution,
             target_cluster=source.target_cluster,
             model=source.model,
             deployment=source.deployment,
             benchmark=profile.spec,
-            metrics=MetricsProfileSpec(
-                prometheus_url="",
-                query_step="15s",
-                query_timeout="30s",
-                tracing=source.metrics.tracing,
-                epp_pprof=source.metrics.epp_pprof,
-            ),
+            metrics=source.instrumentation,
             stages=stages,
             mlflow=MlflowSpec(tags=tags),
             service_account=source.service_account,
@@ -1464,7 +1465,9 @@ def resolve_run_plan(
         deployment=deployment,
         benchmark=benchmark,
         metrics=metrics_profile.spec,
-        stages=_resolved_stage_spec(experiment, inference_sim=inference_sim),
+        stages=_resolved_stage_spec(
+            experiment, metrics_profile.spec, inference_sim=inference_sim
+        ),
         mlflow=mlflow,
         service_account=experiment.spec.service_account,
         ttl_seconds_after_finished=experiment.spec.ttl_seconds_after_finished,

@@ -242,7 +242,10 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
             raise ValidationError(
                 "The bundle metric history differs from the history already published to this MLflow run"
             )
-    params = {**manifest.params, "benchmark_tool": manifest.tool}
+    tool_metadata = (
+        {"benchmark_tool": manifest.tool} if manifest.tool != "unknown" else {}
+    )
+    params = {**manifest.params, **tool_metadata}
     for key, value in (
         ("model", manifest.model),
         ("tp", manifest.tp),
@@ -259,7 +262,7 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
         "mlflow.source.name": "bflow",
         "mlflow.source.type": "LOCAL",
         **manifest.tags,
-        "benchmark_tool": manifest.tool,
+        **tool_metadata,
         PUBLICATION_TAG: state["publication_id"],
     }
     for key in (

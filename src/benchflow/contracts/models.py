@@ -514,6 +514,26 @@ class ModelStorageSpec:
     mount_path: str = "/model-cache"
     model_subpath: str = ""
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> ModelStorageSpec:
+        if raw is not None and not isinstance(raw, dict):
+            raise ValidationError("spec.model_storage must be a mapping")
+        raw = raw or {}
+        value = raw.get("model_subpath")
+        model_subpath = "" if value is None else str(value).strip()
+        if model_subpath and any(
+            part in {"", ".", ".."} for part in model_subpath.split("/")
+        ):
+            raise ValidationError(
+                "spec.model_storage.model_subpath must be a relative path without '.' or '..'"
+            )
+        return cls(
+            pvc_name=str(raw.get("pvc_name", "models-storage")),
+            cache_dir=str(raw.get("cache_dir", "/models")),
+            mount_path=str(raw.get("mount_path", "/model-cache")),
+            model_subpath=model_subpath,
+        )
+
 
 def model_storage_relative_path(storage: ModelStorageSpec, model: ModelSpec) -> str:
     """Return the model path relative to the root of its storage volume."""
@@ -639,6 +659,12 @@ class EppPprofSpec:
 
 
 @dataclass(slots=True)
+class ServingInstrumentation:
+    tracing: TracingSpec = field(default_factory=TracingSpec)
+    epp_pprof: EppPprofSpec | None = None
+
+
+@dataclass(slots=True)
 class MetricsProfileSpec:
     prometheus_url: str
     query_step: str
@@ -695,7 +721,7 @@ class ResolvedDeployment:
 class ProfileRefs:
     deployment: str
     benchmark: str
-    metrics: str
+    metrics: str | None
 
 
 @dataclass(slots=True)
@@ -709,7 +735,7 @@ class ResolvedRunPlan:
     model: ModelSpec
     deployment: ResolvedDeployment
     benchmark: BenchmarkProfileSpec
-    metrics: MetricsProfileSpec
+    metrics: MetricsProfileSpec | ServingInstrumentation
     stages: StageSpec
     mlflow: MlflowSpec
     service_account: str
@@ -720,7 +746,28 @@ class ResolvedRunPlan:
         payload = asdict(self)
         payload["execution"].pop("_namespace_explicit", None)
         payload["deployment"].pop("_namespace_explicit", None)
+        if isinstance(self.metrics, ServingInstrumentation):
+            payload["instrumentation"] = payload.pop("metrics")
+            if self.profiles.metrics is None:
+                del payload["profiles"]["metrics"]
         return payload
+
+    def collection_profile(self) -> MetricsProfile:
+        if (
+            not isinstance(self.metrics, MetricsProfileSpec)
+            or not self.metrics.prometheus_url
+            or not self.profiles.metrics
+        ):
+            raise ValidationError(
+                "This RunPlan has no Prometheus collection configuration. "
+                "Run bflow collect metrics with --metrics-profile and --bundle to select queries separately."
+            )
+        return MetricsProfile(
+            self.api_version,
+            "MetricsProfile",
+            Metadata(self.profiles.metrics),
+            self.metrics,
+        )
 
 
 def parse_metadata(raw: dict[str, Any]) -> Metadata:

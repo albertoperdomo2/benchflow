@@ -6,6 +6,15 @@ from tempfile import TemporaryDirectory
 import pytest
 
 
+@pytest.fixture
+def discovered_serving_endpoint(monkeypatch):
+    """Run managed capture tests through the same endpoint discovery used by Tekton."""
+    monkeypatch.setattr(
+        "benchflow.toolbox.platform.resolve_target_url",
+        lambda *_args, **_kwargs: ("http://serving.test", "/v1/models"),
+    )
+
+
 def pytest_configure(config):
     # MLflow initializes background workers during test collection. Set its
     # defaults before importing test modules or starting a native subprocess.

@@ -14,6 +14,9 @@ from ..contracts import ValidationError
 
 _NAME = r"[A-Za-z_][A-Za-z_0-9]*"
 _VARIABLE = re.compile(rf"\$\$|\$\{{({_NAME})\}}|\$({_NAME})")
+DEFAULT_QUERY_VALUES = {
+    "hostpath_filesystem_exclude_regex": "tmpfs|overlay|squashfs|proc|sysfs|devtmpfs|cgroup2"
+}
 _DURATION_UNIT = {
     "ms": 0.001,
     "s": 1,
