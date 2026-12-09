@@ -23,24 +23,26 @@ RUN dnf install -y ca-certificates curl git rsync tar gzip \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
-RUN curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tgz \
+RUN case "$(uname -m)" in \
+        x86_64) tool_arch=amd64; oc_arch=x86_64 ;; \
+        aarch64) tool_arch=arm64; oc_arch=aarch64 ;; \
+        *) echo "Unsupported image architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-${tool_arch}.tar.gz" -o /tmp/helm.tgz \
     && tar -xzf /tmp/helm.tgz -C /tmp \
-    && mv /tmp/linux-amd64/helm /usr/local/bin/helm \
-    && rm -rf /tmp/helm.tgz /tmp/linux-amd64
-
-RUN curl -fsSL "https://github.com/helmfile/helmfile/releases/download/${HELMFILE_VERSION}/helmfile_${HELMFILE_VERSION#v}_linux_amd64.tar.gz" -o /tmp/helmfile.tgz \
+    && mv "/tmp/linux-${tool_arch}/helm" /usr/local/bin/helm \
+    && rm -rf /tmp/helm.tgz "/tmp/linux-${tool_arch}" \
+    && curl -fsSL "https://github.com/helmfile/helmfile/releases/download/${HELMFILE_VERSION}/helmfile_${HELMFILE_VERSION#v}_linux_${tool_arch}.tar.gz" -o /tmp/helmfile.tgz \
     && tar -xzf /tmp/helmfile.tgz -C /tmp \
     && mv /tmp/helmfile /usr/local/bin/helmfile \
     && chmod +x /usr/local/bin/helmfile \
-    && rm -f /tmp/helmfile.tgz
-
-RUN curl -fsSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" -o /tmp/kustomize.tgz \
+    && rm -f /tmp/helmfile.tgz \
+    && curl -fsSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_${tool_arch}.tar.gz" -o /tmp/kustomize.tgz \
     && tar -xzf /tmp/kustomize.tgz -C /tmp \
     && mv /tmp/kustomize /usr/local/bin/kustomize \
     && chmod +x /usr/local/bin/kustomize \
-    && rm -f /tmp/kustomize.tgz
-
-RUN curl -fsSL "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/${OPENSHIFT_CLIENT_VERSION}/openshift-client-linux.tar.gz" -o /tmp/openshift-client.tgz \
+    && rm -f /tmp/kustomize.tgz \
+    && curl -fsSL "https://mirror.openshift.com/pub/openshift-v4/${oc_arch}/clients/ocp/${OPENSHIFT_CLIENT_VERSION}/openshift-client-linux.tar.gz" -o /tmp/openshift-client.tgz \
     && tar -xzf /tmp/openshift-client.tgz -C /tmp \
     && mv /tmp/oc /usr/local/bin/oc \
     && mv /tmp/kubectl /usr/local/bin/kubectl \
@@ -81,6 +83,8 @@ RUN python -m venv /opt/benchflow/venvs/inference-perf \
     && ln -s /opt/benchflow/venvs/inference-perf/bin/inference-perf /usr/local/bin/inference-perf
 
 RUN pip install --no-cache-dir .
+
+COPY build/check-image.sh /usr/local/share/benchflow/check-image.sh
 
 LABEL org.opencontainers.image.description="BenchFlow is a Tekton-based LLM inference benchmarking tool for single-cluster and management-target cluster workflows."
 

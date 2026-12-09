@@ -1457,6 +1457,24 @@ bflow teardown llm-d --run-plan-file runplan.json --state-path setup-state.json
 
 ## Maintainer Image Releases
 
+New image builds publish one multi-platform tag for `linux/amd64` and
+`linux/arm64`. CI builds on native x86 and Arm runners, checks the packaged
+CLIs and architecture-specific binaries without GPUs or network access, and
+publishes the shared tag only after both checks pass. Kubernetes selects the
+matching platform from that tag. Existing releases, including `v0.12.2`, stay
+unchanged and are amd64-only.
+
+For a local native build and the same runtime checks:
+
+```bash
+podman build -f build/Containerfile -t localhost/benchflow:dev .
+podman run --rm --network=none --entrypoint /bin/sh localhost/benchflow:dev \
+  /usr/local/share/benchflow/check-image.sh
+```
+
+The build context includes only package sources and build assets. Custom
+GuideLLM base-image overrides must support both target platforms.
+
 Normal pushes to `main` keep producing temporary `latest` and `main-<sha>`
 images. The image cleanup job prunes old automatic tags and should stay that
 way.

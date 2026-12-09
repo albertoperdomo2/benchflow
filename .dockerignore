@@ -1,0 +1,11 @@
+# Keep credentials, results and unrelated local work out of image build contexts.
+**
+!pyproject.toml
+!src/
+!src/**
+!build/
+!build/Containerfile
+!build/check-image.sh
+**/__pycache__
+**/*.pyc
+**/*.egg-info
