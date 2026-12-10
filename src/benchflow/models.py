@@ -92,7 +92,7 @@ def normalize_idle_seconds(value: Any, field_name: str) -> int | None:
 def sanitize_name(value: str, max_length: int = 42) -> str:
     cleaned = value.lower().replace("/", "-").replace(".", "")
     cleaned = cleaned.strip("-")
-    return cleaned[:max_length]
+    return cleaned[:max_length].rstrip("-")
 
 
 def normalize_profile_refs(value: str | list[str], field_name: str) -> list[str]:
