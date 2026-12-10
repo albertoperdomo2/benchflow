@@ -413,7 +413,10 @@ def submit_execution_manifest(manifest: dict[str, Any], namespace: str) -> str:
 def _submit_matrix_children_in_parallel(
     plans: list[ResolvedRunPlan], matrix_platform: str
 ) -> bool:
-    return matrix_platform in {"llm-d", "rhoai"} and not any(
+    independent_raw_vllm = matrix_platform == "rhaiis" and all(
+        plan.deployment.mode == "raw-vllm" for plan in plans
+    )
+    return (matrix_platform in {"llm-d", "rhoai"} or independent_raw_vllm) and not any(
         plan.execution.mode == "sequential" for plan in plans
     )
 
