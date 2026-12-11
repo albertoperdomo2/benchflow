@@ -15,6 +15,6 @@ spec:
     profiling:
       enabled: true
       backend: py-spy
-      start_delay_seconds: 10
+      start_delay_seconds: 30
       duration_seconds: 15
-      rate: 100
+      rate: 10

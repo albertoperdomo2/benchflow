@@ -10,7 +10,7 @@ execution:
     backend: py-spy
     start_delay_seconds: 600
     duration_seconds: 120
-    rate: 100
+    rate: 10
 ```
 
 The delay starts when the main load-generator subprocess launches, after any
@@ -57,6 +57,14 @@ seconds or milliseconds per request. Nonblocking sampling can miss or produce
 partial stacks; native C++/CUDA internals are not collected. A Python frame
 around a native call identifies the calling site, not which native operation
 spent the time.
+
+Start with 10 Hz for a full process tree. In the H200 TP2 smoke, 100 Hz fell
+behind and stretched a requested 15-second window to 32 seconds; 10 Hz completed
+in about 16 seconds without sampler-lag warnings. Check `record.log` for
+`behind in sampling` warnings and the per-pod `summary.json` for sampling errors.
+Sampling errors describe failed stack reads, separately from benchmark request
+errors; nonblocking captures can contain them even when every required process
+has samples.
 
 Initial support covers single-node raw-vLLM replicas with DP1, including TP
 workers and multiple replicas. RHOAI, llm-d, hostPath volumes, Ray, external
