@@ -93,7 +93,7 @@ def report_group() -> None:
     "-o",
     "--output",
     type=_FILE_OUTPUT,
-    help="Defaults to reports/run.html in the bundle.",
+    help="Destination for the primary report. Defaults to the bundle's reports directory.",
 )
 @click.option("--title", help="Title for the report.")
 @click.option(
@@ -114,7 +114,7 @@ def report_run_command(
     profile: str | None,
     profiles_dir: Path | None,
 ) -> None:
-    """Plot one benchmark and its available diagnostics."""
+    """Plot results and diagnostics from the evidence present in one bundle."""
     from ..reporting.post_run import generate_post_run_reports
 
     reports = generate_post_run_reports(
@@ -186,7 +186,7 @@ def report_compare_command(
 )
 @click.option(
     "--profile",
-    help="Report-metrics profile name or file. The default renders the full dashboard.",
+    help="Report-metrics profile name or file. The default plots all archived queries.",
 )
 @profile_option
 def report_metrics_command(

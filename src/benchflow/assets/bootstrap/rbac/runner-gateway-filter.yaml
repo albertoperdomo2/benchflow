@@ -8,7 +8,7 @@ rules:
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
-metadata: {name: "benchflow-gateway-filters-{{ BENCHFLOW_NAMESPACE }}", namespace: openshift-ingress}
+metadata: {name: "benchflow-gateway-filters-{{ BENCHFLOW_NAMESPACE }}-{{ BENCHFLOW_RUNNER }}", namespace: openshift-ingress}
 subjects:
   - {kind: ServiceAccount, name: "{{ BENCHFLOW_RUNNER }}", namespace: "{{ BENCHFLOW_NAMESPACE }}"}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: benchflow-gateway-filters}

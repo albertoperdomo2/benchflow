@@ -8,7 +8,7 @@ import click
 
 from .. import bootstrap_roles as roles
 from ..kueue import DEFAULT_CONTROLLER_IMAGE
-from ..contracts.models import NamespaceResources, resource_name
+from ..contracts.models import NamespaceResources, pvc_name, resource_name
 
 
 def _control(ctx):
@@ -44,7 +44,7 @@ def bootstrap_command(ctx, control_namespace, image):
             control_namespace,
             "local",
             kubeconfig=None,
-            coordination=control_namespace,
+            coordination=None,
             install=True,
         )
         roles.onboard(
@@ -55,6 +55,7 @@ def bootstrap_command(ctx, control_namespace, image):
             runner="benchflow-runner",
             models_pvc="models-storage",
             resources=NamespaceResources(),
+            omitted=roles.NAMESPACE_OPTIONS - {"target"},
         )
 
 
@@ -109,7 +110,7 @@ def target_command(
         _control(ctx),
         name,
         kubeconfig=kubeconfig,
-        coordination=coordination_namespace or _control(ctx),
+        coordination=coordination_namespace,
         host_aliases=_aliases(host_alias),
         grafana_url=grafana_url,
         install=True,
@@ -118,7 +119,11 @@ def target_command(
 
 @bootstrap_command.command("namespace")
 @click.argument("namespace")
-@click.option("--target", default="local", show_default=True)
+@click.option(
+    "--target",
+    default="local",
+    help="Defaults to the namespace's current target, or local on first onboarding.",
+)
 @click.option(
     "--deployment-namespace",
     help="Target namespace for model servers, Jobs and persistent claims.",
@@ -182,9 +187,14 @@ def namespace_command(
             deployment_namespace or namespace, "deployment_namespace"
         ),
         runner=resource_name(runner, "runner"),
-        models_pvc=resource_name(models_pvc, "models_pvc"),
+        models_pvc=pvc_name(models_pvc, "models_pvc"),
         resources=resources,
         storage={k: v for k, v in storage.items() if v},
+        omitted=frozenset(
+            name
+            for name in roles.NAMESPACE_OPTIONS
+            if ctx.get_parameter_source(name) == click.core.ParameterSource.DEFAULT
+        ),
     )
 
 
@@ -208,7 +218,7 @@ def register_command(
         _control(ctx),
         name,
         kubeconfig=kubeconfig,
-        coordination=coordination_namespace or _control(ctx),
+        coordination=coordination_namespace,
         host_aliases=_aliases(host_alias),
         grafana_url=grafana_url,
         install=False,

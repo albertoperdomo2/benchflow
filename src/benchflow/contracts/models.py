@@ -316,6 +316,20 @@ def resource_name(value: object, field_name: str) -> str:
     return name
 
 
+def pvc_name(value: object, field_name: str) -> str:
+    """PersistentVolumeClaim names use Kubernetes DNS-subdomain syntax."""
+    label = r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?"
+    if (
+        not isinstance(value, str)
+        or len(value) > 253
+        or not re.fullmatch(rf"{label}(?:\.{label})*", value)
+    ):
+        raise ValidationError(
+            f"{field_name} must be a Kubernetes PVC name (DNS subdomain)"
+        )
+    return value
+
+
 def node_names(values, field):
     if not isinstance(values, list) or not all(
         isinstance(node, str) for node in values
@@ -350,7 +364,14 @@ class NamespaceResources:
             raise ValidationError(
                 f"Unknown namespace resources: {', '.join(sorted(unknown))}"
             )
-        return cls(**{k: resource_name(v, k) for k, v in raw.items()})
+        return cls(
+            **{
+                k: pvc_name(v, k)
+                if k in {"results_pvc", "target_results_pvc"}
+                else resource_name(v, k)
+                for k, v in raw.items()
+            }
+        )
 
 
 @dataclass(slots=True)
@@ -586,18 +607,41 @@ class ModelStorageSpec:
         if raw is not None and not isinstance(raw, dict):
             raise ValidationError("spec.model_storage must be a mapping")
         raw = raw or {}
-        value = raw.get("model_subpath")
-        model_subpath = "" if value is None else str(value).strip()
-        if model_subpath and any(
-            part in {"", ".", ".."} for part in model_subpath.split("/")
+        cache_dir = raw.get("cache_dir", "/models")
+        mount_path = raw.get("mount_path", "/model-cache")
+        model_subpath = raw.get("model_subpath")
+        if model_subpath is None:
+            model_subpath = ""
+        for field_name, path in (
+            ("cache_dir", cache_dir),
+            ("mount_path", mount_path),
+            ("model_subpath", model_subpath),
         ):
-            raise ValidationError(
-                "spec.model_storage.model_subpath must be a relative path without '.' or '..'"
-            )
+            if (
+                not isinstance(path, str)
+                or "\\" in path
+                or any(ord(char) < 32 or ord(char) == 127 for char in path)
+            ):
+                raise ValidationError(
+                    f"spec.model_storage.{field_name} must be a valid POSIX path"
+                )
+            if field_name == "model_subpath" and path in {"", "."}:
+                continue
+            relative = path if field_name == "model_subpath" else path.strip("/")
+            if relative and any(
+                part in {"", ".", ".."} for part in relative.split("/")
+            ):
+                raise ValidationError(
+                    f"spec.model_storage.{field_name} must stay within its storage root"
+                )
+        if not mount_path.startswith("/"):
+            raise ValidationError("spec.model_storage.mount_path must be absolute")
         return cls(
-            pvc_name=str(raw.get("pvc_name", "models-storage")),
-            cache_dir=str(raw.get("cache_dir", "/models")),
-            mount_path=str(raw.get("mount_path", "/model-cache")),
+            pvc_name=pvc_name(
+                raw.get("pvc_name", "models-storage"), "model_storage.pvc_name"
+            ),
+            cache_dir=cache_dir,
+            mount_path=mount_path,
             model_subpath=model_subpath,
         )
 
@@ -606,6 +650,8 @@ def model_storage_relative_path(storage: ModelStorageSpec, model: ModelSpec) -> 
     """Return the model path relative to the root of its storage volume."""
     cache_dir = storage.cache_dir.strip("/")
     model_subpath = storage.model_subpath or model.pvc_directory_name
+    if model_subpath == ".":
+        return cache_dir
     return "/".join(part for part in (cache_dir, model_subpath) if part)
 
 

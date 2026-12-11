@@ -149,16 +149,24 @@ def deploy_apply(bundle, execution_name, **source):
     click.echo(ref)
 
 
+def _release_reference(release, deployment_ref):
+    if release and deployment_ref:
+        raise click.UsageError("Choose either a release name or --deployment-ref.")
+    return deployment_ref or release
+
+
 @deploy_group.command("wait")
 @click.argument("release", required=False)
-@click.option("--deployment-ref", type=click.Path(exists=True, path_type=Path))
+@click.option(
+    "--deployment-ref", type=click.Path(exists=True, dir_okay=False, path_type=Path)
+)
 @click.option("--bundle", type=click.Path(path_type=Path, file_okay=False), hidden=True)
 @click.option("--run-plan-json", hidden=True)
 @click.option("--namespace", default=None, help="Execution namespace of the owner.")
 @click.option("--timeout", type=click.IntRange(min=1), default=7200)
 def deploy_wait(release, deployment_ref, bundle, run_plan_json, namespace, timeout):
     """Wait for Kubernetes readiness and probe the serving endpoint."""
-    ref = deployment_ref or release
+    ref = _release_reference(release, deployment_ref)
     if not ref and bundle and (bundle / "deployment-ref.json").is_file():
         ref = bundle / "deployment-ref.json"
     if ref:
@@ -188,13 +196,16 @@ def deploy_list(namespace):
 
 @deploy_group.command("delete")
 @click.argument("release", required=False)
-@click.option("--deployment-ref", type=click.Path(exists=True, path_type=Path))
+@click.option(
+    "--deployment-ref", type=click.Path(exists=True, dir_okay=False, path_type=Path)
+)
 @click.option("--namespace", default=None, help="Execution namespace of the owner.")
 def deploy_delete(release, deployment_ref, namespace):
     """Delete the recorded resources and release the deployment's capacity."""
-    if not (deployment_ref or release):
+    ref = _release_reference(release, deployment_ref)
+    if not ref:
         raise ValidationError("Provide the deployment release or reference file")
-    lifecycle.delete_deployment(deployment_ref or release, namespace=namespace)
+    lifecycle.delete_deployment(ref, namespace=namespace)
 
 
 @click.group("platform")

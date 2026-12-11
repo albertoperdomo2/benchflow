@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from benchflow.assets import render_yaml_documents
+from benchflow.kube.admission import GpuUsage
 
 # Initialize the orchestration package before importing kueue, which is also
 # imported by orchestration.service.
@@ -57,6 +58,12 @@ class KueueRemoteCapacityTest(unittest.TestCase):
         self.enterContext(
             patch("benchflow.deployment_lifecycle.recover_platform_operations")
         )
+        self.enterContext(
+            patch(
+                "benchflow.kueue._controller_registry",
+                return_value=(["benchflow"], {"local": {"secret": ""}}),
+            )
+        )
 
     def test_quota_reservation_is_not_admission(self) -> None:
         reserved = _workload(admitted=False)
@@ -98,7 +105,7 @@ class KueueRemoteCapacityTest(unittest.TestCase):
                 return_value={"data": {"manifest.json": "{}"}},
             ),
             patch("benchflow.kueue.discover_cluster_gpu_capacity", return_value=8),
-            patch("benchflow.kueue.discover_live_gpu_usage", return_value=0),
+            patch("benchflow.kueue.discover_live_gpu_usage", return_value=GpuUsage()),
             patch(
                 "benchflow.kueue._reserve_node_exclusive_workload",
                 return_value=None,
@@ -129,7 +136,7 @@ class KueueRemoteCapacityTest(unittest.TestCase):
                 return_value={"data": {"manifest.json": "{}"}},
             ),
             patch("benchflow.kueue.discover_cluster_gpu_capacity", return_value=8),
-            patch("benchflow.kueue.discover_live_gpu_usage", return_value=0),
+            patch("benchflow.kueue.discover_live_gpu_usage", return_value=GpuUsage()),
             patch(
                 "benchflow.kueue._reserve_node_exclusive_workload",
                 return_value=False,
@@ -159,7 +166,7 @@ class KueueRemoteCapacityTest(unittest.TestCase):
                 return_value={"data": {"manifest.json": "{}"}},
             ),
             patch("benchflow.kueue.discover_cluster_gpu_capacity", return_value=8),
-            patch("benchflow.kueue.discover_live_gpu_usage", return_value=0),
+            patch("benchflow.kueue.discover_live_gpu_usage", return_value=GpuUsage()),
             patch(
                 "benchflow.kueue._reserve_node_exclusive_workload",
                 side_effect=ValidationError("bad placement"),

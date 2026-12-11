@@ -8,11 +8,12 @@ import os
 import yaml
 from datetime import datetime, timezone
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import bootstrap_grafana, bootstrap_kueue, bootstrap_operators
+from . import bootstrap_registration as target_registration
 from . import bootstrap_resources as assets
 from .cluster import CommandError, TARGET_KUBECONFIG_HOST_ALIASES_ANNOTATION
 from .install import BootstrapOptions, BootstrapContext
@@ -23,6 +24,7 @@ from .kube.namespaces import (
     TARGET_REGISTRATION_NAME,
     TARGET_REGISTRATION_NAMESPACE,
 )
+from .kube.registration import ADMISSION_NAME, authorities
 from .kueue import (
     KUEUE_API_VERSION,
     REMOTE_CAPACITY_CONTROLLER_DEPLOYMENT,
@@ -158,8 +160,46 @@ def _patch(ctx: BootstrapContext, name: str, data: dict) -> None:
         )
 
 
+def _check_control_namespace(ctx, *, claim=False):
+    namespace = ctx.options.namespace
+    if claim:
+        marker = target_registration.target_marker(ctx)
+        local = authorities(marker).get("local") if marker else None
+        if local and local["control"] != namespace:
+            raise ValidationError(
+                f"The BenchFlow control plane is already registered in {local['control']!r}. Onboard this execution "
+                f"namespace with bflow bootstrap --control-namespace {local['control']} namespace {namespace}."
+            )
+    expected = _bind(CONTROLLER, CONTROLLER, "", CONTROLLER, namespace, cluster=True)
+    binding = (
+        ctx.create_if_missing(expected)
+        if claim
+        else ctx._oc_json("get", "clusterrolebinding", CONTROLLER, "--ignore-not-found")
+    )
+    if not binding:
+        return
+    subjects = binding.get("subjects") or []
+    if (
+        len(subjects) == 1
+        and subjects[0].get("kind") == "ServiceAccount"
+        and subjects[0].get("name") == CONTROLLER
+    ):
+        owner = subjects[0].get("namespace")
+        if owner == namespace and binding.get("roleRef") == expected["roleRef"]:
+            return
+        if owner and owner != namespace:
+            raise ValidationError(
+                f"The BenchFlow control plane is already installed in {owner!r}. Onboard this execution "
+                f"namespace with bflow bootstrap --control-namespace {owner} namespace {namespace}."
+            )
+    raise ValidationError(
+        f"Existing ClusterRoleBinding {CONTROLLER!r} has an unexpected controller identity"
+    )
+
+
 def control_plane(control: str, *, image: str) -> None:
     ctx = _ctx(control, benchflow_image=image)
+    _check_control_namespace(ctx, claim=True)
     ctx.ensure_namespace(control)
     _patch(ctx, NAMESPACES_NAME, {})
     _patch(ctx, TARGETS_NAME, {})
@@ -251,41 +291,9 @@ def _refresh_controller_aliases(ctx) -> None:
         )
 
 
-def _claim_target(control, target, name, coordination):
-    """Claim this physical cluster for one admission authority before creating its queue."""
+def _grant_marker_read(target, marker):
     ns = TARGET_REGISTRATION_NAMESPACE
     marker_name = TARGET_REGISTRATION_NAME
-    control_namespace = control.options.namespace
-    uid = control._oc_json("get", "namespace", control_namespace)["metadata"]["uid"]
-    data = {
-        "target": name,
-        "control": control_namespace,
-        "control_uid": uid,
-        "coordination": coordination,
-    }
-    doc = _doc("ConfigMap", marker_name, ns, data=data, immutable=True)
-    doc["metadata"]["labels"] = {
-        "benchflow.io/registration-owner": uid,
-        "benchflow.io/registered-target": name,
-    }
-    result = target._oc(
-        "create", "-f", "-", "-o", "json", input_text=json.dumps(doc), check=False
-    )
-    if result.returncode:
-        if (
-            "alreadyexists" not in result.stderr.lower()
-            and "already exists" not in result.stderr.lower()
-        ):
-            raise CommandError(result.stderr or result.stdout)
-        marker = target._oc_json("get", "configmap", marker_name, "-n", ns)
-        if marker.get("data") != data:
-            existing = marker.get("data") or {}
-            raise ValidationError(
-                f"This cluster is already registered as {existing.get('target', '?')!r} "
-                f"with control namespace {existing.get('control', '?')!r}. Remove that registration before changing it."
-            )
-    else:
-        marker = json.loads(result.stdout)
     reader = _doc(
         "Role",
         marker_name,
@@ -328,27 +336,12 @@ def _claim_target(control, target, name, coordination):
     _apply(target, reader, binding)
 
 
-def _release_target(control, registration):
-    # The immutable marker and reader binding belong to the registration. A
-    # failed remote API call leaves the control credential intact for retry.
-    uid = control._oc_json("get", "namespace", control.options.namespace)["metadata"][
-        "uid"
-    ]
+def _release_target(control, registration, *, drain_only=False):
     with TemporaryDirectory(prefix="bflow-unregister-") as work:
         credential = _target_credential(control, registration, work)
         target = _ctx(TARGET_REGISTRATION_NAMESPACE, kubeconfig=credential)
-        target._oc(
-            "delete",
-            "configmap",
-            "-n",
-            TARGET_REGISTRATION_NAMESPACE,
-            "-l",
-            f"benchflow.io/registration-owner={uid},benchflow.io/registered-target={registration['name']}",
-            "--field-selector",
-            f"metadata.name={TARGET_REGISTRATION_NAME}",
-            "--ignore-not-found",
-            "--cascade=foreground",
-            "--wait=true",
+        target_registration.release_target(
+            control, target, registration, drain_only=drain_only
         )
 
 
@@ -357,7 +350,7 @@ def register_target(
     name: str,
     *,
     kubeconfig: Path | None,
-    coordination: str,
+    coordination: str | None = None,
     install: bool,
     host_aliases: dict[str, str] | None = None,
     grafana_url: str | None = None,
@@ -368,18 +361,35 @@ def register_target(
             "Use 'local' for the control cluster and a named kubeconfig for a remote target"
         )
     ctx = _ctx(control)
+    _check_control_namespace(ctx)
     ctx.ensure_namespace(control)
     registry = {
         key: json.loads(value)
         for key, value in (_mapping(ctx, TARGETS_NAME) or {}).items()
     }
     saved = registry.get(name, {})
+    if saved.get("marker_removed") or saved.get("removing"):
+        raise ValidationError(
+            f"Removal of target {name!r} is incomplete; finish it before registering again"
+        )
+    if coordination is None:
+        coordination = saved.get("coordination_namespace")
+    if coordination:
+        coordination = resource_name(coordination, "coordination namespace")
     if saved and saved["coordination_namespace"] != coordination:
         raise ValidationError(
             f"Target {name!r} already coordinates in {saved['coordination_namespace']!r}; remove its registration before changing that namespace"
         )
-    target = _ctx(coordination, kubeconfig=str(kubeconfig or ""))
+    target = _ctx(coordination or control, kubeconfig=str(kubeconfig or ""))
     cluster_uid = target._oc_json("get", "namespace", "kube-system")["metadata"]["uid"]
+    if (
+        kubeconfig
+        and ctx._oc_json("get", "namespace", "kube-system")["metadata"]["uid"]
+        == cluster_uid
+    ):
+        raise ValidationError(
+            "The target kubeconfig selects the control cluster; register it as 'local'"
+        )
     if saved.get("cluster_uid") and saved["cluster_uid"] != cluster_uid:
         raise ValidationError(
             f"Target {name!r} belongs to another cluster; remove its old registration before reusing the name"
@@ -389,8 +399,19 @@ def register_target(
             raise ValidationError(
                 f"This cluster is already registered as {registered!r}"
             )
-    _claim_target(ctx, target, name, coordination)
+    marker, coordination, authority_uid = target_registration.claim_target(
+        ctx, target, name, coordination
+    )
+    _grant_marker_read(target, marker)
+    if target.options.namespace != coordination:
+        target = _ctx(coordination, kubeconfig=str(kubeconfig or ""))
     target.ensure_namespace(coordination)
+    ledger = target_registration.admission_ledger(target, coordination, create=True)
+    reactivating = f"draining.{authority_uid}" in (ledger.get("data") or {})
+    if reactivating and saved and not saved.get("activating"):
+        raise ValidationError(
+            f"Removal of target {name!r} is incomplete; finish it before registering again"
+        )
     if install:
         for component in TARGET:
             component.ensure(target)
@@ -398,6 +419,7 @@ def register_target(
         if host := bootstrap_grafana.discover_grafana_route_host(ctx):
             grafana_url = f"https://{host}"
     registration = {
+        "authority_uid": authority_uid,
         "cluster_uid": cluster_uid,
         "grafana_url": grafana_url or saved.get("grafana_url", ""),
         "name": name,
@@ -458,7 +480,13 @@ def register_target(
                     "apiGroups": ["coordination.k8s.io"],
                     "resources": ["leases"],
                     "verbs": ["get", "list", "create", "delete", "deletecollection"],
-                }
+                },
+                {
+                    "apiGroups": [""],
+                    "resources": ["configmaps"],
+                    "resourceNames": [ADMISSION_NAME],
+                    "verbs": ["get", "patch"],
+                },
             ],
         )
         lease_binding = _bind(lease_role, lease_role, coordination, CONTROLLER, control)
@@ -471,6 +499,13 @@ def register_target(
         gpu_capacity=capacity,
         include_local_queue=False,
     )
+    if reactivating:
+        _patch(
+            ctx, TARGETS_NAME, {name: json.dumps({**registration, "activating": True})}
+        )
+        target_registration.set_authority_draining(
+            target, coordination, authority_uid, draining=False
+        )
     _patch(ctx, TARGETS_NAME, {name: json.dumps(registration)})
     for execution in _mapping(ctx, NAMESPACES_NAME) or {}:
         scoped = _ctx(execution)
@@ -601,6 +636,47 @@ def _distribute_secrets(
                 _install_secret(dest, name, values)
 
 
+# Target model storage, results and service account are namespaced independently
+# of the runner, secrets and results on the execution cluster.
+_TARGET_RESOURCES = {"target_results_pvc", "target_service_account"}
+NAMESPACE_OPTIONS = frozenset(
+    {
+        "target",
+        "deployment_namespace",
+        "runner",
+        "models_pvc",
+        *NamespaceResources.__dataclass_fields__,
+    }
+)
+
+
+def _namespace_options(
+    previous, target, deployment, runner, models_pvc, resources, omitted
+):
+    stored = json.loads(previous.get("resources") or "{}")
+    if "target" in omitted:
+        target = previous.get("default-target") or target
+    registration = json.loads(previous.get(f"target.{target}") or "{}")
+    if "deployment_namespace" in omitted:
+        deployment = registration.get("deployment_namespace") or deployment
+    binding = json.loads(previous.get(f"workload.{target}.{deployment}") or "{}")
+    if not binding and registration.get("deployment_namespace") == deployment:
+        # Older onboarding records held a single workload's defaults at top level.
+        binding = {**stored, "models_pvc": previous.get("models-pvc")}
+    if "runner" in omitted:
+        runner = previous.get("runner") or runner
+    if "models_pvc" in omitted:
+        models_pvc = binding.get("models_pvc") or models_pvc
+    values = asdict(resources)
+    for field in values.keys() & omitted:
+        defaults = binding if field in _TARGET_RESOURCES else stored
+        if defaults.get(field):
+            values[field] = defaults[field]
+    if "target_results_pvc" in omitted and not binding.get("target_results_pvc"):
+        values["target_results_pvc"] = values["results_pvc"]
+    return target, deployment, runner, models_pvc, NamespaceResources.from_dict(values)
+
+
 def onboard(
     control: str,
     execution: str,
@@ -611,14 +687,25 @@ def onboard(
     models_pvc: str,
     resources: NamespaceResources,
     storage: dict[str, str] | None = None,
+    omitted: frozenset[str] = frozenset(),
 ) -> None:
     storage = storage or {}
     management = _ctx(control)
     registrations = _mapping(management, TARGETS_NAME) or {}
+    previous = _mapping(_ctx(execution), CONFIG_NAME) or {}
+    if previous.get("control-namespace") and previous["control-namespace"] != control:
+        raise ValidationError(
+            f"Execution namespace {execution} is onboarded to control namespace {previous['control-namespace']}"
+        )
+    target, deployment, runner, models_pvc, resources = _namespace_options(
+        previous, target, deployment, runner, models_pvc, resources, omitted
+    )
     if target not in registrations:
         raise ValidationError(f"Target {target!r} is not registered in {control}")
     record = json.loads(registrations[target])
     local = not record.get("secret")
+    if local and execution == deployment and "target_results_pvc" in omitted:
+        resources = replace(resources, target_results_pvc=resources.results_pvc)
     if (
         local
         and execution == deployment
@@ -687,7 +774,8 @@ def onboard(
             runner != resources.target_service_account or execution != deployment
         ):
             base = workload._render_asset_documents(
-                "rbac/runner-namespaced.yaml", workload._base_asset_variables()
+                "rbac/runner-namespaced.yaml",
+                {**workload._base_asset_variables(), "BENCHFLOW_RUNNER": runner},
             )
             for binding in base:
                 if binding["kind"] == "RoleBinding":
@@ -723,7 +811,10 @@ def onboard(
             )
         if credential:
             secret_role = f"bflow-read-target-{target}"
-            grant = _bind(secret_role, secret_role, execution, runner, execution)
+            grant = _bind(
+                f"{secret_role}-{runner}", secret_role, execution, runner, execution
+            )
+            grant["metadata"]["labels"] = {"benchflow.io/target-credential": target}
             grant["roleRef"]["kind"] = "Role"
             _apply(
                 job,
@@ -749,20 +840,28 @@ def onboard(
         _distribute_secrets(management, job, workload, resources)
     previous = _mapping(job, CONFIG_NAME) or {}
     existing_target = json.loads(previous.get(f"target.{target}") or "{}")
+    default_target = previous.get("default-target") or target
+    default_workload = existing_target.get("deployment_namespace") or deployment
+    default_binding = target == default_target and deployment == default_workload
+    shared = json.loads(previous.get("resources") or "{}")
+    for field, value in asdict(resources).items():
+        if (field not in _TARGET_RESOURCES or default_binding) and (
+            field in _TARGET_RESOURCES or field not in omitted or field not in shared
+        ):
+            shared[field] = value
     _patch(
         job,
         CONFIG_NAME,
         {
             "runner": runner,
-            "resources": json.dumps(asdict(resources)),
-            "models-pvc": models_pvc,
+            "resources": json.dumps(shared),
+            **({"models-pvc": models_pvc} if default_binding else {}),
             "control-namespace": control,
-            "default-target": previous.get("default-target") or target,
+            "default-target": default_target,
             f"target.{target}": json.dumps(
                 {
                     **record,
-                    "deployment_namespace": existing_target.get("deployment_namespace")
-                    or deployment,
+                    "deployment_namespace": default_workload,
                 }
             ),
             f"workload.{target}.{deployment}": json.dumps(
@@ -851,11 +950,27 @@ def remove_target(control: str, name: str) -> None:
         for item in reservations(control)
     ):
         raise ValidationError(f"Target {name!r} still has active reservations")
+    if not registered[name].get("marker_removed"):
+        _release_target(ctx, registered[name], drain_only=True)
+        _patch(
+            ctx,
+            TARGETS_NAME,
+            {name: json.dumps({**registered[name], "removing": True})},
+        )
     for execution in _mapping(ctx, NAMESPACES_NAME) or {}:
         scoped = _ctx(execution)
         cfg = _mapping(scoped, CONFIG_NAME) or {}
         if f"target.{name}" in cfg:
             if registered[name]["secret"]:
+                scoped._oc(
+                    "delete",
+                    "rolebinding",
+                    "-l",
+                    f"benchflow.io/target-credential={name}",
+                    "-n",
+                    execution,
+                    "--ignore-not-found",
+                )
                 scoped._oc(
                     "delete",
                     "role,rolebinding",

@@ -5,7 +5,10 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
+from click.testing import CliRunner
 
+from benchflow.cli import cli
 from benchflow.reporting.tracing import (
     _kernel_density,
     _workload_line,
@@ -130,6 +133,68 @@ def _write_trace_artifacts(artifacts_dir: Path) -> Path:
         for span in spans:
             stream.write(json.dumps(span) + "\n")
     return trace_path
+
+
+@pytest.mark.parametrize("manifest", [False, True])
+def test_report_cli_plots_only_the_captured_traces(tmp_path, manifest):
+    root = tmp_path / "restored"
+    root.mkdir()
+    location = "telemetry/jaeger" if manifest else "traces"
+    traces = root / location
+    traces.parent.mkdir(exist_ok=True)
+    _write_trace_artifacts(tmp_path / "source").parent.rename(traces)
+    if manifest:
+        (root / "bundle.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "producer": "external",
+                    "tool": "unknown",
+                    "evidence": {"traces": location},
+                }
+            )
+        )
+
+    runner = CliRunner()
+    validated = runner.invoke(
+        cli, ["bundle", "validate", str(root)], catch_exceptions=False
+    )
+    assert validated.exit_code == 0
+    assert json.loads(validated.output)["tool"] == "unknown"
+    output = tmp_path / "rendered" / "traces.html"
+    result = runner.invoke(
+        cli,
+        [
+            "report",
+            "run",
+            str(root),
+            "--title",
+            "Captured request latencies",
+            "-o",
+            str(output),
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    assert str(output) in result.stdout.splitlines()
+    assert {output} == set(tmp_path.rglob("*.html"))
+    page = output.read_text()
+    assert (
+        "<title>Captured request latencies</title>" in page
+        and "End-to-end latency" in page
+    )
+    assert "Qwen/Qwen3-0.6B" not in page
+
+
+def test_trace_only_report_explains_empty_capture(tmp_path):
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    (traces / "trace-summary.json").write_text('{"enabled":true,"status":"collected"}')
+    (traces / "traces.jsonl.gz").write_bytes(gzip.compress(b""))
+    result = CliRunner().invoke(cli, ["report", "run", str(tmp_path)])
+    assert result.exit_code != 0
+    assert "no collected numeric spans" in result.output
+    assert not list(tmp_path.rglob("*.html"))
 
 
 def test_collect_trace_metrics_discovers_tags_and_operation_durations(

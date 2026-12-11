@@ -65,21 +65,28 @@ You can prepare the weights on the profile's model PVC first. See
 Refresh registered targets
 --------------------------
 
-Re-run registration once for each target managed by an earlier release. Supply
-its existing control namespace, target name and coordination namespace. This
-writes a target-side registration marker and grants read access to that one
-ConfigMap. It also refreshes the ClusterQueue so zero-GPU reservations,
-including exclusive platform teardown, pass the target admission check.
-Re-running the command for the same registration is safe.
+Upgrade the existing control plane and re-register each target under its
+original name and coordination namespace. Use a runner image containing the
+updated capacity controller. Registration refreshes the ClusterQueue and
+grants access to the target admission ConfigMap. On its first successful
+reconciliation, the controller records its active reservations there,
+including retained deployments and zero-GPU operations.
 
 .. code-block:: bash
 
+   bflow bootstrap --control-namespace bflow-system control-plane
    bflow cluster --control-namespace bflow-system register --name gpu-1 --coordination-namespace gpu-coordination --kubeconfig ./gpu-1.kubeconfig
 
-For a target on the control cluster, omit ``--kubeconfig``. Once registered,
-use ``--cluster gpu-1`` for operations that change the target so Kueue can
-reserve capacity. Direct target credentials still support inspecting status
-and recovering an existing release.
+For a target on the control cluster, use ``--name local`` and omit
+``--kubeconfig``. The other control plane can join once the incumbent
+controller has acknowledged that synchronization. If registration reports
+that it is waiting for the incumbent, check that controller's rollout and
+target access, then repeat registration. Keep both controllers on a version
+that supports shared admission while both memberships are active.
+
+Use the registered name for operations that reserve capacity. Direct target
+credentials also support inspecting status and recovering an existing release.
+The :doc:`cluster` guide shows how to add local submission to a managed target.
 
 Results from earlier runs
 -------------------------

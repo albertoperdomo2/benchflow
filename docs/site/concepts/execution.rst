@@ -63,7 +63,7 @@ Choosing an entry point
      - Access to the target and its recorded platform state
      - ``bflow platform status|teardown``
    * - Download weights
-     - A model ID and a local cache root, or its target storage profile
+     - A model ID and a local cache root or target models claim. A deployment profile can select a custom layout.
      - ``bflow model download``
    * - Create or manage a release
      - Model, deployment profile and target for creation. A reference for wait or deletion
@@ -75,10 +75,10 @@ Choosing an entry point
      - Kubernetes credentials, a workload namespace and label selector, or a deployment reference
      - ``bflow collect artifacts``
    * - Collect metrics
-     - A metrics profile, reachable Prometheus, query variables and a time window
+     - A metrics profile, reachable Prometheus, a time window and any variables used by the queries
      - ``bflow collect metrics``
    * - Import or plot results
-     - Native benchmark files, a bundle or saved metrics archives
+     - Native benchmark files, a bundle, or saved metrics, traces or profiling evidence
      - ``bflow bundle init``, ``bflow report run|compare|metrics``
    * - Publish or restore
      - Access to the tracking and artifact stores, plus a local bundle to publish or a run ID to restore

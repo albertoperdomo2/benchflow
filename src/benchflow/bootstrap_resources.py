@@ -43,7 +43,6 @@ def apply_workspace_pvcs(ctx: BootstrapContext) -> None:
         "RESULTS_STORAGE_SIZE": ctx.options.results_storage_size,
     }
     documents = ctx._render_asset_documents("workspaces/pvcs.yaml", variables)
-    selected: list[dict[str, Any]] = []
     for document in documents:
         name = str(document.get("metadata", {}).get("name") or "")
         purpose = document["metadata"]["labels"]["benchflow.io/purpose"]
@@ -53,29 +52,34 @@ def apply_workspace_pvcs(ctx: BootstrapContext) -> None:
             if is_model
             else ctx.options.install_results_storage
         )
-        if not enabled or ctx._resource_exists(
-            "get", "pvc", name, "-n", ctx.options.namespace
-        ):
+        if not enabled:
             continue
         storage = (
             ctx.options.models_storage_class
             if is_model
             else ctx.options.results_storage_class
         )
-        if storage:
-            ctx.ensure_storage_class(storage, name)
-        else:
-            ctx.default_storage_class()
-        selected.append(document)
-    if not selected:
-        detail("Workspace claims already exist or are outside this role")
-        return
-    step("Applying workspace PVCs")
-    ctx._apply_documents(
-        selected,
-        namespace=ctx.options.namespace,
-        description="applying workspace PVCs",
-    )
+
+        def check_class():
+            if storage:
+                ctx.ensure_storage_class(storage, name)
+            else:
+                ctx.default_storage_class()
+
+        document["metadata"]["namespace"] = ctx.options.namespace
+        claim = ctx.create_if_missing(document, before_create=check_class)
+        location = f"{ctx.options.namespace}/{name}"
+        if (
+            claim["metadata"].get("deletionTimestamp")
+            or claim.get("status", {}).get("phase") == "Lost"
+        ):
+            raise CommandError(
+                f"PVC {location} is terminating or lost. Select a usable claim."
+            )
+        if claim.get("spec", {}).get("volumeMode", "Filesystem") != "Filesystem":
+            raise CommandError(
+                f"PVC {location} must expose a filesystem for BenchFlow workloads"
+            )
 
 
 def apply_cluster_monitoring_rbac(ctx: BootstrapContext) -> None:

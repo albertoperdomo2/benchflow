@@ -268,14 +268,16 @@ def test_controller_issues_only_the_named_local_runner_token(
 
 
 def test_two_execution_namespaces_share_platform_wave_without_cross_tenant_admission(
-    tmp_path, monkeypatch
+    monkeypatch,
 ):
     from benchflow import kueue
     from benchflow import deployment_lifecycle as lifecycle
 
-    for ns in ("exec-a", "exec-b"):
-        (tmp_path / ns).write_text("true")
-    monkeypatch.setenv("BENCHFLOW_NAMESPACES_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        kueue,
+        "_controller_registry",
+        lambda _: (["exec-a", "exec-b"], {"local": {"secret": ""}}),
+    )
 
     def reservation(ns, name, key, *, admitted=False):
         return {
@@ -317,7 +319,7 @@ def test_two_execution_namespaces_share_platform_wave_without_cross_tenant_admis
     monkeypatch.setattr(kueue, "_patch_workload_check", patch_check)
     monkeypatch.setattr(kueue, "_reserve_node_exclusive_workload", lambda *_: None)
     monkeypatch.setattr(kueue, "discover_cluster_gpu_capacity", lambda _: 8)
-    monkeypatch.setattr(kueue, "discover_live_gpu_usage", lambda _: 1)
+    monkeypatch.setattr(kueue, "discover_live_gpu_usage", lambda _: kueue.GpuUsage(1))
     monkeypatch.setattr(kueue.time, "sleep", one_iteration)
     monkeypatch.setattr(lifecycle, "recover_platform_operations", lambda *_: None)
     with pytest.raises(StopIteration):
@@ -328,14 +330,16 @@ def test_two_execution_namespaces_share_platform_wave_without_cross_tenant_admis
     }
 
 
-def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monkeypatch):
-    import base64
+@pytest.fixture
+def registration_api(tmp_path, monkeypatch):
+    from types import SimpleNamespace
     from subprocess import CompletedProcess
     import yaml
     from benchflow import bootstrap_roles as roles
     from benchflow.install import BootstrapContext, BootstrapOptions
 
     maps, documents, contexts = {}, {}, {}
+    active = SimpleNamespace(cluster="control")
 
     class Api(BootstrapContext):
         def __init__(self, namespace, kubeconfig="", **options):
@@ -345,7 +349,15 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
                     namespace=namespace, target_kubeconfig=kubeconfig, **options
                 ),
             )
-            self.cluster = "target" if kubeconfig else "control"
+            if kubeconfig:
+                contents = Path(kubeconfig).read_text()
+                self.cluster = (
+                    contents.removeprefix("cluster:")
+                    if contents.startswith("cluster:")
+                    else "target"
+                )
+            else:
+                self.cluster = active.cluster
 
         def _resource_exists(self, op, kind, *args):
             if kind in {"clusterrole", "namespace"}:
@@ -369,6 +381,12 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
                 ] = doc
 
         def _oc_json(self, op, kind, name, *args, **kwargs):
+            if kind.lower() == "clusterrolebinding":
+                return documents.get((self.cluster, "", "ClusterRoleBinding", name), {})
+            if kind == "PersistentVolumeClaim":
+                return documents.get(
+                    (self.cluster, self.options.namespace, kind, name), {}
+                )
             if kind == "namespace":
                 return {
                     "metadata": {
@@ -377,7 +395,7 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
                         else f"{self.cluster}-{name}"
                     }
                 }
-            if kind == "configmap":
+            if kind.lower() == "configmap":
                 ns = args[args.index("-n") + 1]
                 return documents.get((self.cluster, ns, "ConfigMap", name), {})
             if kind == "secret":
@@ -394,11 +412,44 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
             if op == "create":
                 doc = json.loads(kwargs["input_text"])
                 meta = doc["metadata"]
-                key = (self.cluster, meta["namespace"], doc["kind"], meta["name"])
+                key = (
+                    self.cluster,
+                    meta.get("namespace", ""),
+                    doc["kind"],
+                    meta["name"],
+                )
                 if key in documents:
                     return CompletedProcess([], 1, "", "AlreadyExists")
                 meta["uid"] = f"{self.cluster}-{meta['name']}"
+                meta["resourceVersion"] = "1"
                 documents[key] = doc
+                return CompletedProcess([], 0, json.dumps(doc), "")
+            if op == "patch":
+                ns = args[args.index("-n") + 1]
+                doc = documents[self.cluster, ns, "ConfigMap", args[1]]
+                patch = json.loads(args[args.index("-p") + 1])
+                meta = doc["metadata"]
+                if meta["resourceVersion"] != patch["metadata"]["resourceVersion"]:
+                    return CompletedProcess([], 1, "", "Conflict")
+                if "data" in patch and doc.get("immutable"):
+                    raise AssertionError("ConfigMap data is immutable")
+                for dest, update in [
+                    (doc.setdefault("data", {}), patch.get("data", {})),
+                    (
+                        meta.setdefault("annotations", {}),
+                        patch["metadata"].get("annotations", {}),
+                    ),
+                    (
+                        meta.setdefault("labels", {}),
+                        patch["metadata"].get("labels", {}),
+                    ),
+                ]:
+                    for key, value in update.items():
+                        if value is None:
+                            dest.pop(key, None)
+                        else:
+                            dest[key] = value
+                meta["resourceVersion"] = str(int(meta["resourceVersion"]) + 1)
                 return CompletedProcess([], 0, json.dumps(doc), "")
             if op == "apply":
                 root = Path(args[args.index("-f") + 1])
@@ -407,24 +458,32 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
                     namespace=self.options.namespace,
                     description="",
                 )
-            elif op == "delete" and args[0] == "configmap":
-                ns = args[args.index("-n") + 1]
-                name = args[args.index("--field-selector") + 1].removeprefix(
-                    "metadata.name="
-                )
+            elif op == "delete" and args[0] == "--raw":
+                uri = args[1].split("/")
+                ns, name = uri[4], uri[6]
                 marker = documents[self.cluster, ns, "ConfigMap", name]
-                filters = dict(
-                    part.split("=", 1) for part in args[args.index("-l") + 1].split(",")
-                )
-                assert filters == marker["metadata"]["labels"]
-                assert "--cascade=foreground" in args
+                options = json.loads(kwargs["input_text"])
+                assert options["preconditions"] == {
+                    key: marker["metadata"][key] for key in ("uid", "resourceVersion")
+                }
+                assert options["propagationPolicy"] == "Foreground"
                 for kind in ("RoleBinding", "Role", "ConfigMap"):
                     del documents[self.cluster, ns, kind, name]
+            elif op == "delete" and args[0] == "rolebinding" and "-l" in args:
+                key, value = args[args.index("-l") + 1].split("=")
+                ns = args[args.index("-n") + 1]
+                for identity, doc in list(documents.items()):
+                    if (
+                        identity[:3] == (self.cluster, ns, "RoleBinding")
+                        and doc["metadata"].get("labels", {}).get(key) == value
+                    ):
+                        del documents[identity]
             elif op == "delete":
                 kinds = {
                     "localqueue": "LocalQueue",
                     "secret": "Secret",
                     "clusterqueue": "ClusterQueue",
+                    "clusterrolebinding": "ClusterRoleBinding",
                     "role,rolebinding": "Role",
                 }
                 documents.pop(
@@ -461,6 +520,78 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
         roles.bootstrap_grafana,
         "discover_grafana_route_host",
         lambda _: "metrics.example",
+    )
+    return SimpleNamespace(
+        roles=roles, maps=maps, documents=documents, contexts=contexts, active=active
+    )
+
+
+def test_combined_bootstrap_preserves_existing_local_runner_and_claims(
+    registration_api, monkeypatch
+):
+    from click.testing import CliRunner
+    from benchflow.cli import cli
+
+    roles = registration_api.roles
+    monkeypatch.setattr(roles, "CONTROL", ())
+    monkeypatch.setattr(roles, "TARGET", ())
+    monkeypatch.setattr(roles, "EXECUTION", (roles.CLAIMS,))
+    monkeypatch.setattr(roles, "WORKLOAD", (roles.CLAIMS,))
+    args = ["bootstrap", "--control-namespace", "team"]
+
+    def invoke(*extra):
+        result = CliRunner().invoke(cli, [*args, *extra], catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+
+    invoke()
+    settings = registration_api.maps["control", "team", roles.CONFIG_NAME]
+    assert settings["runner"] == "benchflow-runner"
+    assert settings["models-pvc"] == "models-storage"
+    assert json.loads(settings["resources"])["results_pvc"] == "benchmark-results"
+    invoke(
+        "namespace",
+        "team",
+        "--runner",
+        "our-runner",
+        "--target-service-account",
+        "our-serving",
+        "--models-pvc",
+        "our.weights",
+        "--results-pvc",
+        "our.results",
+        "--hf-secret",
+        "our-hf-token",
+    )
+    expected = dict(settings)
+    assert settings["runner"] == "our-runner"
+    assert json.loads(settings["workload.local.team"]) == {
+        "models_pvc": "our.weights",
+        "target_results_pvc": "our.results",
+        "target_service_account": "our-serving",
+    }
+    assert json.loads(settings["resources"])["hf_secret"] == "our-hf-token"
+    documents = registration_api.documents
+    # An operator may have removed the two default claims after the migration.
+    for name in ("models-storage", "benchmark-results"):
+        del documents["control", "team", "PersistentVolumeClaim", name]
+    invoke()
+    assert settings == expected
+    assert {
+        key[-1]
+        for key in documents
+        if key[:3] == ("control", "team", "PersistentVolumeClaim")
+    } == {"our.weights", "our.results"}
+
+
+def test_bootstrap_registration_credentials_scoping_and_rotation(
+    tmp_path, monkeypatch, registration_api
+):
+    import base64
+
+    roles, maps, documents = (
+        registration_api.roles,
+        registration_api.maps,
+        registration_api.documents,
     )
     tmp_config = tmp_path / "target.yaml"
     tmp_config.write_text("first")
@@ -551,7 +682,7 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
             "target",
             "istio-system",
             "RoleBinding",
-            f"benchflow-runner-admin-{workload}",
+            f"benchflow-runner-admin-{workload}-gpu-runner",
         ]
         assert istio["subjects"] == [
             {"kind": "ServiceAccount", "name": "gpu-runner", "namespace": workload}
@@ -599,7 +730,7 @@ def test_bootstrap_registration_credentials_scoping_and_rotation(tmp_path, monke
         }
     ]
     assert documents[
-        "control", "local-work", "RoleBinding", "benchflow-runner-admin-from-team-a"
+        "control", "local-work", "RoleBinding", "benchflow-runner-admin-run-from-team-a"
     ]["subjects"] == [{"kind": "ServiceAccount", "name": "run", "namespace": "team-a"}]
     assert set(maps["control", "control", roles.NAMESPACES_NAME]) == {
         "team-a",
@@ -847,3 +978,396 @@ def test_external_url_and_metrics_release_stay_literal_through_submission(plan):
         ).deployment.target
         == target
     )
+
+
+@pytest.mark.parametrize("local_first", [False, True])
+@pytest.mark.parametrize("remove_local_first", [False, True])
+def test_local_control_and_management_share_one_physical_target(
+    registration_api, tmp_path, monkeypatch, local_first, remove_local_first
+):
+    from types import SimpleNamespace
+    from click.testing import CliRunner
+    from benchflow.commands.bootstrap import bootstrap_command
+    from benchflow.kube.registration import (
+        ADMISSION_NAME,
+        AUTHORITY_ANNOTATION,
+        authorities,
+    )
+
+    api, roles = registration_api, registration_api.roles
+    target_config = tmp_path / "gpu-kubeconfig"
+    target_config.write_text("cluster:target")
+    installs = []
+    monkeypatch.setattr(
+        roles,
+        "CONTROL",
+        (
+            SimpleNamespace(
+                ensure=lambda ctx: installs.append(("control", ctx.cluster))
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        roles,
+        "TARGET",
+        (SimpleNamespace(ensure=lambda ctx: installs.append(("target", ctx.cluster))),),
+    )
+    local_uid, remote_uid = "target-onsite", "control-management"
+    coord = "onsite" if local_first else "physical-state"
+
+    def register_local():
+        api.active.cluster = "target"
+        result = CliRunner().invoke(
+            bootstrap_command, ["--control-namespace", "onsite"], catch_exceptions=False
+        )
+        assert result.exit_code == 0, result.output
+
+    def register_remote():
+        api.active.cluster = "control"
+        roles.register_target(
+            "management",
+            "farm",
+            kubeconfig=target_config,
+            coordination=None if local_first else coord,
+            install=True,
+        )
+
+    def marker():
+        return api.documents[
+            "target",
+            roles.TARGET_REGISTRATION_NAMESPACE,
+            "ConfigMap",
+            roles.TARGET_REGISTRATION_NAME,
+        ]
+
+    def ledger():
+        return api.documents["target", coord, "ConfigMap", ADMISSION_NAME]
+
+    def remove(local):
+        api.active.cluster = "target" if local else "control"
+        roles.remove_target(
+            "onsite" if local else "management", "local" if local else "farm"
+        )
+
+    first, join = (
+        (register_local, register_remote)
+        if local_first
+        else (register_remote, register_local)
+    )
+    first()
+    if not local_first:
+        assert installs == [("target", "target")]
+        assert not any(
+            key[2] == "Pipeline" and key[0] == "target" for key in api.documents
+        )
+    original_data = dict(marker()["data"])
+    original_uid = marker()["metadata"]["uid"]
+    # An upgraded authority can adopt the original immutable marker unchanged.
+    del marker()["metadata"]["annotations"][AUTHORITY_ANNOTATION]
+    first()
+    assert (
+        marker()["data"] == original_data
+        and marker()["metadata"]["uid"] == original_uid
+    )
+
+    with pytest.raises(roles.ValidationError, match="first admission sync"):
+        join()
+    assert len(authorities(marker())) == 1
+    incumbent = local_uid if local_first else remote_uid
+    reservations = ledger().setdefault("data", {})
+    reservations[f"ready.{incumbent}"] = "v1"
+    reservations["held.existing"] = json.dumps({"authority": incumbent})
+    join()
+    assert reservations["held.existing"] == json.dumps({"authority": incumbent})
+    assert (
+        marker()["data"] == original_data
+        and marker()["metadata"]["uid"] == original_uid
+    )
+    assert {
+        key: member["control_uid"] for key, member in authorities(marker()).items()
+    } == {
+        "local": local_uid,
+        "remote": remote_uid,
+    }
+    assert not marker()["metadata"]["labels"].get("benchflow.io/registration-owner")
+    for cluster, control, name, uid in (
+        ("target", "onsite", "local", local_uid),
+        ("control", "management", "farm", remote_uid),
+    ):
+        api.active.cluster = cluster
+        inventory = roles.inventory(control)
+        assert (
+            inventory[name]["coordination_namespace"],
+            inventory[name]["authority_uid"],
+        ) == (coord, uid)
+    permission = api.documents[
+        "target", coord, "Role", "benchflow-controller-node-leases"
+    ]["rules"]
+    assert {
+        "apiGroups": [""],
+        "resources": ["configmaps"],
+        "resourceNames": [ADMISSION_NAME],
+        "verbs": ["get", "patch"],
+    } in permission
+
+    # Active reservations block removal of their own controller and leave its queue usable.
+    with pytest.raises(roles.ValidationError, match="active physical reservations"):
+        remove(local_first)
+    assert (
+        f"draining.{incumbent}" not in reservations and len(authorities(marker())) == 2
+    )
+    reservations["waiting.existing"] = reservations.pop("held.existing")
+    with pytest.raises(roles.ValidationError, match="active physical reservations"):
+        remove(local_first)
+    del reservations["waiting.existing"]
+    reservations[f"ready.{remote_uid}"] = reservations[f"ready.{local_uid}"] = "v1"
+    removed = local_uid if remove_local_first else remote_uid
+    retained = remote_uid if remove_local_first else local_uid
+    remove(remove_local_first)
+    assert list(authorities(marker()).values())[0]["control_uid"] == retained
+    assert marker()["data"] == original_data
+    assert (
+        reservations[f"ready.{retained}"] == "v1"
+        and f"ready.{removed}" not in reservations
+    )
+    assert reservations[f"draining.{removed}"] == "v1"
+    (register_local if remove_local_first else register_remote)()
+    assert (
+        f"draining.{removed}" not in reservations
+        and f"ready.{removed}" not in reservations
+    )
+    assert len(authorities(marker())) == 2
+    remove(remove_local_first)
+    remove(not remove_local_first)
+    assert (
+        "target",
+        roles.TARGET_REGISTRATION_NAMESPACE,
+        "ConfigMap",
+        roles.TARGET_REGISTRATION_NAME,
+    ) not in api.documents
+    assert ledger()["data"] == {
+        f"draining.{local_uid}": "v1",
+        f"draining.{remote_uid}": "v1",
+    }
+
+
+def test_physical_target_rejects_self_alias_foreign_owner_and_split_coordination(
+    registration_api, tmp_path
+):
+    api, roles = registration_api, registration_api.roles
+    config = tmp_path / "credentials"
+    config.write_text("cluster:control")
+    with pytest.raises(roles.ValidationError, match="control cluster"):
+        roles.register_target(
+            "management", "self-alias", kubeconfig=config, install=False
+        )
+    config.write_text("cluster:target")
+    roles.register_target(
+        "management",
+        "farm",
+        kubeconfig=config,
+        coordination="one-shared-ns",
+        install=False,
+    )
+    api.active.cluster = "other-control"
+    with pytest.raises(roles.ValidationError, match="already registered"):
+        roles.register_target("another", "alias", kubeconfig=config, install=False)
+    api.active.cluster = "target"
+    with pytest.raises(
+        roles.ValidationError, match="already coordinates in 'one-shared-ns'"
+    ):
+        roles.register_target(
+            "onsite", "local", kubeconfig=None, coordination="elsewhere", install=False
+        )
+    assert ("target", "", "Namespace", "elsewhere") not in api.documents
+
+
+def test_control_bootstrap_refuses_rbac_takeover_before_installing_components(
+    registration_api, monkeypatch
+):
+    from click.testing import CliRunner
+    from types import SimpleNamespace
+    from benchflow.commands.bootstrap import bootstrap_command
+
+    api, roles = registration_api, registration_api.roles
+    visited = []
+    monkeypatch.setattr(
+        roles,
+        "CONTROL",
+        (SimpleNamespace(ensure=lambda ctx: visited.append(ctx.options.namespace)),),
+    )
+    runner = CliRunner()
+
+    def bootstrap(name):
+        return runner.invoke(
+            bootstrap_command,
+            ["--control-namespace", name, "control-plane"],
+            catch_exceptions=False,
+        )
+
+    assert bootstrap("main-control").exit_code == 0
+    before = json.dumps(list(api.documents.values()), sort_keys=True)
+    with pytest.raises(
+        roles.ValidationError,
+        match="bootstrap --control-namespace main-control namespace secondary",
+    ):
+        bootstrap("secondary")
+    assert visited == ["main-control"]
+    assert json.dumps(list(api.documents.values()), sort_keys=True) == before
+    assert bootstrap("main-control").exit_code == 0
+
+
+def test_onboarding_two_runners_in_shared_workload_namespace_keeps_each_grant(
+    registration_api, tmp_path
+):
+    api, roles = registration_api, registration_api.roles
+    config = tmp_path / "target"
+    config.write_text("cluster:target")
+    roles.register_target(
+        "manage", "farm", kubeconfig=config, coordination="coord", install=False
+    )
+    for index in ("a", "b"):
+        roles.onboard(
+            "manage",
+            "runs",
+            target="farm",
+            deployment="workloads",
+            runner="submit-" + index,
+            models_pvc="models",
+            resources=NamespaceResources(target_service_account="work-" + index),
+        )
+    for index in ("a", "b"):
+        identity = [
+            {
+                "kind": "ServiceAccount",
+                "name": "work-" + index,
+                "namespace": "workloads",
+            }
+        ]
+        for kind, ns, binding in (
+            ("RoleBinding", "workloads", "benchflow-runner-admin"),
+            ("ClusterRoleBinding", "", "benchflow-runner-llmd-cluster-rbac-workloads"),
+            (
+                "ClusterRoleBinding",
+                "",
+                "benchflow-runner-cluster-monitoring-view-workloads",
+            ),
+        ):
+            assert (
+                api.documents["target", ns, kind, binding + "-work-" + index][
+                    "subjects"
+                ]
+                == identity
+            )
+        assert (
+            api.documents[
+                "target", "coord", "RoleBinding", "bflow-workloads-work-" + index
+            ]["subjects"]
+            == identity
+        )
+        executor = [
+            {"kind": "ServiceAccount", "name": "submit-" + index, "namespace": "runs"}
+        ]
+        for binding in ("benchflow-execution", "bflow-read-target-farm"):
+            assert (
+                api.documents[
+                    "control", "runs", "RoleBinding", binding + "-submit-" + index
+                ]["subjects"]
+                == executor
+            )
+    roles.remove_target("manage", "farm")
+    for index in ("a", "b"):
+        assert (
+            "control",
+            "runs",
+            "RoleBinding",
+            "bflow-read-target-farm-submit-" + index,
+        ) not in api.documents
+
+
+def test_direct_target_guard_lists_only_active_controllers_after_departure(
+    monkeypatch, plan
+):
+    from contextlib import nullcontext
+    from benchflow import deployment_lifecycle as life
+    from benchflow.kube.registration import AUTHORITY_ANNOTATION
+
+    marker = {
+        "data": {
+            "target": "farm",
+            "control": "management",
+            "control_uid": "m",
+            "coordination": "coord",
+        },
+        "metadata": {
+            "annotations": {
+                AUTHORITY_ANNOTATION: json.dumps(
+                    {
+                        "local": {
+                            "target": "local",
+                            "control": "onsite",
+                            "control_uid": "l",
+                        }
+                    }
+                )
+            }
+        },
+    }
+    monkeypatch.setattr(life, "target_plan", lambda *_: nullcontext())
+    monkeypatch.setattr(life, "_get", lambda *_: marker)
+    with pytest.raises(
+        life.ValidationError, match="--cluster local on control namespace 'onsite'"
+    ) as error:
+        life._verify_unmanaged(plan)
+    assert "--cluster farm" not in str(error.value)
+
+
+def test_last_member_release_cannot_remove_a_concurrently_joined_controller(
+    registration_api, tmp_path, monkeypatch
+):
+    from subprocess import CompletedProcess
+    from benchflow.kube.registration import AUTHORITY_ANNOTATION, authorities
+
+    api, roles = registration_api, registration_api.roles
+    config = tmp_path / "target"
+    config.write_text("cluster:target")
+    roles.register_target(
+        "manage", "farm", kubeconfig=config, coordination="coord", install=False
+    )
+    marker = api.documents[
+        "target",
+        roles.TARGET_REGISTRATION_NAMESPACE,
+        "ConfigMap",
+        roles.TARGET_REGISTRATION_NAME,
+    ]
+    incoming = {"target": "local", "control": "onsite", "control_uid": "target-onsite"}
+    context_class = type(roles._ctx("manage"))
+    original = context_class._oc
+    rejected_delete = []
+
+    def race(ctx, op, *args, **kwargs):
+        if op == "delete" and args[0] == "--raw" and not rejected_delete:
+            before = marker["metadata"]["resourceVersion"]
+            rejected_delete.append(
+                json.loads(kwargs["input_text"])["preconditions"]["resourceVersion"]
+            )
+            members = {**authorities(marker), "local": incoming}
+            marker["metadata"]["annotations"][AUTHORITY_ANNOTATION] = json.dumps(
+                members
+            )
+            marker["metadata"]["resourceVersion"] = str(int(before) + 1)
+            assert rejected_delete == [before]
+            return CompletedProcess(
+                [], 1, "", "Conflict: resourceVersion precondition failed"
+            )
+        return original(ctx, op, *args, **kwargs)
+
+    monkeypatch.setattr(context_class, "_oc", race)
+    roles.remove_target("manage", "farm")
+    assert rejected_delete and authorities(marker) == {"local": incoming}
+    assert (
+        "target",
+        roles.TARGET_REGISTRATION_NAMESPACE,
+        "RoleBinding",
+        roles.TARGET_REGISTRATION_NAME,
+    ) in api.documents

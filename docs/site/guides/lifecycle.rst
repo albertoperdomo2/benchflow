@@ -40,7 +40,9 @@ bundle directory.
    bflow deploy delete --deployment-ref ./release/deployment-ref.json
 
 Use ``bflow deploy list`` to find a release from another shell. A release
-name and its execution namespace can also identify the owner. For an
+name and its execution namespace can also identify the owner, for example
+``bflow deploy wait my-release --namespace team-a``. A saved reference
+already records its execution namespace. For an
 Experiment-created release, its reference already supplies the original
 benchmark and metrics profiles. Selecting a different benchmark on a sealed
 release records the owner's replay digest, reuses its runner and matching
@@ -80,7 +82,19 @@ Supply both timestamps for a new bundle, or use the window already recorded
 in a benchmark bundle. Collection can supplement a failed or successful run
 and preserves its original outcome. A repeat of the same completed request
 reuses its files. Use a fresh directory for a different workload or time
-range. The bundle can be published and restored through :doc:`publish`.
+range. ``report metrics`` uses the dashboard panels that match the archive
+and plots each remaining query by its stored name. This also works for a
+custom metrics profile. The bundle can be published and restored through
+:doc:`publish`.
+
+To plot a saved trace export by itself, give ``report run`` the local
+directory containing ``traces/trace-summary.json`` and ``traces/traces.jsonl.gz``.
+A portable bundle can identify the trace directory through its manifest.
+The report uses the numeric spans in the export and can be generated offline.
+
+.. code-block:: bash
+
+   bflow report run ./trace-export -o traces.html
 
 Populate a model cache
 ----------------------
@@ -94,10 +108,27 @@ repository, including ``HF_TOKEN`` for a gated model.
    bflow model download --model Qwen/Qwen3-0.6B --models-storage-path ./cache
 
 The command prints the prepared directory, ``cache/models/Qwen-Qwen3-0.6B``
-in this example. To prepare weights on a target PVC, select the deployment
-profile that defines its model storage. The download uses the target
-workload namespace, claim and credentials. For example, you can populate
-the ``rhoai-lmcache-smoke`` cache before choosing the LMCache serving image.
+in this example. To populate an onboarded target's models PVC, give the
+registered target and its execution namespace. BenchFlow looks up the
+workload namespace, claim and download credentials there.
+
+.. code-block:: bash
+
+   bflow model download --model Qwen/Qwen3-0.6B --namespace team-a --cluster gpu-1
+
+For an existing claim on a direct target, supply its name, workload namespace
+and kubeconfig. The caller creates and observes a download Job. Its container
+uses the namespace's default service account, mounts the selected claim and
+needs network access to the model repository. For gated weights, provide
+the ``HF_TOKEN`` key in that namespace's ``huggingface-token`` Secret.
+
+.. code-block:: bash
+
+   bflow model download --model Qwen/Qwen3-0.6B --models-pvc shared-weights --namespace team-models --target-kubeconfig ./gpu.kubeconfig
+
+Supply a deployment profile when its cache layout, storage claim or helper
+placement is part of the desired setup. For example, you can populate the
+``rhoai-lmcache-smoke`` cache before choosing the LMCache serving image.
 
 .. code-block:: bash
 

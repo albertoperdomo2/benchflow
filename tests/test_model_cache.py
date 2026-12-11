@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from benchflow import model
 from benchflow.models import ModelSpec, ModelStorageSpec
 
@@ -120,24 +122,40 @@ def test_local_model_command_uses_the_caller_cache_and_preserves_existing_files(
     assert len(calls) == 1
 
 
-def test_profile_download_mounts_the_registered_claim_and_reloads_the_sealed_request(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "use_profile,models_pvc,expected_directory",
+    [
+        (False, None, "models/org-model"),
+        (True, None, "weights/published/org-model"),
+        (False, "models-storage", "models/org-model"),
+    ],
+)
+def test_target_download_uses_the_registered_claim_and_reloads_the_worker_request(
+    tmp_path, monkeypatch, use_profile, models_pvc, expected_directory
 ):
     """Run the worker command against a simulated PVC without a profile catalog."""
     import json
     from contextlib import nullcontext
     import huggingface_hub
     from click.testing import CliRunner
-    from benchflow.commands.model import model_group
+    from benchflow.cli import cli
     from benchflow.kube import executors, namespaces
 
     profiles = tmp_path / "profiles"
-    profiles.mkdir()
     profile = profiles / "custom.yaml"
-    profile.write_text(
-        "kind: DeploymentProfile\nmetadata: {name: tenant-vllm}\nextends: vllm\n"
-        "spec: {model_storage: {cache_dir: /weights, model_subpath: published/org-model}}\n"
-    )
+    profile_flags = []
+    if use_profile:
+        profiles.mkdir()
+        profile.write_text(
+            "kind: DeploymentProfile\nmetadata: {name: tenant-vllm}\nextends: vllm\n"
+            "spec: {model_storage: {cache_dir: /weights, model_subpath: published/org-model}}\n"
+        )
+        profile_flags = [
+            "--deployment-profile",
+            "tenant-vllm",
+            "--profiles-dir",
+            str(profiles),
+        ]
     pvc = tmp_path / "volume"
     pvc.mkdir()
     bundle = tmp_path / "logs"
@@ -190,7 +208,7 @@ def test_profile_download_mounts_the_registered_claim_and_reloads_the_sealed_req
         assert volumes == [
             {
                 "name": "models-storage",
-                "persistentVolumeClaim": {"claimName": "east-weights"},
+                "persistentVolumeClaim": {"claimName": models_pvc or "east-weights"},
             }
         ]
         assert volume_mounts == [
@@ -212,27 +230,24 @@ def test_profile_download_mounts_the_registered_claim_and_reloads_the_sealed_req
             == ""
         )
         assert args[args.index("--models-storage-path") + 1] == "/models-storage"
-        args = list(args[1:])
+        args = list(args)
         args[args.index("--models-storage-path") + 1] = str(pvc)
-        profile.unlink()
+        if use_profile:
+            profile.unlink()
         with monkeypatch.context() as worker:
             worker.setenv("BENCHFLOW_TARGET_JOB", "1")
-            assert (
-                CliRunner().invoke(model_group, args, catch_exceptions=False).exit_code
-                == 0
-            )
+            assert CliRunner().invoke(cli, args, catch_exceptions=False).exit_code == 0
 
     monkeypatch.setattr(executors, "run_remote_job", target_job)
     result = CliRunner().invoke(
-        model_group,
+        cli,
         [
+            "model",
             "download",
             "--model",
             "org/model",
-            "--deployment-profile",
-            "tenant-vllm",
-            "--profiles-dir",
-            str(profiles),
+            *profile_flags,
+            *(["--models-pvc", models_pvc] if models_pvc else []),
             "--cluster",
             "east",
             "--namespace",
@@ -244,9 +259,9 @@ def test_profile_download_mounts_the_registered_claim_and_reloads_the_sealed_req
         catch_exceptions=False,
     )
     assert result.exit_code == 0
-    assert result.output.strip().endswith("/models-storage/weights/published/org-model")
+    assert result.output.strip().endswith(f"/models-storage/{expected_directory}")
     assert snapshots == ["org/model"] and model._is_complete_model_cache(
-        pvc / "weights/published/org-model"
+        pvc / expected_directory
     )
     journal = json.loads((bundle / "metadata/target-jobs.json").read_text())
     assert len(journal) == 1
@@ -254,13 +269,34 @@ def test_profile_download_mounts_the_registered_claim_and_reloads_the_sealed_req
     assert entry["job_kind"] == "model-download" and entry["materialized"]
 
 
-def test_target_model_options_do_not_replace_the_local_cache_form(tmp_path):
-    from click.testing import CliRunner
-    from benchflow.commands.model import model_group
+def test_target_model_options_do_not_replace_the_local_cache_form(tmp_path, capsys):
+    from benchflow.cli import main
 
-    runner = CliRunner()
     for args, message in (
-        (["--namespace", "team"], "--deployment-profile"),
+        (["--namespace", "team"], "--model"),
+        (["--model", "org/model", "--models-pvc", "wrong/namespace"], "PVC name"),
+        (
+            [
+                "--model",
+                "org/model",
+                "--models-pvc",
+                "weights",
+                "--deployment-profile",
+                "vllm",
+            ],
+            "either --deployment-profile or --models-pvc",
+        ),
+        (
+            [
+                "--model",
+                "org/model",
+                "--namespace",
+                "team",
+                "--profiles-dir",
+                str(tmp_path),
+            ],
+            "--deployment-profile",
+        ),
         (
             [
                 "--model",
@@ -274,8 +310,76 @@ def test_target_model_options_do_not_replace_the_local_cache_form(tmp_path):
         ),
         (["--model", "org/model"], "--models-storage-path"),
     ):
-        result = runner.invoke(model_group, ["download", *args])
-        assert result.exit_code != 0 and message in result.output
+        assert main(["model", "download", *args]) != 0
+        assert message in capsys.readouterr().err
+
+
+def test_direct_target_download_mounts_the_named_claim_without_profiles(
+    tmp_path, monkeypatch
+):
+    import json
+    import yaml
+    from click.testing import CliRunner
+    from benchflow import remote_jobs
+    from benchflow.cli import cli
+
+    kubeconfig = tmp_path / "target.yaml"
+    kubeconfig.touch()
+    monkeypatch.delenv("BENCHFLOW_TARGET_JOB", raising=False)
+    monkeypatch.setattr(
+        "benchflow.kube.namespaces.config_data",
+        lambda *args: pytest.fail("A direct cache should use its target kubeconfig"),
+    )
+    jobs = []
+
+    def create(raw, *, kind, namespace, name):
+        assert (kind, namespace) == ("job", "weights-ns")
+        jobs.append(yaml.safe_load(raw))
+
+    def finish(source, *, job_name, timeout_seconds):
+        assert source.target_cluster.kubeconfig == str(kubeconfig)
+        return remote_jobs.RemoteJobResult(job_name, "test-model-worker")
+
+    monkeypatch.setattr(remote_jobs, "_create_manifest_idempotently", create)
+    monkeypatch.setattr(remote_jobs, "wait_for_remote_job", finish)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "model",
+            "download",
+            "--model",
+            "org/model",
+            "--namespace",
+            "weights-ns",
+            "--models-pvc",
+            "team.weights",
+            "--target-kubeconfig",
+            str(kubeconfig),
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    (job,) = jobs
+    spec = job["spec"]["template"]["spec"]
+    assert spec["serviceAccountName"] == "default"
+    hf_token = next(
+        entry for entry in spec["containers"][0]["env"] if entry["name"] == "HF_TOKEN"
+    )
+    assert hf_token["valueFrom"]["secretKeyRef"] == {
+        "name": "huggingface-token",
+        "key": "HF_TOKEN",
+        "optional": True,
+    }
+    assert [
+        volume["persistentVolumeClaim"]["claimName"] for volume in spec["volumes"]
+    ] == ["team.weights"]
+    args = spec["containers"][0]["args"]
+    request = json.loads(args[args.index("--run-plan-json") + 1])
+    assert (
+        request["storage"]["pvc_name"] == "team.weights"
+        and request["namespace"] == "weights-ns"
+    )
+    assert not {"deployment", "profiles", "benchmark", "metrics"} & request.keys()
 
 
 def test_target_cache_uses_packaged_lmcache_storage_without_a_serving_image(

@@ -146,6 +146,27 @@ def plan():
     )
 
 
+@pytest.mark.parametrize("operation", ["wait", "delete"])
+def test_deployment_cli_rejects_conflicting_owner_selectors(
+    cluster, plan, tmp_path, operation, monkeypatch, capsys
+):
+    from benchflow.cli import main
+
+    path = tmp_path / "deployment-ref.json"
+    state = life.apply_deployment(plan, reference=path)
+    owner_before = path.read_bytes()
+    monkeypatch.setattr(
+        life, "_get", lambda *args: pytest.fail("Contacted a conflicting owner")
+    )
+    arguments = ["deploy", operation, "--deployment-ref", str(path)]
+    assert main([*arguments, "different-release"]) != 0
+    assert "either a release name or --deployment-ref" in capsys.readouterr().err
+    assert main([*arguments, "--namespace", "other-namespace"]) != 0
+    error = capsys.readouterr().err
+    assert state.namespace in error and "other-namespace" in error
+    assert path.read_bytes() == owner_before
+
+
 def test_separate_releases_and_verified_recovery(cluster, plan, tmp_path):
     a = tmp_path / "a" / "deployment-ref.json"
     b = tmp_path / "b" / "deployment-ref.json"
@@ -1854,3 +1875,75 @@ def test_dra_scratch_cleanup_resumes_after_serving_pods_are_gone(
     life.delete_deployment(reference)
     assert len(waits) == 2 and waits[1] == waits[0]
     assert json.loads(reference.read_text())["phase"] == "Deleted"
+
+
+def test_public_deploy_apply_and_delete_preserve_preloaded_model_claim(
+    cluster, tmp_path
+):
+    from click.testing import CliRunner
+    from benchflow.cli import cli
+
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "existing.yaml").write_text(
+        "kind: DeploymentProfile\nmetadata: {name: existing-model}\nextends: vllm\n"
+        "spec: {model_storage: {pvc_name: research.weights, cache_dir: /, model_subpath: ., mount_path: /weights}}\n"
+    )
+    ctx = tmp_path / "direct.conf"
+    ctx.write_text("local fake")
+    claim = {
+        "metadata": {
+            "name": "research.weights",
+            "namespace": "gpu-models",
+            "uid": "pre-existing",
+            "annotations": {"owner": "tenant"},
+        }
+    }
+    cluster.objects["persistentvolumeclaim", "gpu-models", "research.weights"] = (
+        deepcopy(claim)
+    )
+    bundle = tmp_path / "release"
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        [
+            "deploy",
+            "apply",
+            "--model",
+            "org/model",
+            "--deployment-profile",
+            "existing-model",
+            "--profiles-dir",
+            str(profiles),
+            "--namespace",
+            "gpu-models",
+            "--target-kubeconfig",
+            str(ctx),
+            "--bundle",
+            str(bundle),
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    ref = bundle / "deployment-ref.json"
+    record = json.loads(ref.read_text())
+    resource = next(
+        entry for entry in record["resources"] if entry["kind"] == "Deployment"
+    )
+    runtime = cluster.object("deployment", resource["name"], "gpu-models")["spec"][
+        "template"
+    ]["spec"]
+    assert (
+        runtime["volumes"][0]["persistentVolumeClaim"]["claimName"]
+        == "research.weights"
+    )
+    assert "--model=/weights/" in runtime["containers"][0]["args"]
+    assert all(
+        entry["kind"] != "PersistentVolumeClaim" for entry in record["resources"]
+    )
+    result = runner.invoke(cli, ["deploy", "delete", str(ref)], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert (
+        cluster.object("persistentvolumeclaim", "research.weights", "gpu-models")
+        == claim
+    )

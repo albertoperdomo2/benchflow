@@ -328,7 +328,7 @@ The RunPlan names each location explicitly:
 | Location | Holds | Set by |
 |---|---|---|
 | Execution namespace (control plane) | PipelineRun, Kueue LocalQueue and Workload, submission ConfigMap, owners for deployments and standalone platform operations | `spec.execution.namespace`, falling back to the namespace configured at onboarding, then to `benchflow` |
-| Coordination namespace (one per target) | platform state, setup lock, whole-node leases | the target's registration; never set per experiment |
+| Coordination namespace (one per physical target) | platform state, setup lock, whole-node leases and admissions from the management and local controllers | discovered from the target registration |
 | Deployment namespace (target) | model server, benchmark and collection Jobs, runtime PVCs | `spec.namespace` (current meaning) |
 
 On a single cluster all three default to `benchflow`, so existing experiments behave as today. Setup-key locking and node leases live in the coordination namespace, so two workload namespaces targeting the same cluster can't clobber the shared platform or lease the same node twice.
@@ -354,6 +354,10 @@ bflow bootstrap namespace team-a --target gpu-1
 - **Tekton assets are copied per namespace:** each onboarded execution namespace gets its own versioned copy. This fits the current named `pipelineRef`/`taskRef`. Pods mount Secrets only from their own namespace, so each execution namespace gets credentials scoped to its targets, while the controller keeps registration credentials centrally.
 - **Names are configurable:** PVC, ServiceAccount and Secret names come from the namespace's `benchflow-config` ConfigMap and are rendered into the PipelineRun. Nothing is hardcoded in Python or task YAML.
 - **The controller is scoped:** it runs once in the control-plane namespace and watches Workloads only in onboarded namespaces (the list is maintained by onboarding), with a RoleBinding per namespace rather than cluster-wide read access. It groups waves by target across all onboarded namespaces.
+
+A physical GPU cluster can be a remote target, host a local control plane, or do both. Remote registration prepares the target resources. Installing its local Tekton and Kueue control plane is a separate operator action. Each controller owns its execution namespaces and kubeconfigs. Both use the same physical coordination namespace for GPU grants, whole-node leases and platform setup. Acknowledging existing grants before the second controller joins allows active and retained deployments to survive the upgrade. [Cluster installation and dual registration](site/guides/cluster.rst)
+
+An operator can onboard an existing workload namespace and select its models claim. The deployment profile describes the cache layout. Sealed runs verify reusable weights against their recorded file digests. Standalone model preparation needs a model and a destination, which can be a local directory or storage selected from the onboarded target. [Standalone operations](site/guides/lifecycle.rst)
 
 ---
 

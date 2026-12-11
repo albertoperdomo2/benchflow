@@ -1,7 +1,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: "benchflow-runner-cluster-monitoring-view-{{ BENCHFLOW_NAMESPACE }}"
+  name: "benchflow-runner-cluster-monitoring-view-{{ BENCHFLOW_NAMESPACE }}-{{ BENCHFLOW_RUNNER }}"
   labels:
     app.kubernetes.io/name: benchflow
     benchflow.io/purpose: metrics

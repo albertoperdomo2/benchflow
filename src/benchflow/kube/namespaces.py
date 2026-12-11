@@ -20,6 +20,7 @@ from ..contracts.model_cache import (
 from ..contracts.platform import PlatformTarget
 from ..contracts.models import (
     ClusterTargetSpec,
+    pvc_name,
     ExecutionSpec,
     ResolvedDeployment,
     NamespaceResources,
@@ -172,7 +173,9 @@ def configure_plan(
         if storage.pvc_name == "models-storage"
         else None
     )
-    storage = replace(storage, pvc_name=model_claim or storage.pvc_name)
+    storage = replace(
+        storage, pvc_name=pvc_name(model_claim or storage.pvc_name, "models_pvc")
+    )
     if isinstance(plan, ModelCacheRequest):
         return replace(
             plan,

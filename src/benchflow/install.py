@@ -13,7 +13,7 @@ import yaml
 from .assets import asset_text, render_yaml_documents
 from .cluster import CommandError, TARGET_KUBECONFIG_HOST_ALIASES_ANNOTATION
 from .kueue import DEFAULT_CONTROLLER_IMAGE, KUEUE_NAMESPACE
-from .ui import detail, emit, step, warning
+from .ui import detail, emit, warning
 
 
 CONNECTIVITY_MARKERS = (
@@ -313,48 +313,48 @@ class BootstrapContext:
             time.sleep(5)
         raise CommandError(f"timed out waiting for secret/{name} key {key}")
 
-    def ensure_namespace(self, namespace_name: str) -> None:
-        if not self._resource_exists("get", "namespace", namespace_name):
-            step(f"Creating namespace {namespace_name}")
-            self._oc(
-                "create",
-                "namespace",
-                namespace_name,
-                retry=True,
-                description=f"creating namespace {namespace_name}",
-                echo_output=True,
-            )
-            return
-
-        namespace = self._oc_json(
-            "get",
-            "namespace",
-            namespace_name,
+    def create_if_missing(self, document: dict, *, before_create=None) -> dict:
+        """Create a missing object and leave even a concurrently created one intact."""
+        kind, meta = document["kind"], document["metadata"]
+        namespace = ["-n", meta["namespace"]] if meta.get("namespace") else []
+        query = ["get", kind, meta["name"], *namespace, "--ignore-not-found"]
+        existing = self._oc_json(*query, retry=True)
+        if existing:
+            return existing
+        if before_create:
+            before_create()
+        result = self._oc(
+            "create",
+            "-f",
+            "-",
+            "-o",
+            "json",
+            input_text=json.dumps(document),
+            check=False,
             retry=True,
-            description=f"reading namespace/{namespace_name}",
+            description=f"creating {kind}/{meta['name']}",
         )
-        deletion_timestamp = namespace.get("metadata", {}).get("deletionTimestamp")
-        if not deletion_timestamp:
-            return
+        if not result.returncode:
+            return json.loads(result.stdout)
+        error = result.stderr or result.stdout or ""
+        if "alreadyexists" in error.lower() or "already exists" in error.lower():
+            raced = self._oc_json(*query, retry=True)
+            if raced:
+                return raced
+        raise CommandError(f"Could not create {kind}/{meta['name']}: {error.strip()}")
 
-        step(f"Waiting for namespace {namespace_name} to finish terminating")
-        deadline = time.time() + 600
-        while time.time() < deadline:
-            if not self._resource_exists("get", "namespace", namespace_name):
-                step(f"Creating namespace {namespace_name}")
-                self._oc(
-                    "create",
-                    "namespace",
-                    namespace_name,
-                    retry=True,
-                    description=f"creating namespace {namespace_name}",
-                    echo_output=True,
-                )
-                return
-            time.sleep(5)
-        raise CommandError(
-            f"timed out waiting for namespace {namespace_name} to finish terminating"
+    def ensure_namespace(self, namespace_name: str) -> None:
+        namespace = self.create_if_missing(
+            {
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {"name": namespace_name},
+            }
         )
+        if namespace["metadata"].get("deletionTimestamp"):
+            raise CommandError(
+                f"Namespace {namespace_name} is terminating. Retry onboarding after deletion finishes."
+            )
 
     def ensure_storage_class(self, storage_class: str | None, label: str) -> None:
         if storage_class is None:

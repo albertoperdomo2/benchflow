@@ -10,6 +10,7 @@ from typing import Any
 from ..cluster import CommandError, create_manifest, is_transient_kubernetes_error
 from ..contracts import ResolvedRunPlan, ValidationError
 from ..contracts.endpoint import endpoint_identity
+from ..kube.admission import POD_RELEASE, RELEASE_NAMESPACE
 from ..kueue import (
     create_reservation_workload,
     delete_reservation_workload,
@@ -108,6 +109,10 @@ def _scope_manifest_run_plan(
         manifest.setdefault("metadata", {}).setdefault("annotations", {})[
             "benchflow.io/setup-key"
         ] = setup_key_for_plan(scoped_plan)
+        if scoped_plan.stages.deploy:
+            labels = manifest["metadata"].setdefault("labels", {})
+            labels[POD_RELEASE] = scoped_plan.deployment.release_name
+            labels[RELEASE_NAMESPACE] = scoped_plan.deployment.namespace
         if (
             scoped_plan.stages.deploy
             and scoped_plan.deployment.runtime.placement.mode == "node-exclusive"

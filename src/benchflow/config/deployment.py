@@ -1,6 +1,7 @@
 """Resolve an independent serving release from just its deployment inputs."""
 
 import re
+from dataclasses import replace
 from pathlib import Path
 
 from ..contracts.deployment import DeploymentRequest, ServingInstrumentation
@@ -31,9 +32,10 @@ def _operation_name(model: str, profile_name: str) -> str:
 
 
 def request_for_model_cache(
-    name: str,
+    name: str | None = None,
     *,
     model: str | None,
+    models_pvc: str | None = None,
     profiles_dir: Path | None = None,
     namespace: str | None = None,
     cluster: str | None = None,
@@ -41,15 +43,24 @@ def request_for_model_cache(
 ) -> ModelCacheRequest:
     if not model or not model.strip():
         raise ValidationError("A target model download requires --model")
+    if name and models_pvc is not None:
+        raise ValidationError(
+            "Choose either --deployment-profile or --models-pvc for target storage"
+        )
+    claim_storage = (
+        ModelStorageSpec.from_dict({"pvc_name": models_pvc})
+        if models_pvc is not None
+        else None
+    )
     model = model.strip()
     execution, target = profile_target(namespace, cluster, target_kubeconfig)
-    spec = named_document(name, "deployment", profiles_dir).data["spec"]
+    spec = named_document(name, "deployment", profiles_dir).data["spec"] if name else {}
     workload = spec.get("namespace")
     claim = (spec.get("options") or {}).get("gpu_claim") or {}
     excluded = claim.get("exclude_helpers_from", []) if isinstance(claim, dict) else []
-    return configure_profile_target(
+    request = configure_profile_target(
         ModelCacheRequest(
-            metadata=Metadata(name=_operation_name(model, name)),
+            metadata=Metadata(name=_operation_name(model, name or "download")),
             model=ModelSpec(model),
             storage=ModelStorageSpec.from_dict(spec.get("model_storage")),
             namespace=resource_name(workload or execution.namespace, "namespace"),
@@ -61,6 +72,17 @@ def request_for_model_cache(
             target_cluster=target,
         )
     )
+    # An explicitly named claim is authoritative, even when its name matches the
+    # conventional models-storage name that registration resolves by default.
+    if claim_storage:
+        request = replace(request, storage=claim_storage)
+    if not name and not request.target_cluster.name:
+        # A file-only model worker needs no Kubernetes privileges or installation.
+        request = replace(
+            request,
+            resources=replace(request.resources, target_service_account="default"),
+        )
+    return request
 
 
 def request_for_deployment(

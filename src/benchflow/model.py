@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import secrets
 import shutil
 import time
@@ -38,7 +39,15 @@ def _model_cache_lock(target_dir: Path) -> Iterator[None]:
     parent = target_dir.parent
     try:
         parent.mkdir(parents=True, exist_ok=True)
-        lock_file = (parent / f".{target_dir.name}.benchflow.lock").open("a+")
+        lock_path = parent / f".{target_dir.name}.benchflow.lock"
+        flags = os.O_RDWR | os.O_NOFOLLOW
+        try:
+            fd = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o660)
+        except FileExistsError:
+            fd = os.open(lock_path, flags)
+        else:
+            os.fchmod(fd, 0o660)
+        lock_file = os.fdopen(fd, "rb")
     except OSError as exc:
         raise _cache_access_error(parent, exc) from exc
 
@@ -87,39 +96,83 @@ def _configure_huggingface_runtime() -> Path:
     return hf_home / "hub"
 
 
-def _has_model_weights(target_dir: Path) -> bool:
-    if not target_dir.is_dir():
+def _usable_file(path: Path, volume: Path | None) -> bool:
+    if not path.is_file() or not path.stat().st_size:
         return False
+    if volume is not None and not path.resolve().is_relative_to(volume):
+        raise CommandError(f"Existing model file escapes the mounted cache: {path}")
+    return True
+
+
+def _has_model_weights(target_dir: Path, volume: Path | None) -> bool:
+    for index in (
+        *target_dir.glob("*.safetensors.index.json"),
+        *target_dir.glob("*.bin.index.json"),
+    ):
+        try:
+            if not _usable_file(index, volume):
+                return False
+            shards = set(json.loads(index.read_bytes())["weight_map"].values())
+            if not shards or not all(
+                isinstance(shard, str)
+                and not Path(shard).is_absolute()
+                and ".." not in Path(shard).parts
+                and _usable_file(target_dir / shard, volume)
+                for shard in shards
+            ):
+                return False
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            return False
     for pattern in ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.gguf"):
-        if any(target_dir.glob(pattern)):
+        if any(_usable_file(path, volume) for path in target_dir.glob(pattern)):
             return True
     return False
 
 
-def _has_tokenizer_files(target_dir: Path) -> bool:
+def _has_tokenizer_files(target_dir: Path, volume: Path | None) -> bool:
     if not target_dir.is_dir():
         return False
-    if not (target_dir / "tokenizer_config.json").is_file():
+    if _usable_file(target_dir / "tokenizer.json", volume):
+        return True
+    if not _usable_file(target_dir / "tokenizer_config.json", volume):
         return False
-    if (target_dir / "tokenizer.json").is_file():
+    if _usable_file(target_dir / "tokenizer.model", volume):
         return True
-    if (target_dir / "tokenizer.model").is_file():
-        return True
-    return (target_dir / "vocab.json").is_file() and (
-        target_dir / "merges.txt"
-    ).is_file()
+    return _usable_file(target_dir / "vocab.json", volume) and _usable_file(
+        target_dir / "merges.txt", volume
+    )
 
 
-def _is_complete_model_cache(target_dir: Path) -> bool:
+def _is_complete_model_cache(target_dir: Path, volume: Path | None = None) -> bool:
     if not target_dir.is_dir():
         return False
-    if not (target_dir / "config.json").is_file():
+    if not _usable_file(target_dir / "config.json", volume):
         return False
-    if not _has_model_weights(target_dir):
+    if not _has_model_weights(target_dir, volume):
         return False
-    if not _has_tokenizer_files(target_dir):
+    if not _has_tokenizer_files(target_dir, volume):
         return False
     return True
+
+
+_OWNER_FILE = ".benchflow-model.json"
+
+
+def _recorded_model(path: Path) -> str | None:
+    marker = path / _OWNER_FILE
+    if path.is_symlink() or marker.is_symlink() or not marker.is_file():
+        return None
+    try:
+        record = json.loads(marker.read_bytes())
+        if (
+            isinstance(record, dict)
+            and record.get("version") == 1
+            and isinstance(record.get("model"), str)
+        ):
+            return record["model"]
+    except (ValueError, OSError):
+        pass
+    return None
 
 
 def download_model(
@@ -153,20 +206,67 @@ def download_model_files(
     target_dir = models_storage_path / model_storage_relative_path(storage, model)
     step(f"Preparing model cache for {name}")
     detail(f"Target directory: {target_dir}")
+    volume = models_storage_path.resolve()
+    if not target_dir.resolve().is_relative_to(volume):
+        raise CommandError(
+            f"Model directory escapes the selected storage volume: {target_dir}"
+        )
+    # Existing operator-managed directories can be mounted read-only. Reuse does
+    # not require creating a lock or changing the directory's files or metadata.
+    owner = _recorded_model(target_dir)
+    if owner and owner != name:
+        raise CommandError(
+            f"Model cache {target_dir} belongs to {owner}, requested {name}"
+        )
+    root_layout = target_dir.resolve() == volume
+    backup = (
+        None
+        if root_layout
+        else target_dir.with_name(f".{target_dir.name}.benchflow-backup")
+    )
+    if (
+        skip_if_exists
+        and _is_complete_model_cache(target_dir, volume)
+        and not (owner and backup and backup.exists())
+    ):
+        success(f"Using existing model at {target_dir}")
+        return target_dir
+    if backup is None:
+        raise CommandError(
+            "The model is at the PVC root. Provide complete existing weights or choose a model subdirectory for downloading."
+        )
     with _model_cache_lock(target_dir):
+        if backup.exists() or backup.is_symlink():
+            if _recorded_model(backup) != name:
+                raise CommandError(
+                    f"Cannot recover an unrecognized cache backup: {backup}"
+                )
+            if target_dir.exists():
+                if _recorded_model(target_dir) != name:
+                    raise CommandError(
+                        f"Cannot replace an unrecognized model directory: {target_dir}"
+                    )
+                _remove_directory(backup)
+            else:
+                backup.rename(target_dir)
         # A concurrent matrix child may have completed the cache while this
         # process waited for the filesystem lock, so check only after locking.
-        complete = _is_complete_model_cache(target_dir)
+        complete = _is_complete_model_cache(target_dir, volume)
+        owner = _recorded_model(target_dir)
+        if owner and owner != name:
+            raise CommandError(
+                f"Model cache {target_dir} belongs to {owner}, requested {name}"
+            )
         if skip_if_exists and complete:
             success(
                 "Skipping download; complete cached model already exists at "
                 f"{target_dir}"
             )
             return target_dir
-        if not managed_storage and (
+        if (
             target_dir.is_symlink()
             or target_dir.exists()
-            and (not target_dir.is_dir() or not complete and any(target_dir.iterdir()))
+            and (not target_dir.is_dir() or any(target_dir.iterdir()) and owner != name)
         ):
             raise CommandError(
                 f"Choose a fresh model cache directory. An existing entry would be replaced at {target_dir}"
@@ -196,23 +296,26 @@ def download_model_files(
                 token=os.environ.get("HF_TOKEN"),
                 **options,
             )
-            if not _has_model_weights(staging_dir):
+            if not _is_complete_model_cache(staging_dir, volume):
                 raise CommandError(
-                    "download completed but no model weights were found in "
-                    f"{staging_dir}"
+                    f"Downloaded model has incomplete config, tokenizer or weights: {staging_dir}"
                 )
-            if not _has_tokenizer_files(staging_dir):
-                raise CommandError(
-                    "download completed but tokenizer assets were not found in "
-                    f"{staging_dir}"
-                )
-
-            if target_dir.exists():
-                warning(f"Replacing incomplete cached model at {target_dir}")
-                _remove_directory(target_dir)
+            with (staging_dir / _OWNER_FILE).open("x") as marker:
+                json.dump({"model": name, "version": 1}, marker)
             try:
+                if target_dir.exists() and any(target_dir.iterdir()):
+                    if _recorded_model(target_dir) != name:
+                        raise CommandError(
+                            f"Preserving unrecognized model directory at {target_dir}"
+                        )
+                    warning(f"Replacing the BenchFlow-managed cache at {target_dir}")
+                    target_dir.rename(backup)
                 staging_dir.replace(target_dir)
+                if backup.exists():
+                    _remove_directory(backup)
             except OSError as exc:
+                if backup.exists() and not target_dir.exists():
+                    backup.rename(target_dir)
                 raise _cache_access_error(target_dir, exc) from exc
         except CommandError:
             raise

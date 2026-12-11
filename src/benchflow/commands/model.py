@@ -47,6 +47,9 @@ def model_group():
 @click.option(
     "--deployment-profile", help="Use this deployment profile's target storage claim."
 )
+@click.option(
+    "--models-pvc", help="Name of an existing models claim in the workload namespace."
+)
 @click.option("--namespace", help="Execution namespace for the selected target.")
 @click.option("--cluster", help="Target registered in the execution namespace.")
 @click.option(
@@ -71,6 +74,7 @@ def download_command(
     profiles_dir,
     model,
     deployment_profile,
+    models_pvc,
     namespace,
     cluster,
     target_kubeconfig,
@@ -78,23 +82,28 @@ def download_command(
     skip_if_exists,
     bundle,
 ):
-    """Download weights to a local cache or a deployment's target storage claim."""
-    if deployment_profile:
+    """Download weights to local storage or a target's models claim."""
+    if (
+        deployment_profile
+        or models_pvc is not None
+        or namespace
+        or cluster
+        or target_kubeconfig
+    ):
         if source or run_plan_json is not None or models_storage_path is not None:
             raise click.UsageError(
-                "Use --deployment-profile with --model and target storage. An input file or --models-storage-path selects a different source."
+                "Choose one destination: target storage, an input file, or --models-storage-path."
             )
+        if profiles_dir and not deployment_profile:
+            raise click.UsageError("--profiles-dir applies to --deployment-profile.")
         plan = request_for_model_cache(
             deployment_profile,
             model=model,
+            models_pvc=models_pvc,
             profiles_dir=profiles_dir,
             namespace=namespace,
             cluster=cluster,
             target_kubeconfig=target_kubeconfig,
-        )
-    elif namespace or cluster or target_kubeconfig:
-        raise click.UsageError(
-            "Target selection requires --deployment-profile and --model."
         )
     elif model is not None:
         if source or run_plan_json is not None or profiles_dir or bundle:
@@ -103,7 +112,7 @@ def download_command(
             )
         if models_storage_path is None:
             raise click.UsageError(
-                "Use --models-storage-path for a local model cache or --deployment-profile for target storage."
+                "Provide --models-storage-path for a local cache or select target storage, for example with --cluster or --models-pvc."
             )
         click.echo(
             download_local_model(

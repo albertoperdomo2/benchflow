@@ -44,7 +44,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: benchflow-runner-admin
+  name: "benchflow-runner-admin-{{ BENCHFLOW_RUNNER }}"
   namespace: "{{ BENCHFLOW_NAMESPACE }}"
   labels:
     app.kubernetes.io/name: benchflow
@@ -61,7 +61,7 @@ roleRef:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: benchflow-runner-llmd-apis
+  name: "benchflow-runner-llmd-apis-{{ BENCHFLOW_RUNNER }}"
   namespace: "{{ BENCHFLOW_NAMESPACE }}"
   labels:
     app.kubernetes.io/name: benchflow

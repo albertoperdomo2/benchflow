@@ -158,9 +158,13 @@ def _regular(path: Path):
     return os.fdopen(descriptor, "rb")
 
 
+class _ChecksumMismatch(ValidationError):
+    pass
+
+
 def _check(row: dict, result) -> None:
     if result != (row["sha256"], row["size"]):
-        raise ValidationError(
+        raise _ChecksumMismatch(
             f"Size or SHA-256 mismatch for sealed input {row['path']!r} ({row['sha256']})"
         )
 
@@ -172,13 +176,41 @@ def verified_blob(root: Path, row: dict) -> Path:
     return path
 
 
-def store_stream(stream, root: Path, name: str, expected: dict | None = None) -> dict:
+def store_stream(
+    stream,
+    root: Path,
+    name: str,
+    expected: dict | None = None,
+    *,
+    clone_local_file: bool = False,
+) -> dict:
     directory = _directory(root, ("blobs", "sha256"), create=True)
     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as out:
         temporary = Path(out.name)
     try:
-        with temporary.open("wb") as out:
-            digest, size = hash_stream(stream, out)
+        with temporary.open("w+b") as out:
+            cloned = False
+            if clone_local_file and hasattr(fcntl, "FICLONE"):
+                try:
+                    # A copy-on-write clone can isolate hundreds of GB on a local
+                    # model PVC without allocating a second copy of its blocks.
+                    fcntl.ioctl(out.fileno(), fcntl.FICLONE, stream.fileno())
+                    cloned = True
+                except OSError as exc:
+                    if exc.errno not in {
+                        errno.EXDEV,
+                        errno.ENOTTY,
+                        errno.EINVAL,
+                        errno.EOPNOTSUPP,
+                        errno.EPERM,
+                        errno.ENOSYS,
+                    }:
+                        raise
+            if cloned:
+                out.seek(0)
+                digest, size = hash_stream(out)
+            else:
+                digest, size = hash_stream(stream, out)
             out.flush()
             os.fsync(out.fileno())
         row = {"path": safe_name(name), "sha256": digest, "size": size}
@@ -224,11 +256,31 @@ def _hf_file(source: dict, name: str, cache: Path):
             yield file
 
 
-def obtain_blob(source: dict, row: dict, root: Path) -> Path:
+def obtain_blob(source: dict, row: dict, root: Path, *, existing_model=None) -> Path:
     directory = _directory(root, ("blobs", "sha256"), create=True)
     blob = directory / row["sha256"]
     if blob.exists() or blob.is_symlink():
         return verified_blob(root, row)
+    if existing_model:
+        mount, directory = existing_model
+        # Hub snapshot directories commonly symlink files to sibling blobs. Only
+        # follow those links when their targets remain on this same mounted PVC.
+        candidate = (directory / row["path"]).resolve()
+        if not candidate.is_relative_to(mount.resolve()):
+            raise ValidationError(
+                f"Existing model file escapes the mounted cache: {row['path']}"
+            )
+        if candidate.is_file() and candidate.stat().st_size == row["size"]:
+            try:
+                with _regular(candidate) as incoming:
+                    store_stream(
+                        incoming, root, row["path"], row, clone_local_file=True
+                    )
+                return blob
+            except _ChecksumMismatch:
+                # Another revision can share this layout. Use the pinned origin/pack
+                # for just this file and leave the operator's original intact.
+                pass
     if packed := os.environ.get("BENCHFLOW_REPLAY_INPUT_PACK"):
         with _regular(verified_blob(Path(packed), row)) as handle:
             store_stream(handle, root, row["path"], row)
@@ -282,7 +334,13 @@ def verify_snapshot(source: dict, target: Path) -> None:
         raise ValidationError(f"Missing files in sealed snapshot {target}")
 
 
-def materialize(source: dict, *, cache: Path, target: Path | None = None) -> Path:
+def materialize(
+    source: dict,
+    *,
+    cache: Path,
+    target: Path | None = None,
+    existing_model: tuple[Path, Path] | None = None,
+) -> Path:
     validate_source(source)
     target = (
         target
@@ -298,7 +356,7 @@ def materialize(source: dict, *, cache: Path, target: Path | None = None) -> Pat
         )
         try:
             for row in source["files"]:
-                blob = obtain_blob(source, row, cache)
+                blob = obtain_blob(source, row, cache, existing_model=existing_model)
                 out = temp / row["path"]
                 out.parent.mkdir(parents=True, exist_ok=True)
                 try:

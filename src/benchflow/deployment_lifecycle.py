@@ -21,6 +21,7 @@ from .contracts.deployment import DeploymentRef, DeploymentSource
 from .contracts.platform import PlatformTarget
 from .kube import target_plan
 from .kube.namespaces import TARGET_REGISTRATION_NAME, TARGET_REGISTRATION_NAMESPACE
+from .kube.registration import AUTHORITY_ANNOTATION, authorities
 from .loaders import load_deployment_source, load_run_plan_data
 from .contracts.models import sanitize_name
 from .node_exclusive import (
@@ -148,7 +149,7 @@ def _direct_credentials(plan):
 def _reference_context(reference):
     path = Path(reference)
     if path.is_file():
-        hint = json.loads(path.read_text()).get("owner_kubeconfig")
+        hint = _reference_file(path, None).owner_kubeconfig
         if hint and Path(hint).is_file():
             return use_kubeconfig(hint)
     # A relocated reference uses the operator's current target context.
@@ -169,12 +170,19 @@ def _verify_unmanaged(plan):
                 f"ConfigMap {TARGET_REGISTRATION_NAMESPACE}/{TARGET_REGISTRATION_NAME}: {exc}"
             ) from exc
     if marker is not None:
-        data = marker.get("data") or {}
+        members = (
+            authorities(marker).values()
+            if AUTHORITY_ANNOTATION
+            in (marker.get("metadata", {}).get("annotations") or {})
+            else [marker.get("data") or {}]
+        )
+        choices = ", or ".join(
+            f"--cluster {member.get('target', '?')} on control namespace {member.get('control', '?')!r}"
+            for member in members
+        )
         raise ValidationError(
-            f"This target is registered with Kueue as {data.get('target', '?')!r} in control namespace "
-            f"{data.get('control', '?')!r}. Use an onboarded execution namespace on the control cluster. "
-            f"Select --cluster {data.get('target', '?')} for profile-based commands, "
-            "set spec.target_cluster.kubeconfig_secret in the Experiment or pass its resolved RunPlan."
+            f"This target is registered with Kueue. Select {choices} from an onboarded execution "
+            "namespace, set spec.target_cluster.kubeconfig_secret in the Experiment or pass its resolved RunPlan."
         )
     return False
 
@@ -235,6 +243,9 @@ def _standalone_workload(plan, owner, name, action):
         ACTION: action,
         OWNER if action == "deploy" else OPERATION: owner["metadata"]["name"],
     }
+    if action == "deploy":
+        labels[kueue.POD_RELEASE] = plan.deployment.release_name
+        labels[kueue.RELEASE_NAMESPACE] = plan.deployment.namespace
     if plan.target_cluster.kubeconfig_secret:
         labels[kueue.TARGET_KUBECONFIG_SECRET_LABEL] = (
             plan.target_cluster.kubeconfig_secret
@@ -309,10 +320,25 @@ def _enroll_workload(owner, ref, *, transfer=False):
     )
 
 
+def _reference_file(path, namespace):
+    try:
+        ref = DeploymentRef(**json.loads(path.read_text()))
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValidationError(
+            f"Cannot read deployment reference {path}: {exc}"
+        ) from exc
+    if namespace is not None and namespace != ref.namespace:
+        raise ValidationError(
+            f"Deployment reference belongs to execution namespace {ref.namespace!r}, "
+            f"but --namespace selects {namespace!r}"
+        )
+    return ref
+
+
 def _lookup(reference, namespace):
     path = Path(reference)
     if path.is_file():
-        snapshot = DeploymentRef(**json.loads(path.read_text()))
+        snapshot = _reference_file(path, namespace)
         namespace, release = snapshot.namespace, snapshot.release
     else:
         snapshot = None
@@ -828,7 +854,7 @@ def _delete_owned(owner, ref, path=None, *, as_runner=False):
 
 def delete_deployment(ref, *, namespace=None):
     path = Path(ref)
-    if path.is_file() and json.loads(path.read_text()).get("phase") == "Deleted":
+    if path.is_file() and _reference_file(path, namespace).phase == "Deleted":
         return
     with _reference_context(ref):
         owner, state = _lookup(ref, namespace)
@@ -1180,6 +1206,36 @@ def recover_platform_operations(namespace, submit):
             submit((namespace, name), _finish_platform_operation, owner)
 
 
+def reservation_owner_uses_target(reservation, *, granted: bool) -> bool:
+    """Confirm physical use when a Workload has vanished or lost Kueue quota."""
+    namespace = reservation.namespace
+    if reservation.execution:
+        run = kueue._pipeline_run_payload(namespace, reservation.execution)
+        if run and not kueue._pipeline_run_finished(run):
+            return True
+    if reservation.owner:
+        owner = _get("configmap", reservation.owner, namespace)
+        if owner:
+            ref = _ref(owner)
+            # A standalone client can already be preparing the model after
+            # observing Ready, before its first Applying write reaches the API.
+            return (
+                ref.reservation == reservation.name
+                and ref.phase != "Deleted"
+                and (granted or ref.phase != "Requested")
+            )
+    if reservation.operation:
+        owner = _get("configmap", reservation.operation, namespace)
+        if owner:
+            data = owner["data"]
+            return (
+                data.get("reservation") == reservation.name
+                and data.get("phase") != "Completed"
+                and (granted or data.get("phase") != "Requested")
+            )
+    return False
+
+
 def reconcile_owner_workload(namespace, workload):
     """Return whether the reservation still consumes capacity, or None for ordinary pipelines."""
     labels = workload["metadata"].get("labels", {})
@@ -1194,10 +1250,20 @@ def reconcile_owner_workload(namespace, workload):
     if OPERATION in labels:
         # A prior generation can still have a Workload awaiting finalization.
         # It must never block or release the replacement generation.
-        return (
+        active = (
             owner["data"]["reservation"] == workload["metadata"]["name"]
             and owner["data"]["phase"] != "Completed"
         )
+        if workload["metadata"].get("deletionTimestamp") and (
+            not active
+            or (
+                owner["data"]["phase"] == "Requested"
+                and not kueue.workload_can_start(workload)
+            )
+        ):
+            kueue._release_and_unfinalize_workload(namespace, workload)
+            return False
+        return active
     ref = _ref(owner)
     if (
         ref.phase in {"Deleted", "Deleting"}

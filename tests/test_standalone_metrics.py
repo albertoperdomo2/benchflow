@@ -144,7 +144,54 @@ def test_attach_to_endpoint_bundle_using_measured_window_and_portable_report(
         )
         == 0
     )
-    assert (tmp_path / "metrics.html").is_file()
+    page = (tmp_path / "metrics.html").read_text()
+    assert "<h3>queue</h3>" in page and "server-1" in page
+
+
+def test_default_metrics_report_includes_matching_dashboard_and_custom_queries(
+    tmp_path,
+):
+    from benchflow.cli import main
+
+    root = tmp_path / "saved"
+    metrics = root / "metrics"
+    raw = metrics / "raw"
+    raw.mkdir(parents=True)
+    queries = {
+        "tokens": '{__name__=~"(vllm|kserve_vllm):prompt_tokens_total", namespace="team", pod=~".*demo.*"}',
+        "tenant_queue": "sum by(worker)(tenant_pending_total)",
+    }
+    (metrics / "archive_index.json").write_text(
+        json.dumps({"namespace": "team", "release_name": "demo"})
+    )
+    (metrics / "metrics_summary.json").write_text(
+        json.dumps(
+            {
+                "queries": {
+                    name: {"query": expression} for name, expression in queries.items()
+                }
+            }
+        )
+    )
+    for name in queries:
+        (raw / f"{name}.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "series": f"worker-{name}",
+                        "labels": {"pod": f"pod-{name}"},
+                        "timestamp": 1.0,
+                        "time": "1970-01-01T00:00:01Z",
+                        "value": 2.0,
+                    }
+                ]
+            )
+        )
+    output = tmp_path / "mixed.html"
+    assert main(["report", "metrics", str(root), "-o", str(output)]) == 0
+    page = output.read_text()
+    assert "<h3>Prompt Tokens Total</h3>" in page and "<h3>tokens</h3>" not in page
+    assert "<h3>tenant_queue</h3>" in page and "worker-tenant_queue" in page
 
 
 def test_queries_need_only_their_own_variables_and_preserve_promql_backreferences(

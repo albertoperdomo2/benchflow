@@ -16,6 +16,8 @@ from plotly.subplots import make_subplots
 
 from ..plotting import REPORT_COLOR_PALETTE
 from ..contracts.endpoint import TARGET_SOURCE_TAG, external_target
+from ..bundle.manifest import trace_directory
+from .output import check_html_output
 
 
 _REPORT_FILENAME = "trace_distribution_report.html"
@@ -692,6 +694,7 @@ def generate_trace_distribution_report(
     *,
     artifacts_dir: Path,
     output_file: Path | None = None,
+    title: str | None = None,
 ) -> Path | None:
     manifest = None
     if (artifacts_dir / "bundle.json").is_file():
@@ -701,15 +704,13 @@ def generate_trace_distribution_report(
         evidence = manifest.evidence
     else:
         evidence = {}
-    trace_dir = artifacts_dir / evidence.get("traces", "traces")
-    summary_path = trace_dir / "trace-summary.json"
-    traces_path = trace_dir / "traces.jsonl.gz"
-    if not summary_path.exists() or not traces_path.exists():
+    trace_dir = trace_directory(artifacts_dir, evidence)
+    if trace_dir is None:
         return None
-    summary = _load_json(summary_path)
+    summary = _load_json(trace_dir / "trace-summary.json")
     if not summary.get("enabled") or summary.get("status") != "collected":
         return None
-    metrics = collect_trace_metrics(traces_path)
+    metrics = collect_trace_metrics(trace_dir / "traces.jsonl.gz")
     if not metrics:
         return None
     metadata_path = artifacts_dir / evidence.get("metadata.json", "metadata.json")
@@ -729,14 +730,15 @@ def generate_trace_distribution_report(
         ),
     )
     resolved_output = output_file or (artifacts_dir / "reports" / _REPORT_FILENAME)
-    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    check_html_output(resolved_output)
+    title = title or "Bench Flow Tracing Distribution Report"
 
     parts = [
         "<div class='report-shell'>",
         "<table class='report-table' cellspacing='12' cellpadding='0'>",
     ]
     header_html = _header_figure(
-        title="Bench Flow Tracing Distribution Report",
+        title=html.escape(title),
         subtitle_lines=_metadata_lines_with_run_plan(
             metadata, summary, run_plan, external=external
         ),
@@ -774,9 +776,7 @@ def generate_trace_distribution_report(
     )
     body = "\n".join(parts)
     resolved_output.write_text(
-        html_document(
-            "Bench Flow Tracing Distribution Report", body, stylesheet="tracing"
-        ),
+        html_document(title, body, stylesheet="tracing"),
         encoding="utf-8",
     )
     return resolved_output

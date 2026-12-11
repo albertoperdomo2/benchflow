@@ -316,6 +316,18 @@ def _bundle_file(root: Path, relative: str) -> Path:
     return path
 
 
+def trace_directory(root: Path, evidence: dict[str, str]) -> Path | None:
+    """Find a saved trace summary and its corresponding raw spans."""
+    relative = Path(evidence.get("traces", "traces"))
+    root = root.resolve()
+    if all(
+        _bundle_file(root, str(relative / name)).is_file()
+        for name in ("trace-summary.json", "traces.jsonl.gz")
+    ):
+        return root / relative
+    return None
+
+
 def inspect_bundle(
     root: Path,
     *,
@@ -385,8 +397,10 @@ def inspect_bundle(
             tool = "forge"
         elif any(root.glob("**/reports/summary_lifecycle_metrics.json")):
             tool = "inference-perf"
-        elif (root / "metrics" / "metrics_summary.json").is_file() or py_spy_directory(
-            root, evidence
+        elif (
+            (root / "metrics" / "metrics_summary.json").is_file()
+            or py_spy_directory(root, evidence)
+            or trace_directory(root, evidence)
         ):
             tool = "unknown"
         elif fallback_tool and any(root.iterdir()):

@@ -8,6 +8,7 @@ from pathlib import Path
 from ..benchmarks.metrics import metric_history_path, read_metric_history
 from ..benchmarks.registry import TOOLS
 from ..bundle import load_bundle, record_report
+from ..bundle.manifest import trace_directory
 from ..bundle.profiling import py_spy_directory
 from ..contracts import ValidationError
 from .run import report_run
@@ -52,17 +53,23 @@ def generate_post_run_reports(
 ) -> PostRunReports:
     errors = []
     benchmark = tracing = profiling = None
-    capture = None
-    capture_only = False
+    capture = traces = None
+    diagnostics_only = False
     try:
-        if (artifacts_dir / "bundle.json").is_file() or py_spy_directory(
-            artifacts_dir, {}
-        ):
-            manifest = load_bundle(artifacts_dir)
-            capture = py_spy_directory(artifacts_dir, manifest.evidence)
-            if capture:
-                capture_only = not _has_benchmark_input(artifacts_dir, manifest)
-        if not capture_only or figures_dir is not None or profile is not None:
+        manifest = (
+            load_bundle(artifacts_dir)
+            if (artifacts_dir / "bundle.json").is_file()
+            else None
+        )
+        evidence = manifest.evidence if manifest else {}
+        capture = py_spy_directory(artifacts_dir, evidence)
+        traces = trace_directory(artifacts_dir, evidence)
+        if (capture or traces) and figures_dir is None and profile is None:
+            manifest = manifest or load_bundle(artifacts_dir)
+            diagnostics_only = not _has_benchmark_input(artifacts_dir, manifest) and (
+                capture is not None or "benchmark" not in manifest.evidence
+            )
+        if not diagnostics_only:
             benchmark = report_run(
                 artifacts_dir,
                 output or artifacts_dir / "reports/run.html",
@@ -79,7 +86,7 @@ def generate_post_run_reports(
 
             path = (
                 output
-                if capture_only and output is not None
+                if diagnostics_only and output is not None
                 else artifacts_dir / "reports/py-spy.html"
             )
             if benchmark and path.resolve() == benchmark.resolve():
@@ -88,12 +95,31 @@ def generate_post_run_reports(
                 )
             profiling = record_report(
                 artifacts_dir,
-                write_run_report(capture, path, title=title if capture_only else None),
+                write_run_report(
+                    capture, path, title=title if diagnostics_only else None
+                ),
             )
         except Exception as exc:
             errors.append(f"py-spy report: {exc}")
     try:
-        tracing = generate_trace_distribution_report(artifacts_dir=artifacts_dir)
+        if traces and diagnostics_only and not capture:
+            tracing = generate_trace_distribution_report(
+                artifacts_dir=artifacts_dir, output_file=output, title=title
+            )
+            if tracing is None:
+                raise ValidationError(
+                    "The trace export has no collected numeric spans to plot"
+                )
+        else:
+            default_trace = artifacts_dir / "reports/trace_distribution_report.html"
+            if traces and any(
+                other and other.resolve() == default_trace.resolve()
+                for other in (benchmark, profiling)
+            ):
+                raise ValidationError(
+                    "Choose a separate output file for the benchmark or profiling report"
+                )
+            tracing = generate_trace_distribution_report(artifacts_dir=artifacts_dir)
         if tracing is not None:
             record_report(artifacts_dir, tracing)
     except Exception as exc:

@@ -282,7 +282,9 @@ def _rhoai_basic_model_path(plan: DeploymentSource) -> str:
 
 def _rhoai_basic_runtime_env(plan: DeploymentSource) -> list[dict[str, Any]]:
     mount_root = plan.deployment.model_storage.mount_path.rstrip("/")
-    cache_dir = f"{mount_root}{plan.deployment.model_storage.cache_dir.rstrip('/')}"
+    cache_dir = str(
+        Path(mount_root or "/") / plan.deployment.model_storage.cache_dir.strip("/")
+    )
     env = {
         "HOME": "/tmp/vllm-home",
         "HF_HOME": cache_dir,
@@ -692,7 +694,9 @@ def _vllm_uses_model_pvc(plan: DeploymentSource) -> bool:
 def _vllm_runtime_env(plan: DeploymentSource) -> list[dict[str, Any]]:
     if _vllm_uses_model_pvc(plan):
         mount_root = plan.deployment.model_storage.mount_path.rstrip("/")
-        cache_dir = f"{mount_root}{plan.deployment.model_storage.cache_dir.rstrip('/')}"
+        cache_dir = str(
+            Path(mount_root or "/") / plan.deployment.model_storage.cache_dir.strip("/")
+        )
     else:
         model_path = Path(_vllm_model_path(plan))
         containing_mounts = [

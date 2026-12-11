@@ -32,7 +32,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: benchflow-execution
+  name: "benchflow-execution-{{ BENCHFLOW_RUNNER }}"
   namespace: "{{ BENCHFLOW_NAMESPACE }}"
 subjects:
   - {kind: ServiceAccount, name: "{{ BENCHFLOW_RUNNER }}", namespace: "{{ BENCHFLOW_NAMESPACE }}"}
@@ -52,7 +52,7 @@ rules:
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
-metadata: {name: "benchflow-execution-admission-{{ BENCHFLOW_NAMESPACE }}"}
+metadata: {name: "benchflow-execution-admission-{{ BENCHFLOW_NAMESPACE }}-{{ BENCHFLOW_RUNNER }}"}
 subjects:
   - {kind: ServiceAccount, name: "{{ BENCHFLOW_RUNNER }}", namespace: "{{ BENCHFLOW_NAMESPACE }}"}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: benchflow-execution-admission}

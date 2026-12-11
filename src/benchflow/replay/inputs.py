@@ -307,12 +307,17 @@ def lock_inputs(
                         store.verified_blob(cache, row).read_bytes()
                     ).decode("ascii")
                 remaining -= row["size"]
-    return {
+    pins = {
         "schema_version": 1,
         "sources": sources,
         "workload": workload,
         "inline": inline,
     }
+    if "model" in sources and plan.deployment.model_storage.model_subpath:
+        # Binding below gives the server an immutable directory. Keep the profile's
+        # existing location as a source of verifiable bytes on the target PVC.
+        pins["model_cache_subpath"] = plan.deployment.model_storage.model_subpath
+    return pins
 
 
 def bind_model_storage(plan, pins):
@@ -335,13 +340,22 @@ def bind_model_storage(plan, pins):
 def _validate_pins(pins):
     if (
         not isinstance(pins, dict)
-        or pins.keys() != {"schema_version", "sources", "workload", "inline"}
+        or pins.keys() - {"model_cache_subpath"}
+        != {"schema_version", "sources", "workload", "inline"}
         or type(pins["schema_version"]) is not int
         or pins["schema_version"] != 1
         or not isinstance(pins["sources"], dict)
         or not isinstance(pins["workload"], dict)
     ):
         raise ValidationError("Invalid sealed input document")
+    if "model_cache_subpath" in pins:
+        from ..contracts.models import ModelStorageSpec
+
+        if "model" not in pins["sources"] or not pins["model_cache_subpath"]:
+            raise ValidationError(
+                "A model cache subpath requires a sealed model source"
+            )
+        ModelStorageSpec.from_dict({"model_subpath": pins["model_cache_subpath"]})
     files = {}
     for source in pins["sources"].values():
         store.validate_source(source)
@@ -525,13 +539,25 @@ def materialize_model(plan, mount: Path) -> Path:
         raise ValidationError(
             "This sealed RunPlan did not request or identify serving weights"
         )
+    storage = plan.deployment.model_storage
+    path = Path(model_storage_relative_path(storage, plan.model))
+    target = mount / path
+    if target.exists() or target.is_symlink():
+        # A previously published snapshot is immutable. It can be verified on a
+        # read-only claim without writing a lock or materializing benchmark inputs.
+        store._directory(mount, path.parts[:-1], create=False)
+        store.verify_snapshot(pins["sources"]["model"], target)
+        return target
     cache = store.cache_root()
     _restore_inline(pins, cache)
-    relative = store.safe_name(
-        model_storage_relative_path(plan.deployment.model_storage, plan.model)
-    )
-    path = Path(relative)
     parent = store._directory(mount, path.parts[:-1], create=True)
+    previous_storage = replace(
+        storage, model_subpath=pins.get("model_cache_subpath", "")
+    )
+    previous = mount / model_storage_relative_path(previous_storage, plan.model)
     return store.materialize(
-        pins["sources"]["model"], cache=cache, target=parent / path.name
+        pins["sources"]["model"],
+        cache=cache,
+        target=parent / path.name,
+        existing_model=(mount, previous),
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -110,22 +111,24 @@ def _build_query_map(metrics_summary: dict[str, Any]) -> dict[str, str]:
     return query_map
 
 
-def _resolve_target_metric(
-    target: dict[str, Any],
-    *,
-    namespace: str,
-    release_name: str,
-    query_map: dict[str, str],
-) -> str | None:
+def _resolve_target_metric(target: dict[str, Any], run: ViewerRunData) -> str | None:
+    if "archive_metric" in target:
+        return target["archive_metric"]
     expr = str(target.get("expr") or "").strip()
     if not expr:
         return None
-    expr = expr.replace("$namespace", namespace).replace("$release", release_name)
-    return query_map.get(_normalize_query(expr))
+    expr = expr.replace("$namespace", run.namespace).replace(
+        "$release", run.release_name
+    )
+    return run.query_map.get(_normalize_query(expr))
 
 
 def _load_metric_series(metrics_dir: Path, metric_name: str) -> list[dict[str, Any]]:
     metric_path = metrics_dir / "raw" / f"{metric_name}.json"
+    if not metric_path.resolve().is_relative_to(metrics_dir.resolve()):
+        raise ValidationError(
+            f"Metric series points outside the archive: {metric_name!r}"
+        )
     if not metric_path.exists():
         return []
     payload = _load_json(metric_path)
@@ -381,12 +384,7 @@ def _build_stat_panel_html(
     if len(run_data) == 1:
         item = run_data[0]
         target = ((panel.get("targets") or [{}])[:1] or [{}])[0]
-        metric_name = _resolve_target_metric(
-            target,
-            namespace=item.namespace,
-            release_name=item.release_name,
-            query_map=item.query_map,
-        )
+        metric_name = _resolve_target_metric(target, item)
         metric_summary = (
             ((item.metrics_summary.get("queries") or {}).get(metric_name or "") or {})
             if metric_name
@@ -421,12 +419,7 @@ def _build_stat_panel_html(
     rows_html: list[str] = []
     for item in run_data:
         target = ((panel.get("targets") or [{}])[:1] or [{}])[0]
-        metric_name = _resolve_target_metric(
-            target,
-            namespace=item.namespace,
-            release_name=item.release_name,
-            query_map=item.query_map,
-        )
+        metric_name = _resolve_target_metric(target, item)
         metric_summary = (
             ((item.metrics_summary.get("queries") or {}).get(metric_name or "") or {})
             if metric_name
@@ -473,12 +466,7 @@ def _build_timeseries_figure(
 
     for item in run_data:
         for target in panel.get("targets", []):
-            metric_name = _resolve_target_metric(
-                target,
-                namespace=item.namespace,
-                release_name=item.release_name,
-                query_map=item.query_map,
-            )
+            metric_name = _resolve_target_metric(target, item)
             if not metric_name:
                 continue
             grouped_points = _group_points_by_series(
@@ -644,13 +632,56 @@ def _run_card_html(item: ViewerRunData) -> str:
     """
 
 
+def _archive_dashboard_sections(
+    dashboard: dict[str, Any], run_data: list[ViewerRunData]
+) -> Iterator[dict[str, Any]]:
+    remaining = {
+        run.metrics_dir: {
+            file.stem
+            for file in (run.metrics_dir / "raw").glob("*.json")
+            if file.is_file()
+        }
+        for run in run_data
+    }
+    for section in _group_dashboard_sections(dashboard):
+        if str(section["title"]).strip().lower() == "overview":
+            continue
+        panels = []
+        for panel in section["panels"]:
+            if panel.get("type") not in {"stat", "timeseries"}:
+                continue
+            matches = [
+                (run.metrics_dir, name)
+                for run in run_data
+                for target in panel.get("targets", [])
+                if (name := _resolve_target_metric(target, run))
+            ]
+            if matches:
+                panels.append(panel)
+                for directory, name in matches:
+                    remaining[directory].discard(name)
+        if panels:
+            yield {"title": section["title"], "panels": panels}
+    names = sorted(set().union(*remaining.values()))
+    if names:
+        yield {
+            "title": "Collected queries",
+            "panels": [
+                {
+                    "title": name,
+                    "type": "timeseries",
+                    "targets": [{"archive_metric": name}],
+                }
+                for name in names
+            ],
+        }
+
+
 def _render_dashboard_html(
     *, run_data: list[ViewerRunData], dashboard: dict[str, Any]
 ) -> str:
     section_html: list[str] = []
-    for section in _group_dashboard_sections(dashboard):
-        if str(section["title"]).strip().lower() == "overview":
-            continue
+    for section in _archive_dashboard_sections(dashboard, run_data):
         panel_html: list[str] = []
         for panel in section["panels"]:
             panel_type = str(panel.get("type") or "").strip()
@@ -681,7 +712,7 @@ def _render_dashboard_html(
         <h1>{html.escape(headline)}</h1>
         <div class="run-grid">{run_cards_html}</div>
       </section>
-      {"".join(section_html)}
+      {"".join(section_html) or "<p>No query series were archived.</p>"}
     </main>
 """
     return html_document("BenchFlow Metrics Viewer", body, stylesheet="metrics")

@@ -529,3 +529,59 @@ def test_kimi_node_local_serving_and_draft_require_verified_node_inventories(hub
     plan.deployment.options["model_path"] = ""
     with pytest.raises(ValidationError, match="draft model"):
         _requirements(plan)
+
+
+def test_legacy_model_directory_seeds_verified_files_and_fetches_only_mismatches(
+    hub, plan, tmp_path, monkeypatch
+):
+    upstream, _, calls = hub
+    sealed = seal(plan)
+    assert "model_cache_subpath" not in sealed.replay.inputs
+    volume = tmp_path / "pvc"
+    prior = volume / "models/org-model"
+    prior.mkdir(parents=True)
+    for name, value in upstream["org/model", "a" * 40].items():
+        (prior / name).write_bytes(value)
+    (prior / "weights.safetensors").write_bytes(b"changed")
+    (prior / ".operator-note").write_text("preserve")
+    monkeypatch.setenv("BENCHFLOW_REPLAY_CACHE", str(tmp_path / "worker"))
+    monkeypatch.setenv("BENCHFLOW_REPLAY_OFFLINE", "1")
+    calls.clear()
+    with pytest.raises(ValidationError, match="offline replay cache"):
+        download_model(sealed, models_storage_path=volume)
+    assert calls == []
+    assert not list((volume / "models/benchflow-revisions").glob("*-partial-*"))
+    monkeypatch.setenv("BENCHFLOW_REPLAY_OFFLINE", "0")
+    target = download_model(sealed, models_storage_path=volume)
+    assert [c[-1] for c in calls if c[0] == "bytes"] == ["weights.safetensors"]
+    assert (target / "weights.safetensors").read_bytes() == b"weights"
+    assert (prior / "weights.safetensors").read_bytes() == b"changed" and (
+        prior / ".operator-note"
+    ).is_file()
+
+
+def test_sealed_root_source_rejects_an_external_symlink_even_for_matching_bytes(
+    hub, plan, tmp_path, monkeypatch
+):
+    upstream, _, _ = hub
+    plan.deployment.model_storage = replace(
+        plan.deployment.model_storage, cache_dir="/", model_subpath="."
+    )
+    sealed = seal(plan)
+    volume = tmp_path / "pvc"
+    volume.mkdir()
+    for name, value in upstream["org/model", "a" * 40].items():
+        (volume / name).write_bytes(value)
+    (volume / "weights.safetensors").rename(tmp_path / "outside")
+    (volume / "weights.safetensors").symlink_to(tmp_path / "outside")
+    monkeypatch.setenv("BENCHFLOW_REPLAY_CACHE", str(tmp_path / "worker"))
+    monkeypatch.setenv("BENCHFLOW_REPLAY_OFFLINE", "1")
+    with pytest.raises(ValidationError, match="escapes the mounted cache"):
+        download_model(sealed, models_storage_path=volume)
+    (volume / "weights.safetensors").unlink()
+    (volume / "weights.safetensors").write_bytes(b"weights")
+    target = download_model(sealed, models_storage_path=volume)
+    assert (
+        target.parent == volume / "benchflow-revisions"
+        and (target / "weights.safetensors").read_bytes() == b"weights"
+    )
