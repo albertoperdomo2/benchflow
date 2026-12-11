@@ -50,7 +50,7 @@ def _node_gpu_count(item: dict) -> int:
         return 0
 
 
-def _gpu_workload_nodes(kubectl: str) -> set[str]:
+def gpu_workload_nodes(kubectl: str, *, include_claims: bool = True) -> set[str]:
     payload = run_json_command([kubectl, "get", "pods", "-A", "-o", "json"])
     occupied: set[str] = set()
     for item in payload.get("items", []) or []:
@@ -64,7 +64,7 @@ def _gpu_workload_nodes(kubectl: str) -> set[str]:
         node = str(spec.get("nodeName") or "").strip()
         if not node:
             continue
-        has_gpu = bool(spec.get("resourceClaims"))
+        has_gpu = include_claims and bool(spec.get("resourceClaims"))
         for container in [
             *(spec.get("initContainers", []) or []),
             *(spec.get("containers", []) or []),
@@ -195,7 +195,7 @@ def _reserve_nodes(plan: ResolvedRunPlan) -> ResolvedRunPlan | None:
             "json",
         ]
     )
-    occupied = _gpu_workload_nodes(kubectl)
+    occupied = gpu_workload_nodes(kubectl)
     leases_by_node = {
         str(
             (item.get("metadata", {}) or {})

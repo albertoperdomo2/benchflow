@@ -1,20 +1,109 @@
 from __future__ import annotations
 
 import shlex
+from hashlib import sha256
 
 from ..cluster import CommandError, run_json_command
 from ..contracts.models import ResolvedRunPlan
 from ..rhoai_mooncake import (
-    mooncake_nvme_release_directory,
+    mooncake_store_release_directory,
+    rhoai_mooncake_spec,
 )
 from ..ui import detail
 from .retry import run_cleanup_command_with_retry
 
 
-def _clean_mooncake_nvme_store(
+def dra_scratch_jobs(plan, nodes: list[str], owner_uid: str) -> list[dict]:
+    """Clean private native/Mooncake directories after the model pods have gone."""
+    from ..contracts.models import resource_name
+    from ..platforms.rhoai_dra import HOSTNAME, validate_selected_nodes
+    from ..remote_jobs import _remote_image
+
+    release = resource_name(plan.deployment.release_name, "release")
+    runtime = plan.deployment.runtime
+    mooncake = rhoai_mooncake_spec(plan)
+    paths = [
+        mount
+        for mount in runtime.host_paths
+        if not mount.read_only
+        and (
+            mount.cleanup
+            or (
+                mooncake
+                and mooncake.is_standalone
+                and mount.name == mooncake.volume_name
+            )
+        )
+    ]
+    if not paths:
+        return []
+    validate_selected_nodes(plan, nodes)
+    # Each mount exposes only the same release subdirectory used by the model.
+    # Repeating this job, even after an interrupted delete, cannot erase a sibling.
+    container = {
+        "name": "clean",
+        "image": runtime.image or _remote_image(plan),
+        "command": [
+            "sh",
+            "-ec",
+            'for dir in "$@"; do find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; done',
+            "clean",
+        ],
+        "args": [f"/scratch/{path.name}" for path in paths],
+        "volumeMounts": [
+            {
+                "name": path.name,
+                "mountPath": f"/scratch/{path.name}",
+                "subPath": release,
+            }
+            for path in paths
+        ],
+    }
+    jobs = []
+    for node in nodes:
+        # A retry recognizes the job by owner and node, even after losing its first API response.
+        identity = sha256(f"{owner_uid}/{node}".encode()).hexdigest()[:20]
+        pod = {
+            "restartPolicy": "Never",
+            "nodeSelector": {HOSTNAME: node},
+            "serviceAccountName": runtime.service_account_name
+            or plan.resources.target_service_account,
+            "automountServiceAccountToken": False,
+            "containers": [container],
+            "volumes": [
+                {
+                    "name": path.name,
+                    "hostPath": {"path": path.host_path, "type": path.type},
+                }
+                for path in paths
+            ],
+        }
+        if runtime.tolerations:
+            pod["tolerations"] = runtime.tolerations
+        jobs.append(
+            {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": f"bflow-clean-{identity}",
+                    "namespace": plan.deployment.namespace,
+                    "labels": {"benchflow.io/owner-uid": owner_uid},
+                },
+                "spec": {
+                    "backoffLimit": 1,
+                    "activeDeadlineSeconds": 600,
+                    "ttlSecondsAfterFinished": 600,
+                    "template": {"spec": pod},
+                },
+            }
+        )
+    return jobs
+
+
+def _clean_mooncake_store(
     plan: ResolvedRunPlan, *, kubectl_cmd: str, namespace: str
 ) -> None:
-    release_dir = mooncake_nvme_release_directory(plan)
+    release_dir = mooncake_store_release_directory(plan)
     if release_dir is None:
         return
     payload = run_json_command(
@@ -51,15 +140,15 @@ def _clean_mooncake_nvme_store(
                 "-ec",
                 f"rm -rf -- {target}",
             ],
-            description=(f"cleaning rhoai Mooncake NVMe cache through pod {pod_name}"),
+            description=(f"cleaning rhoai Mooncake store cache through pod {pod_name}"),
         )
         if result.returncode != 0:
             detail(
-                "Failed to delete Mooncake NVMe cache from "
+                "Failed to delete Mooncake store cache from "
                 f"{pod_name}: {str(result.stderr or result.stdout or '').strip()}"
             )
             continue
-        detail(f"Deleted Mooncake NVMe cache from {pod_name}")
+        detail(f"Deleted Mooncake store cache from {pod_name}")
 
 
 def _runtime_container_with_host_path(pod: dict, host_path_name: str) -> str:

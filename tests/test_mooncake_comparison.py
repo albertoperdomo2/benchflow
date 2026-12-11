@@ -245,7 +245,7 @@ def test_eviction_watermark_changes_only_master_and_survives_run_plan(
     assert rhoai_mooncake_spec(plan).eviction_high_watermark_ratio is None
     script = original[2]["spec"]["template"]["spec"]["containers"][0]["args"][0]
     default_flag = " --eviction_high_watermark_ratio=0.99"
-    if rhoai_mooncake_spec(plan).is_nvme:
+    if rhoai_mooncake_spec(plan).is_standalone:
         assert default_flag in script
     else:
         assert "--eviction_high_watermark_ratio" not in script
@@ -261,7 +261,7 @@ def test_eviction_watermark_changes_only_master_and_survives_run_plan(
     assert override_flag in script
     script = (
         script.replace(override_flag, default_flag)
-        if rhoai_mooncake_spec(roundtrip).is_nvme
+        if rhoai_mooncake_spec(roundtrip).is_standalone
         else script.replace(override_flag, "")
     )
     rendered[2]["spec"]["template"]["spec"]["containers"][0]["args"][0] = script

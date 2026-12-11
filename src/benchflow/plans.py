@@ -185,6 +185,10 @@ def _validate_profiling_support(
 ) -> None:
     if not profiling_enabled:
         return
+    if backend == "py-spy":
+        if platform != "vllm":
+            raise ValidationError("py-spy supports only vllm raw-vllm deployments")
+        return
     if backend == "nsys" and platform in {"vllm", "llm-d", "rhoai"}:
         return
     if platform != "rhoai":
@@ -830,6 +834,7 @@ def release_measurement_plan(
             resources=source.resources,
         )
     from .profiling.nsys import validate as validate_nsys
+    from .profiling.py_spy import validate as validate_py_spy
 
     plan.mlflow = replace(
         plan.mlflow,
@@ -841,6 +846,7 @@ def release_measurement_plan(
         },
     )
     validate_nsys(plan)
+    validate_py_spy(plan)
     return plan
 
 
@@ -1138,6 +1144,10 @@ def resolve_deployment(
             )
         ),
     )
+    if claim := deployment_profile.spec.options.get("gpu_claim"):
+        from .platforms.rhoai_dra import apply_serving_affinity
+
+        apply_serving_affinity({"affinity": runtime.affinity}, claim)
     inference_sim = is_inference_sim_image(runtime.image)
     if inference_sim:
         _validate_inference_sim_runtime(

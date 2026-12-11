@@ -125,7 +125,7 @@ def report_run_command(
         profile=_metrics_profile(profile, profiles_dir),
         profiles_dir=profiles_dir,
     )
-    for result in (reports.benchmark, reports.tracing):
+    for result in (reports.benchmark, reports.tracing, reports.profiling):
         if result is not None:
             click.echo(result)
     if reports.errors:

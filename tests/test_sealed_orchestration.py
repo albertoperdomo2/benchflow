@@ -1,7 +1,7 @@
 """Reconstruct the runner and Tekton definitions exclusively from archived inputs."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import json
 from pathlib import Path
@@ -215,6 +215,39 @@ def test_matrix_stores_one_template_set_and_children_recover_it(sealed, monkeypa
     altered = replace(sealed, replay=replace(sealed.replay, runner_image="different"))
     with pytest.raises(ValidationError, match="share one sealed runner"):
         service.render_matrix_execution_manifest([sealed, altered])
+
+
+def test_matrix_keeps_each_sealed_childs_deploy_timeout(sealed):
+    fields = asdict(sealed.replay)
+    for derived in ("version", "source_sha256", "digest"):
+        del fields[derived]
+    deploy = next(
+        t
+        for t in fields["pipelines"]["benchflow-e2e"]["tasks"]
+        if t["name"] == "deploy"
+    )
+    deploy["timeout"] = "8h"
+    extended = replace(
+        sealed, replay=sealed.replay.create(plan=sealed.to_dict(), **fields)
+    )
+    children = [sealed, extended, extended]
+    matrix = service.render_matrix_execution_manifest(children)
+    packed = json.loads(
+        matrix["metadata"]["annotations"][matrix_payloads.RUN_PLANS_ANNOTATION]
+    )
+    assert len(packed["pipeline_sets"]) == 1
+    recovered = [
+        load_run_plan_data(p) for p in matrix_payloads.expand_matrix_payload(packed)
+    ]
+    for child, original in zip(recovered, children, strict=True):
+        assert child.replay == original.replay
+        assert (
+            service.render_execution_manifest(child)["spec"]["pipelineSpec"]
+            == original.replay.pipelines["benchflow-e2e"]
+        )
+    packed["pipeline_sets"].clear()
+    with pytest.raises(ValidationError, match="pipeline set"):
+        matrix_payloads.expand_matrix_payload(packed)
 
 
 def test_actual_job_and_cache_mount_use_sealed_runner(sealed, monkeypatch, tmp_path):

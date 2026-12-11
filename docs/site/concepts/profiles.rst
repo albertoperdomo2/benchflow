@@ -176,7 +176,10 @@ before sending load. Registered internal Services still use a target-cluster Job
    bflow benchmark run run-plan.json --bundle ./measurement
    bflow benchmark run ./replay-pack --bundle ./offline-measurement
 
-A saved plan selects its exact runner image digest. The engine can use an
+The published BenchFlow runtime supports Linux AMD64 and ARM64. When sealing
+a runner index that offers both architectures, BenchFlow selects the AMD64
+child digest. To seal a native ARM64 run, specify its Linux ARM64 child
+manifest digest as the runner image. A saved plan selects its exact runner image digest. The engine can use an
 existing image or pull that digest. A replay pack can also load the verified
 archived runner into the engine with ``skopeo`` and serve its input blobs
 locally. Each execution requires a fresh measurement bundle. Endpoint-only

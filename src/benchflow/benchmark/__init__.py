@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..contracts.benchmark import BenchmarkSource
+from ..contracts.benchmark import BenchmarkSource, NativeProcessWindow
 from .common import BenchmarkRunFailed, benchmark_version_from_plan
 
 
@@ -13,6 +13,7 @@ def run_benchmark(
     output_dir: Path,
     on_load_generator_launch=None,
     on_measurement_start=None,
+    native_process: NativeProcessWindow | None = None,
 ) -> None:
     from ..benchmarks.runners import benchmark_runner
 
@@ -20,7 +21,12 @@ def run_benchmark(
 
     with native_inputs(plan) as prepared:
         benchmark_runner(prepared.benchmark.tool).run(
-            prepared, target, output_dir, on_load_generator_launch, on_measurement_start
+            prepared,
+            target,
+            output_dir,
+            on_load_generator_launch,
+            on_measurement_start,
+            **({"native_process": native_process} if native_process else {}),
         )
 
 

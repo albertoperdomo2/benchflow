@@ -24,7 +24,7 @@ from .cluster import (
 from .contracts import ExecutionSummary, ResolvedRunPlan, ValidationError
 from .gpu_resources import deployment_gpus
 from .loaders import load_run_plan_data
-from .contracts.models import sanitize_name
+from .contracts.models import sanitize_name, scoped_resource_name
 from .node_exclusive import (
     NODE_EXCLUSIVE_RELEASE_LABEL,
     release_reservation,
@@ -283,12 +283,6 @@ def ensure_queue_registration(namespace: str, cluster_name: str) -> None:
         )
 
 
-def _workload_name(prefix: str) -> str:
-    base = sanitize_name(prefix, max_length=45)
-    suffix = sanitize_name(str(int(time.time() * 1000)), max_length=12)
-    return f"{base}-{suffix}"
-
-
 def _workload_json(
     *,
     namespace: str,
@@ -304,7 +298,7 @@ def _workload_json(
     requests = (
         {REMOTE_GPU_RESOURCE: str(requested_gpu_count)} if requested_gpu_count else {}
     )
-    name = _workload_name(f"{execution_prefix}-reservation")
+    name = scoped_resource_name(execution_name or execution_prefix, "reservation")
     labels = {
         "app.kubernetes.io/name": "benchflow",
         "benchflow.io/managed-by": "benchflow",
@@ -517,7 +511,7 @@ def _remove_cancelled_submission(namespace: str, workload: dict) -> None:
 
 
 def submission_configmap_name(execution_name: str) -> str:
-    return sanitize_name(f"{execution_name}-submission", max_length=63)
+    return scoped_resource_name(execution_name, "submission")
 
 
 def create_submission_configmap(

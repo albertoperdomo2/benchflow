@@ -527,6 +527,11 @@ WORKLOAD = (
         assets.apply_hostpath_runtime_security,
         "sa/benchflow-hostpath-runtime",
     ),
+    Component(
+        "Python profiler security",
+        assets.apply_py_spy_security,
+        "sa/benchflow-py-spy-runtime",
+    ),
 )
 
 

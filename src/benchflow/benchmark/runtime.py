@@ -2,11 +2,13 @@ import json
 import logging
 import subprocess
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 
 from ..benchmarks.readers import GUIDELLM_READER
+from ..contracts.benchmark import NativeProcessWindow
 from ..ui import configure_logging, emit
 
 # Configure logging level from environment variable
@@ -496,6 +498,7 @@ def run_guidellm_cli(
     benchmark_args: dict[str, Any],
     output_path: str = "benchmark_output.json",
     environment: dict[str, str] | None = None,
+    native_process: NativeProcessWindow | None = None,
 ) -> tuple[str, str]:
     output_path_obj = Path(output_path)
     cmd = build_guidellm_v07_command(
@@ -523,12 +526,22 @@ def run_guidellm_cli(
                 errors="replace",
             )
 
-            for line in process.stdout:
-                emit(line, end="")
-                log_file.write(line)
-                log_file.flush()
-
-            return_code = process.wait()
+            try:
+                with (native_process or nullcontext)():
+                    for line in process.stdout:
+                        emit(line, end="")
+                        log_file.write(line)
+                        log_file.flush()
+                    return_code = process.wait()
+            except BaseException:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                raise
 
             if return_code != 0:
                 logger.error(f"Guidellm command failed with return code {return_code}")
@@ -612,6 +625,7 @@ def _run_and_process_benchmark(
     output_dir: str,
     environment: dict[str, str] | None = None,
     output_name: str = "benchmark_output.json",
+    native_process: NativeProcessWindow | None = None,
 ) -> tuple:
     """Helper to run guidellm and process results."""
     Path(output_dir).mkdir(parents=True, exist_ok=True)
@@ -623,6 +637,7 @@ def _run_and_process_benchmark(
         benchmark_args=benchmark_args,
         output_path=output_json,
         environment=environment,
+        **({"native_process": native_process} if native_process else {}),
     )
 
     benchmarks = GUIDELLM_READER.read(Path(json_path))["benchmarks"]
@@ -732,6 +747,7 @@ def run_guidellm(
     replay: Any = None,
     before_replay_warmup: Any = None,
     on_measurement_start: Any = None,
+    native_process: NativeProcessWindow | None = None,
 ) -> str:
     """Run GuideLLM and preserve the native result and console files."""
     _initialize_replay_output(replay, output_dir)
@@ -787,6 +803,7 @@ def run_guidellm(
                     output_dir=output_dir,
                     environment=environment,
                     output_name=f"benchmark_output_rate_{concurrency}.json",
+                    **({"native_process": native_process} if native_process else {}),
                 )
             except Exception as exc:
                 logger.exception("GuideLLM failed at concurrency %s", load_value)
@@ -811,6 +828,7 @@ def run_guidellm(
     if on_measurement_start is not None:
         on_measurement_start()
     json_path, _, _ = _run_and_process_benchmark(
+        **({"native_process": native_process} if native_process else {}),
         target=target,
         model=model,
         benchmark_args=benchmark_args,

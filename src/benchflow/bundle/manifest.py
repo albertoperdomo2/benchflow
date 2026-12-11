@@ -18,6 +18,7 @@ from ..contracts.endpoint import (
 )
 from ..gpu_resources import deployment_gpus
 from ..json_io import read_object, write_object
+from .profiling import profiling_tags, py_spy_directory
 
 
 EVIDENCE_ROOTS = frozenset(
@@ -276,6 +277,13 @@ def _manifest(root: Path, data: dict) -> BundleManifest:
         or _section(plan, "stages").get("deploy") is True
     ):
         topology["gpu_count"] = _archived_allocation(plan, deployment)
+    capture = py_spy_directory(root, evidence)
+    if capture is not None and "profiling" not in evidence:
+        evidence = {
+            **evidence,
+            "profiling": capture.parent.relative_to(root).as_posix(),
+        }
+    tags = profiling_tags(capture, plan, tags)
     return BundleManifest(
         producer=data["producer"],
         tool=data["tool"],
@@ -377,7 +385,9 @@ def inspect_bundle(
             tool = "forge"
         elif any(root.glob("**/reports/summary_lifecycle_metrics.json")):
             tool = "inference-perf"
-        elif (root / "metrics" / "metrics_summary.json").is_file():
+        elif (root / "metrics" / "metrics_summary.json").is_file() or py_spy_directory(
+            root, evidence
+        ):
             tool = "unknown"
         elif fallback_tool and any(root.iterdir()):
             tool = fallback_tool

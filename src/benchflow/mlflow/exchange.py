@@ -200,9 +200,17 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
             "The MLflow client treats a zero run timestamp as unspecified"
         )
     receipt_path = root / "publish.json"
-    files = publish_files(root, manifest, scratch)
+    state = (
+        _receipt(receipt_path, tracking_uri, experiment, run_start)
+        if receipt_path.exists()
+        else None
+    )
+    files = publish_files(
+        root, manifest, scratch, previous_paths=state["files"] if state else ()
+    )
     hashes = _fingerprints(files)
-    state = _receipt(receipt_path, tracking_uri, experiment, run_start)
+    if state is None:
+        state = _receipt(receipt_path, tracking_uri, experiment, run_start)
     if run_start is not None and run_start != state["start_time"]:
         raise ValidationError(
             "The bundle run start differs from its existing MLflow publication"

@@ -5,6 +5,7 @@ from typing import ClassVar
 
 from .models import (
     ClusterTargetSpec,
+    node_names,
     ExecutionSpec,
     Metadata,
     ModelSpec,
@@ -28,6 +29,7 @@ class ModelCacheRequest:
     execution: ExecutionSpec
     target_cluster: ClusterTargetSpec
     resources: ModelWorkerResources = field(default_factory=ModelWorkerResources)
+    excluded_helper_nodes: list[str] = field(default_factory=list)
     _namespace_explicit: bool = False
     ttl_seconds_after_finished: ClassVar[int] = 3600
 
@@ -35,6 +37,11 @@ class ModelCacheRequest:
         return {
             "api_version": "benchflow.io/v1alpha1",
             "kind": "ModelCacheRequest",
+            **(
+                {"excluded_helper_nodes": self.excluded_helper_nodes}
+                if self.excluded_helper_nodes
+                else {}
+            ),
             "metadata": {"name": self.metadata.name},
             "model": self.model.resolved_name(),
             "storage": {
@@ -71,6 +78,9 @@ class ModelCacheRequest:
                     key: resource_name(value, key)
                     for key, value in raw["resources"].items()
                 }
+            ),
+            excluded_helper_nodes=node_names(
+                raw.get("excluded_helper_nodes", []), "excluded_helper_nodes"
             ),
             _namespace_explicit=True,
         )

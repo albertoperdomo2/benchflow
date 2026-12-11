@@ -19,6 +19,8 @@ and run the workload through Tekton.
 
    guides/cluster
    guides/lifecycle
+   guides/nemotron-multinode
+   guides/python-profiling
    guides/publish
    guides/upgrading
    guides/extending

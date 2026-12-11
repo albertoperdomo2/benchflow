@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
 from ..cluster import require_any_command
 from ..contracts import ResolvedRunPlan
+from ..contracts.benchmark import NativeProcessWindow
 from ..lmcache import lmcache_readback_snapshot, lmcache_spec, verify_lmcache_readback
 from ..profiling import EppPprofSession
+from ..profiling.py_spy import PySpySession, enabled as py_spy_enabled
 from ..profiling.nsys import NsysSession, enabled as nsys_enabled
 from ..serving_diagnostics import ServingDiagnosticsSession, diagnostics_enabled
 
@@ -19,6 +22,7 @@ class Phase(Enum):
     BEFORE_LOAD = "before-load"
     LOAD_LAUNCH = "load-launch"
     MEASUREMENT = "measurement"
+    NATIVE_PROCESS = "native-process"
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,7 @@ class CaptureSession:
     finish: Callable[[str, bool], None]
     prepare: Callable[[], None] | None = None
     tags: dict[str, str] = field(default_factory=dict)
+    process_exit: Callable[[], None] | None = None
 
 
 def nsight(plan: ResolvedRunPlan, output: Path) -> CaptureSession:
@@ -41,6 +46,25 @@ def nsight(plan: ResolvedRunPlan, output: Path) -> CaptureSession:
             "profiling_backend": "nsys",
             "profiling_diagnostic": "true",
             "nsys_duration_seconds": str(plan.execution.profiling.duration_seconds),
+        },
+    )
+
+
+def py_spy(plan: ResolvedRunPlan, output: Path) -> CaptureSession:
+    session = PySpySession(plan, output)
+    spec = plan.execution.profiling
+    return CaptureSession(
+        Phase.NATIVE_PROCESS,
+        session.start,
+        lambda end, _: session.finish(end),
+        prepare=session.prepare,
+        process_exit=session.end,
+        tags={
+            "profiling_backend": "py-spy",
+            "profiling_diagnostic": "true",
+            "py_spy_start_delay_seconds": str(spec.start_delay_seconds),
+            "py_spy_duration_seconds": str(spec.duration_seconds),
+            "py_spy_rate": str(spec.rate),
         },
     )
 
@@ -96,6 +120,7 @@ class CaptureProvider:
 
 CAPTURES = (
     CaptureProvider(nsys_enabled, nsight),
+    CaptureProvider(py_spy_enabled, py_spy),
     CaptureProvider(diagnostics_enabled, serving_diagnostics),
     CaptureProvider(lambda plan: plan.metrics.epp_pprof is not None, epp_pprof),
     CaptureProvider(_readback_enabled, lmcache_readback),
@@ -121,6 +146,24 @@ class Captures:
             for session in self.sessions
             for key, value in session.tags.items()
         }
+
+    def native_process_window(self) -> NativeProcessWindow | None:
+        sessions = [s for s in self.sessions if s.phase is Phase.NATIVE_PROCESS]
+        if not sessions:
+            return None
+
+        @contextmanager
+        def window():
+            try:
+                for session in sessions:
+                    session.start()
+                yield
+            finally:
+                for session in sessions:
+                    if session.process_exit:
+                        session.process_exit()
+
+        return window
 
     def prepare(self) -> None:
         self.start(Phase.BEFORE_LOAD)

@@ -7,6 +7,7 @@ on:
     tags:
       - "*"
     paths:
+      - ".dockerignore"
       - ".github/workflows/build-images.yaml"
       - "build/**"
       - "profiles/**"
@@ -174,12 +175,18 @@ jobs:
   build-images:
     needs: resolve-build
     if: needs.resolve-build.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      issues: write
       packages: write
-      pull-requests: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -188,10 +195,116 @@ jobs:
           ref: ${{ needs.resolve-build.outputs.checkout_ref }}
           fetch-depth: 1
 
-      - name: Install podman
+      - name: Install Podman
         run: |
           sudo apt-get update
           sudo apt-get -y install podman
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GH_TOKEN" | podman login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Resolve base image
+        env:
+          BASE_IMAGE_REPOSITORY: ${{ needs.resolve-build.outputs.base_image_repository }}
+          BASE_IMAGE_TAG: ${{ needs.resolve-build.outputs.base_image_tag }}
+        run: |
+          set -euo pipefail
+          BASE_REPOSITORY="${BASE_IMAGE_REPOSITORY:-ghcr.io/vllm-project/guidellm}"
+          BASE_TAG="${BASE_IMAGE_TAG:-v0.7.3}"
+          VERSION_LABEL="v0.7.3"
+          if [[ -n "${BASE_IMAGE_REPOSITORY}" || -n "${BASE_IMAGE_TAG}" ]]; then
+            VERSION_LABEL="${BASE_REPOSITORY}:${BASE_TAG}"
+          fi
+          {
+            echo "RESOLVED_BASE_IMAGE_REPOSITORY=${BASE_REPOSITORY}"
+            echo "RESOLVED_BASE_IMAGE_TAG=${BASE_TAG}"
+            echo "RESOLVED_GUIDELLM_VERSION_LABEL=${VERSION_LABEL}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build native BenchFlow image
+        env:
+          IMAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          LOCAL_IMAGE="localhost/benchflow:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${IMAGE_ARCH}"
+          podman build \
+            --platform "linux/${IMAGE_ARCH}" \
+            --file build/Containerfile \
+            --build-arg GUIDELLM_IMAGE_REPOSITORY="$RESOLVED_BASE_IMAGE_REPOSITORY" \
+            --build-arg GUIDELLM_IMAGE_TAG="$RESOLVED_BASE_IMAGE_TAG" \
+            --build-arg GUIDELLM_VERSION_LABEL="$RESOLVED_GUIDELLM_VERSION_LABEL" \
+            --tag "$LOCAL_IMAGE" .
+          echo "LOCAL_IMAGE=${LOCAL_IMAGE}" >> "$GITHUB_ENV"
+
+      - name: Check native image without GPUs or network access
+        env:
+          IMAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          podman run --rm --network=none --entrypoint /bin/sh \
+            "$LOCAL_IMAGE" /usr/local/share/benchflow/check-image.sh "$IMAGE_ARCH"
+
+      # These unique CI tags stage checked platform images. User-facing tags
+      # are published only after both native builds and checks succeed.
+      - name: Push checked platform image and export its digest
+        env:
+          IMAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          IMAGE="${REGISTRY}/${IMAGE_REPOSITORY}"
+          STAGING_TAG="build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${IMAGE_ARCH}"
+          podman push --digestfile "${RUNNER_TEMP}/image.digest" \
+            "$LOCAL_IMAGE" "docker://${IMAGE}:${STAGING_TAG}"
+          digest="$(cat "${RUNNER_TEMP}/image.digest")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${digest#sha256:}"
+
+      - name: Upload checked image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-images:
+    needs:
+      - resolve-build
+      - build-images
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      packages: write
+      pull-requests: write
+    steps:
+      - name: Checkout release metadata
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.resolve-build.outputs.checkout_repository }}
+          ref: ${{ needs.resolve-build.outputs.checkout_ref }}
+          fetch-depth: 1
+
+      - name: Install Podman
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install podman
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GH_TOKEN" | podman login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Download checked platform digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: image-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
 
       - name: Set image tags
         id: tags
@@ -239,58 +352,49 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Log in to GitHub Container Registry
-        run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | podman login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
-
-      - name: Build BenchFlow image
+      - name: Publish one multi-platform index per tag
         env:
-          BASE_IMAGE_REPOSITORY: ${{ needs.resolve-build.outputs.base_image_repository }}
-          BASE_IMAGE_TAG: ${{ needs.resolve-build.outputs.base_image_tag }}
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
+          PRIMARY_TAG: ${{ steps.tags.outputs.primary_tag }}
         run: |
           set -euo pipefail
-
-          LOCAL_IMAGE="local/benchflow:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          RESOLVED_BASE_IMAGE_REPOSITORY="${BASE_IMAGE_REPOSITORY:-ghcr.io/vllm-project/guidellm}"
-          RESOLVED_BASE_IMAGE_TAG="${BASE_IMAGE_TAG:-v0.7.3}"
-          RESOLVED_BASE_IMAGE="${RESOLVED_BASE_IMAGE_REPOSITORY}:${RESOLVED_BASE_IMAGE_TAG}"
-          RESOLVED_GUIDELLM_VERSION_LABEL="v0.7.3"
-          if [[ -n "${BASE_IMAGE_REPOSITORY}" || -n "${BASE_IMAGE_TAG}" ]]; then
-            RESOLVED_GUIDELLM_VERSION_LABEL="${RESOLVED_BASE_IMAGE}"
-          fi
-
-          podman build \
-            -f build/Containerfile \
-            --build-arg GUIDELLM_IMAGE_REPOSITORY="${RESOLVED_BASE_IMAGE_REPOSITORY}" \
-            --build-arg GUIDELLM_IMAGE_TAG="${RESOLVED_BASE_IMAGE_TAG}" \
-            --build-arg GUIDELLM_VERSION_LABEL="${RESOLVED_GUIDELLM_VERSION_LABEL}" \
-            -t "${LOCAL_IMAGE}" \
-            .
-
-          echo "LOCAL_IMAGE=${LOCAL_IMAGE}" >> "${GITHUB_ENV}"
-          echo "RESOLVED_BASE_IMAGE=${RESOLVED_BASE_IMAGE}" >> "${GITHUB_ENV}"
-
-      - name: Push BenchFlow images
-        run: |
-          set -euo pipefail
-
+          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}"
+          SOURCES=()
+          for digest_file in "${RUNNER_TEMP}/digests/"*; do
+            digest="$(basename "$digest_file")"
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+            SOURCES+=("docker://${IMAGE}@sha256:${digest}")
+          done
+          [[ "${#SOURCES[@]}" -eq 2 ]] || {
+            echo "Expected checked amd64 and arm64 image digests" >&2
+            exit 1
+          }
+          LOCAL_MANIFEST="localhost/benchflow:multiarch-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          podman manifest create "$LOCAL_MANIFEST" "${SOURCES[@]}"
+          podman manifest inspect "$LOCAL_MANIFEST" \
+            | jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
           while IFS= read -r tag; do
-            [[ -z "${tag}" ]] && continue
-            IMAGE_URL="${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}:${tag}"
-            podman tag "${LOCAL_IMAGE}" "${IMAGE_URL}"
-            podman push "${IMAGE_URL}"
-          done <<< "${{ steps.tags.outputs.tags }}"
+            [[ -z "$tag" ]] && continue
+            # Both platform manifests already exist in this same repository.
+            podman manifest push --all=false "$LOCAL_MANIFEST" "docker://${IMAGE}:${tag}"
+          done <<< "$IMAGE_TAGS"
+          podman manifest inspect "${IMAGE}:${PRIMARY_TAG}" \
+            | jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
 
       - name: Image summary
+        env:
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
         run: |
-          echo "## Built Images" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Base image: \`${RESOLVED_BASE_IMAGE}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          while IFS= read -r tag; do
-            [[ -z "${tag}" ]] && continue
-            echo "- \`${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}:${tag}\`" >> "$GITHUB_STEP_SUMMARY"
-          done <<< "${{ steps.tags.outputs.tags }}"
+          {
+            echo "## Built Images"
+            echo ""
+            echo "Platforms: linux/amd64, linux/arm64 (native runtime checks passed)"
+            echo ""
+            while IFS= read -r tag; do
+              [[ -z "$tag" ]] && continue
+              echo "- \`${{ env.REGISTRY }}/${{ env.IMAGE_REPOSITORY }}:${tag}\`"
+            done <<< "$IMAGE_TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment built PR images
         if: needs.resolve-build.outputs.build_channel == 'pr'
@@ -318,7 +422,7 @@ jobs:
   cleanup-automatic-images:
     needs:
       - resolve-build
-      - build-images
+      - publish-images
     if: needs.resolve-build.outputs.cleanup_pattern != ''
     runs-on: ubuntu-latest
     permissions:

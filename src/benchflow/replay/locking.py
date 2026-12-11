@@ -37,7 +37,7 @@ def seal_plans(
     benchflow_image: str | None = None,
     cache_dir: Path | None = None,
 ) -> list[ResolvedRunPlan]:
-    from ..orchestration.templates import packaged_pipeline_specs
+    from ..orchestration.templates import packaged_pipeline_specs, pipeline_specs_for
     from .inputs import bind_model_storage, lock_inputs
 
     # A tag resolves only once per matrix, even if a registry changes during resolution.
@@ -63,6 +63,10 @@ def seal_plans(
         if plan.replay is not None:
             raise ValidationError("A saved RunPlan already has a replay lock")
         plan = replace(plan, api_version=SEALED_VERSION)
+        if plan.stages.deploy:
+            from ..profiling.py_spy import bind_runner_platform
+
+            plan = bind_runner_platform(plan, runner_platform)
         refs = {runner_ref}
         git, platform = {}, {}
         inputs = lock_inputs(plan, cache_dir=root, origins=origins)
@@ -111,7 +115,7 @@ def seal_plans(
             images=referenced,
             git=git,
             platform=platform,
-            pipelines=templates,
+            pipelines=pipeline_specs_for(plan, templates),
             inputs=inputs,
         )
         plan = replace(plan, replay=lock)
@@ -210,6 +214,13 @@ def validate_locked_plan(plan: ResolvedRunPlan) -> None:
                         f"Unrecorded step image in sealed Pipeline {name}"
                     )
     dep = plan.deployment
+    if plan.stages.deploy:
+        from ..profiling.py_spy import bind_runner_platform
+
+        if bind_runner_platform(plan, lock.runner_platform) != plan:
+            raise ValidationError(
+                "Sealed py-spy deployment is missing the recorded runner architecture"
+            )
     if plan.stages.deploy and any(
         ref and ref not in allowed for ref in [dep.runtime.image, dep.scheduler_image]
     ):

@@ -63,11 +63,33 @@ def packaged_pipeline_specs() -> dict[str, dict]:
     return deepcopy(_packaged_specs(tekton_assets()))
 
 
+def pipeline_specs_for(plan, specs):
+    """Include the DRA availability wait in the recorded deploy task budget."""
+    if not plan.stages.deploy or not plan.deployment.options.get("gpu_claim"):
+        return specs
+    specs = deepcopy(specs)
+    deploy = next(
+        task for task in specs["benchflow-e2e"]["tasks"] if task["name"] == "deploy"
+    )
+    deploy["timeout"] = "8h"
+    return specs
+
+
 def pipeline_binding(
     plan, name: str, requested_image: str | None
 ) -> tuple[dict[str, Any], str | None]:
     replay = getattr(plan, "replay", None)
     if replay is None:
+        if (
+            name == "benchflow-e2e"
+            and plan.stages.deploy
+            and plan.deployment.options.get("gpu_claim")
+        ):
+            return {
+                "pipelineSpec": pipeline_specs_for(plan, packaged_pipeline_specs())[
+                    name
+                ]
+            }, requested_image
         return {"pipelineRef": {"name": name}}, requested_image
     if requested_image and requested_image != replay.runner_image:
         raise ValidationError(

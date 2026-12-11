@@ -276,8 +276,13 @@ def _validate_job_record(plan, job, record):
     kind, evidence = record.get("job_kind"), record.get("evidence")
     if not isinstance(kind, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", kind):
         raise ValidationError(f"Invalid target Job kind for {job!r}")
-    expected = re.escape(remote_job_prefix(plan, kind))
-    if not re.fullmatch(expected + r"(?:[a-f0-9]{4}|[a-f0-9]{12})", job):
+    prefix, _, suffix = job.rpartition("-")
+    if not re.fullmatch(
+        r"(?:[a-f0-9]{4}|[a-f0-9]{12})", suffix
+    ) or prefix + "-" not in (
+        remote_job_prefix(plan, kind),
+        remote_job_prefix(plan, kind, legacy=True),
+    ):
         raise ValidationError(f"Invalid target Job identity {job!r}")
     if not isinstance(evidence, list) or not all(
         isinstance(name, str) and name in (EVIDENCE_ROOTS | {"bundle.json"})

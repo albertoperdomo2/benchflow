@@ -44,9 +44,8 @@ def _copy_execution(namespace: str, run: dict, directory: Path) -> tuple[str, st
         raise ValidationError(
             f"Unsupported results workspace subPath on {name}: {subpath}"
         )
-    selector = (spec.get("taskRunTemplate", {}).get("podTemplate") or {}).get(
-        "nodeSelector"
-    ) or {}
+    pod_template = spec.get("taskRunTemplate", {}).get("podTemplate") or {}
+    selector = pod_template.get("nodeSelector") or {}
     architecture = (
         selector.get("kubernetes.io/arch")
         if selector.get("kubernetes.io/os") == "linux"
@@ -61,6 +60,7 @@ def _copy_execution(namespace: str, run: dict, directory: Path) -> tuple[str, st
         image=pipeline_parameter(run, "BENCHFLOW_IMAGE") or DEFAULT_REMOTE_IMAGE,
         experiment=experiment,
         runner_platform=f"linux/{architecture}" if architecture else "",
+        affinity=pod_template.get("affinity"),
         owner_reference=(
             {
                 "apiVersion": run.get("apiVersion", "tekton.dev/v1"),

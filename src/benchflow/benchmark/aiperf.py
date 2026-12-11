@@ -4,6 +4,7 @@ import os
 import shlex
 import subprocess
 import tempfile
+from contextlib import nullcontext
 import signal
 from pathlib import Path
 from typing import Any, Callable
@@ -13,7 +14,12 @@ import requests
 
 from ..benchmarks.readers import AIPERF_READER
 from ..cluster import CommandError, require_command
-from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark, benchmark_endpoint
+from ..contracts.benchmark import (
+    BenchmarkSource,
+    EndpointBenchmark,
+    NativeProcessWindow,
+    benchmark_endpoint,
+)
 from ..contracts.models import AiperfBenchmarkSpec, ValidationError
 from ..ui import detail, step
 from .common import (
@@ -113,7 +119,11 @@ def _artifact_dir(output_dir: Path) -> Path:
 
 
 def _run_subprocess(
-    argv: list[str], *, env: dict[str, str], timeout: int | None = None
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    timeout: int | None = None,
+    native_process: NativeProcessWindow | None = None,
 ) -> None:
     # Public dataset loaders currently cache downloads beneath a relative
     # .cache directory. Remote benchmark containers do not have a writable
@@ -121,7 +131,7 @@ def _run_subprocess(
     # Keep it separate from the artifact directory to avoid uploading cached
     # dataset contents to MLflow.
     with tempfile.TemporaryDirectory(prefix="benchflow-aiperf-work-") as work_dir:
-        if timeout is None:
+        if timeout is None and native_process is None:
             return_code = subprocess.run(
                 argv,
                 env=env,
@@ -140,8 +150,9 @@ def _run_subprocess(
                 start_new_session=True,
             ) as process:
                 try:
-                    return_code = process.wait(timeout=timeout)
-                except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+                    with (native_process or nullcontext)():
+                        return_code = process.wait(timeout=timeout)
+                except BaseException as exc:
                     try:
                         os.killpg(process.pid, signal.SIGTERM)
                         process.wait(timeout=10)
@@ -153,7 +164,7 @@ def _run_subprocess(
                         except ProcessLookupError:
                             pass
                         process.wait()
-                    if isinstance(exc, KeyboardInterrupt):
+                    if not isinstance(exc, subprocess.TimeoutExpired):
                         raise
                     raise CommandError(
                         f"{argv[0]} exceeded max_seconds={timeout}"
@@ -237,6 +248,7 @@ def run_benchmark(
     output_dir: Path,
     on_load_generator_launch: Callable[[], None] | None = None,
     on_measurement_start: Callable[[], None] | None = None,
+    native_process: NativeProcessWindow | None = None,
 ) -> None:
     tool = plan.benchmark.tool
     label = "AgentX" if tool == "agentx" else "AIPerf"
@@ -286,6 +298,7 @@ def run_benchmark(
     _run_subprocess(
         command,
         env=benchmark_env,
+        **({"native_process": native_process} if native_process else {}),
         **({"timeout": aiperf.max_seconds} if tool == "agentx" else {}),
     )
     paths = AIPERF_READER.files(artifact_dir)

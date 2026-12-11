@@ -226,6 +226,9 @@ def _create_remote_job(
         from .replay.runner_image import runner_node_selector
 
         pod_spec["nodeSelector"] = runner_node_selector(lock.runner_platform)
+    from .platforms.rhoai_dra import exclude_helper_nodes, helper_exclusions
+
+    exclude_helper_nodes(pod_spec, helper_exclusions(plan))
     manifest = {
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -265,12 +268,18 @@ def _create_remote_job(
     detail(f"Created remote {job_kind} job {job_name}")
 
 
-def remote_job_prefix(plan: DeploymentSource | ModelCacheRequest, job_kind: str) -> str:
-    safe_kind = sanitize_name(job_kind, max_length=20)
+def remote_job_prefix(
+    plan: DeploymentSource | ModelCacheRequest, job_kind: str, *, legacy: bool = False
+) -> str:
+    def component(value: str, limit: int) -> str:
+        # Older target Job journals kept hyphens at the truncation boundary.
+        if legacy:
+            return sanitize_name(value, max_length=len(value))[:limit]
+        return sanitize_name(value, max_length=limit)
+
+    safe_kind = component(job_kind, 20)
     # Leave twelve hex digits for identity and keep the Job-name label <= 63.
-    safe_name = sanitize_name(
-        plan.metadata.name, max_length=min(20, 39 - len(safe_kind))
-    )
+    safe_name = component(plan.metadata.name, min(20, 39 - len(safe_kind)))
     return f"benchflow-{safe_kind}-{safe_name}-"
 
 
@@ -487,6 +496,7 @@ class ResultsVolume:
     kubeconfig: str = ""
     owner_reference: dict | None = None
     runner_platform: str = ""
+    affinity: dict | None = None
 
 
 def _create_reader_pod(
@@ -542,6 +552,8 @@ def _create_reader_pod(
             ],
         },
     }
+    if volume.affinity:
+        manifest["spec"]["affinity"] = volume.affinity
     if volume.owner_reference:
         manifest["metadata"]["ownerReferences"] = [volume.owner_reference]
     with use_kubeconfig(volume.kubeconfig):
@@ -853,6 +865,10 @@ def copy_remote_results_directory(
     before_cleanup: Callable[[], None] | None = None,
     allow_missing: bool = False,
 ) -> None:
+    from .platforms.rhoai_dra import exclude_helper_nodes, helper_exclusions
+
+    placement = {}
+    exclude_helper_nodes(placement, helper_exclusions(plan))
     volume = ResultsVolume(
         workload_namespace(plan),
         plan.resources.target_results_pvc,
@@ -860,6 +876,7 @@ def copy_remote_results_directory(
         _remote_image(plan),
         plan.metadata.name,
         plan.target_cluster.kubeconfig,
+        affinity=placement.get("affinity"),
         runner_platform=plan.replay.runner_platform
         if getattr(plan, "replay", None)
         else "",

@@ -8,6 +8,11 @@ from ..cluster import CommandError, require_any_command, run_json_command
 from ..contracts import ValidationError
 from ..contracts.replay import SHA256, fingerprint
 from ..kube import target_plan
+from ..platforms.rhoai_dra import (
+    gpu_claim,
+    claim_template_manifest,
+    validate_claim_template,
+)
 from ..setup.rhoai import RHOAI_APPLICATIONS_NAMESPACE
 from .images import image_fields
 
@@ -205,7 +210,15 @@ def _snapshot(plan):
         raise ValidationError(
             "The installed RHOAI scheduler requires a literal ConfigMap name and key"
         )
+    claim = {}
+    if gpu_claim(plan):
+        manifest = claim_template_manifest(plan, require_any_command("oc", "kubectl"))
+        claim["gpu_claim_template"] = {
+            "manifest": manifest,
+            "sha256": fingerprint(manifest),
+        }
     return {
+        **claim,
         "base_refs": names,
         "presets": presets,
         "containers": containers,
@@ -279,15 +292,27 @@ def validate_rhoai(plan, state):
                 "A plain RHOAI InferenceService does not use LLMInferenceService presets"
             )
         return
-    if not isinstance(state, dict) or set(state) != {
+    fields = {
         "base_refs",
         "presets",
         "containers",
         "images",
         "scheduler_config",
         "system_config",
-    }:
+    }
+    if gpu_claim(plan):
+        fields.add("gpu_claim_template")
+    if not isinstance(state, dict) or set(state) != fields:
         raise ValidationError("Missing or invalid sealed RHOAI presets")
+    if gpu_claim(plan):
+        claim = state["gpu_claim_template"]
+        if (
+            not isinstance(claim, dict)
+            or set(claim) != {"manifest", "sha256"}
+            or fingerprint(claim["manifest"]) != claim["sha256"]
+        ):
+            raise ValidationError("Invalid sealed RHOAI GPU claim template digest")
+        validate_claim_template(plan, claim["manifest"])
     if (
         not isinstance(state["base_refs"], list)
         or len(state["base_refs"]) not in {len(_ROLES), len(_ROLES) + 1}
@@ -357,7 +382,7 @@ def verify_rhoai(plan):
             observed = _snapshot(scoped)
         if any(state[key] != value for key, value in observed.items()):
             raise ValidationError(
-                "The installed RHOAI serving presets differ from this sealed RunPlan. Restore the recorded templates on the target or seal a new plan."
+                "The installed RHOAI serving presets differ from this sealed RunPlan, including any GPU claim template. Restore the recorded templates on the target or seal a new plan."
             )
 
 

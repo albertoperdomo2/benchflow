@@ -15,7 +15,7 @@ from ..cluster import (
     run_json_command,
 )
 from ..contracts import ValidationError
-from ..contracts.models import sanitize_name
+from ..contracts.models import sanitize_name, scoped_resource_name
 from .templates import recorded_pipeline_name
 
 RUN_PLANS_PARAM = "RUN_PLANS"
@@ -45,6 +45,7 @@ def matrix_payload_json(plans: list[dict]) -> str:
         from ..contracts.replay import fingerprint
 
         pipelines = plans[0]["replay"]["pipelines"]
+        variants = {}
         sources = {}
         children = []
         for plan in plans:
@@ -53,6 +54,11 @@ def matrix_payload_json(plans: list[dict]) -> str:
                 for key, value in plan["replay"].items()
                 if key != "pipelines"
             }
+            child_pipelines = plan["replay"]["pipelines"]
+            if child_pipelines != pipelines:
+                key = fingerprint(child_pipelines)
+                variants.setdefault(key, child_pipelines)
+                lock["pipeline_set"] = key
             inputs = lock["inputs"]
             refs = {}
             for role, source in inputs["sources"].items():
@@ -66,6 +72,7 @@ def matrix_payload_json(plans: list[dict]) -> str:
             "pipelines": pipelines,
             "sources": sources,
             "plans": children,
+            **({"pipeline_sets": variants} if variants else {}),
         }
     return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
@@ -88,9 +95,19 @@ def expand_matrix_payload(data) -> list[dict]:
         sources = data.get("sources")
         if "sources" in data and not isinstance(sources, dict):
             raise ValidationError("Invalid shared matrix source inventories")
+        variants = data.get("pipeline_sets", {})
+        if not isinstance(variants, dict):
+            raise ValidationError("Invalid shared matrix pipeline sets")
         children = []
         for plan in plans:
             lock = {**plan["replay"], "pipelines": pipelines}
+            if "pipeline_set" in lock:
+                key = lock.pop("pipeline_set")
+                if not isinstance(key, str) or not isinstance(variants.get(key), dict):
+                    raise ValidationError(
+                        "Missing or invalid shared matrix pipeline set"
+                    )
+                lock["pipelines"] = variants[key]
             if sources is not None:
                 try:
                     inputs = lock["inputs"]
@@ -112,12 +129,13 @@ def expand_matrix_payload(data) -> list[dict]:
 
 
 def matrix_run_plans_configmap_name(execution_name: str) -> str:
-    return sanitize_name(f"{execution_name}-run-plans", max_length=63)
+    return scoped_resource_name(execution_name, "run-plans")
 
 
 def matrix_results_configmap_name(execution_name: str) -> str:
     digest = hashlib.sha1(execution_name.encode("utf-8")).hexdigest()[:8]
-    prefix = sanitize_name(execution_name, max_length=45)
+    # Keep the original grouping key so a restarted supervisor can find its results.
+    prefix = sanitize_name(execution_name, max_length=63)[:45]
     return sanitize_name(f"{prefix}-results-{digest}", max_length=63)
 
 

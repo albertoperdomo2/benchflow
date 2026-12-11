@@ -99,13 +99,20 @@ def _pod_host_aliases(host_aliases: dict[str, str]) -> list[dict[str, Any]]:
     ]
 
 
-def _task_run_template(plan):
+def _task_run_template(plan, *, children=()):
     template = {"serviceAccountName": plan.service_account}
     pod = {}
     if aliases := _pod_host_aliases(plan.target_cluster.host_aliases):
         pod["hostAliases"] = aliases
     if getattr(plan, "replay", None):
         pod["nodeSelector"] = runner_node_selector(plan.replay.runner_platform)
+    if not (plan.target_cluster.kubeconfig_secret or plan.target_cluster.kubeconfig):
+        from ..platforms.rhoai_dra import exclude_helper_nodes, helper_exclusions
+
+        excluded = sorted(
+            {node for child in children or [plan] for node in helper_exclusions(child)}
+        )
+        exclude_helper_nodes(pod, excluded)
     if pod:
         template["podTemplate"] = pod
     return template
@@ -322,14 +329,15 @@ def render_matrix_pipelinerun(
             and (
                 lock.runner_image != first_lock.runner_image
                 or lock.runner_platform != first_lock.runner_platform
-                or lock.pipelines != first_lock.pipelines
+                or lock.pipelines.get(pipeline_name)
+                != first_lock.pipelines[pipeline_name]
             )
         ):
             raise ValidationError(
-                "Matrix children must share one sealed runner image and Tekton template set"
+                "Matrix children must share one sealed runner image, platform and supervisor Pipeline"
             )
-    if first_lock:
-        pipeline_binding(first_plan, child_pipeline_name, benchflow_image)
+        if lock:
+            pipeline_binding(plan, child_pipeline_name, benchflow_image)
     annotations = {
         RUN_PLANS_ANNOTATION: matrix_payload_json(
             [_worker_plan(plan) for plan in plans]
@@ -364,7 +372,7 @@ def render_matrix_pipelinerun(
         },
         "spec": {
             **binding,
-            "taskRunTemplate": _task_run_template(first_plan),
+            "taskRunTemplate": _task_run_template(first_plan, children=plans),
             "ttlSecondsAfterFinished": next(iter(ttl_values)),
             "timeouts": _execution_timeouts(_matrix_timeout(plans)),
             "params": [

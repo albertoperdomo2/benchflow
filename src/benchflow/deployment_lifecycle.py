@@ -626,6 +626,11 @@ def _apply_deployment(plan, *, reference: Path, execution_name: str):
             setup_platform(scoped, context=ExecutionContext(execution_name=ref.scope))
         platform = platform_for(scoped)
         platform.prepare_apply(scoped)
+        from .platforms.rhoai_dra import bind_gpu_nodes, gpu_claim, wait_for_gpu_nodes
+
+        if gpu_claim(scoped) and not ref.dra_nodes:
+            ref.dra_nodes = wait_for_gpu_nodes(scoped)
+            control.run(_save, owner, ref, reference)
         manifest_path = output / "deployment.yaml"
         if ref.manifest_digest and manifest_path.is_file():
             docs = _read_manifests(manifest_path, ref.manifest_digest)
@@ -640,6 +645,9 @@ def _apply_deployment(plan, *, reference: Path, execution_name: str):
             manifest_path.write_text(yaml.safe_dump_all(docs, sort_keys=False))
         else:
             docs = platform.render(_placement_plan(scoped, ref), output)
+        if ref.dra_nodes:
+            bind_gpu_nodes(docs, scoped, ref.dra_nodes)
+            manifest_path.write_text(yaml.safe_dump_all(docs, sort_keys=False))
         digest = _digest(docs)
         if ref.manifest_digest and ref.manifest_digest != digest:
             raise ValidationError(
@@ -694,11 +702,14 @@ def _delete_owned(owner, ref, path=None, *, as_runner=False):
     plan = _owner_plan(owner, ref)
     ref.phase = "Deleting"
     _save(owner, ref, path)
+    control = copy_context()
     with (
         target_plan(plan, as_runner=as_runner) as scoped,
         _deployment_lock(scoped, owner),
     ):
         owned = []
+        token = owner["metadata"]["uid"]
+        replacement_model = False
         for entry in ref.resources:
             obj = _get(entry["kind"], entry["name"], entry["namespace"])
             if not obj:
@@ -709,6 +720,24 @@ def _delete_owned(owner, ref, path=None, *, as_runner=False):
                 and entry.get("uid", meta["uid"]) == meta["uid"]
             ):
                 owned.append(entry)
+            elif entry["kind"] == "LLMInferenceService":
+                replacement_model = True
+        jobs = []
+        if ref.dra_nodes and (
+            ref.dra_cleanup_pending
+            or any(entry["kind"] == "LLMInferenceService" for entry in owned)
+        ):
+            from .cleanup.rhoai import dra_scratch_jobs
+
+            if replacement_model:
+                raise ValidationError(
+                    f"A different model now owns {ref.release}. Inspect its scratch directories before retrying cleanup."
+                )
+            jobs = dra_scratch_jobs(scoped, ref.dra_nodes, token)
+            if jobs and not ref.dra_cleanup_pending:
+                # Persist cleanup before deleting the service. A retry no longer needs a running pod.
+                ref.dra_cleanup_pending = True
+                control.run(_save, owner, ref, path)
         if any(
             e["kind"]
             in {"InferenceService", "LLMInferenceService", "StatefulSet", "Deployment"}
@@ -730,6 +759,32 @@ def _delete_owned(owner, ref, path=None, *, as_runner=False):
                 "--wait=true",
                 "--timeout=10m",
                 "--cascade=foreground",
+            )
+        for job in jobs:
+            meta = _create_or_get(job)["metadata"]
+            if meta.get("labels", {}).get(OBJECT) != token:
+                raise ValidationError(
+                    f"Scratch cleanup job {meta['name']} belongs to another deployment"
+                )
+            _api(
+                "wait",
+                f"job/{meta['name']}",
+                "-n",
+                meta["namespace"],
+                "--for=condition=complete",
+                "--timeout=11m",
+            )
+            _api(
+                "delete",
+                "job",
+                "-n",
+                meta["namespace"],
+                "-l",
+                f"{OBJECT}={token}",
+                "--field-selector",
+                f"metadata.name={meta['name']}",
+                "--ignore-not-found",
+                "--wait=true",
             )
         # LMCache is keyed by this release. A failed cleanup holds its quota until retry.
         cleanup_lmcache(scoped)
@@ -756,6 +811,7 @@ def _delete_owned(owner, ref, path=None, *, as_runner=False):
             "--wait=false",
         )
     ref.phase = "Deleted"
+    ref.dra_cleanup_pending = False
     owner["metadata"]["finalizers"] = [
         f for f in owner["metadata"].get("finalizers", []) if f != OWNER_FINALIZER
     ]

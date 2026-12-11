@@ -262,13 +262,17 @@ def _rhoai_precise_prefix_cache_routing(plan: DeploymentSource) -> bool:
 
 
 def _rhoai_runtime_env(plan: DeploymentSource) -> list[dict[str, Any]]:
-    env = {key: value for key, value in plan.deployment.runtime.env.items()}
-    env.update(
-        {entry["name"]: entry["value"] for entry in rhoai_mooncake_model_env(plan)}
-    )
+    env = dict(plan.deployment.runtime.env)
     if tracing_enabled(plan):
         env.update(tracing_environment(plan, "vllm-modelserver"))
-    return [{"name": key, "value": value} for key, value in sorted(env.items())]
+    mooncake_env = rhoai_mooncake_model_env(plan)
+    for entry in mooncake_env:
+        env.pop(entry["name"], None)
+    # Kubernetes expands the store endpoint from the earlier downward-API entry.
+    return [
+        *({"name": key, "value": value} for key, value in sorted(env.items())),
+        *mooncake_env,
+    ]
 
 
 def _rhoai_basic_model_path(plan: DeploymentSource) -> str:
@@ -598,9 +602,13 @@ def render_rhoai_manifest(plan: DeploymentSource) -> dict[str, Any]:
     )
     if getattr(plan, "replay", None):
         from ..replay.rhoai import apply_rhoai_defaults
+
         apply_rhoai_defaults(plan, manifest)
     pod_spec = manifest["spec"]["template"]
     patch_runtime_pod(pod_spec["containers"][0], pod_spec, plan)
+    from ..platforms.rhoai_dra import apply_gpu_claim
+
+    apply_gpu_claim(plan, manifest)
     return manifest
 
 

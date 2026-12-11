@@ -40,6 +40,10 @@ GPU allocation require evidence from the server that handled the requests.
        points to its separate history file.
    * - ``logs/``, ``manifests/``, ``traces/``
      - Collected deployment evidence.
+   * - ``benchmark/profiling/py-spy/``
+     - Per-pod native Python stacks, sample-weight summaries and function CSVs.
+       MLflow exposes these files at ``profiling/py-spy/``. The bundle manifest
+       records the local profiling directory when it differs.
    * - ``collection/``
      - Source identity, window, status and any error for independent evidence collection.
    * - ``reports/``

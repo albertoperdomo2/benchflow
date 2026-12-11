@@ -366,3 +366,12 @@ def apply_hostpath_runtime_security(ctx: BootstrapContext) -> None:
         description="applying managed hostPath runtime security",
         variables=ctx._base_asset_variables(),
     )
+
+
+def apply_py_spy_security(ctx: BootstrapContext) -> None:
+    ctx._apply_asset_documents(
+        "rbac/py-spy-runtime.yaml",
+        namespace=None,
+        description="applying py-spy serving account and SCC",
+        variables=ctx._base_asset_variables(),
+    )

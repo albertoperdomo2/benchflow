@@ -27,6 +27,14 @@ The deployment reference identifies the release, namespace and ownership
 needed for cleanup. If a model is retained for reuse, inspect its reservation
 before scheduling more GPU work.
 
+By default, a matrix of raw vLLM, llm-d or RHOAI deployments queues its
+children in parallel. Each child creates its own serving release and goes
+through Kueue admission. Within a matrix that benchmarks existing endpoints,
+BenchFlow runs one measurement at a time against each shared endpoint.
+Different endpoints can run concurrently. A service URL and its ``/v1``
+form identify the same endpoint. Set ``spec.execution.mode: sequential`` to
+run every child in experiment order.
+
 For a sealed llm-d deployment, platform setup and deploy read
 ``.benchflow-replay/`` from the execution namespace's results claim. Model
 download and benchmarking read that directory from the workload namespace's

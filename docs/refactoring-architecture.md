@@ -502,7 +502,11 @@ An operator can check an inference URL on a laptop, run a benchmark with the ser
 
 Operators can retrieve a child bundle or a matrix by execution name directly from the results claim during a tracking outage. Reruns take their image and registered target from the recorded execution. Recovery and diagnostic collection share a bounded part of the finalizer window so deployment cleanup can proceed after a target timeout. [Results guide](site/guides/publish.rst)
 
-The clean-checkout compatibility suite covers 120 experiments. With the default inputs, 117 resolve to 767 child or single PipelineRuns and 85 matrix supervisors. Three LMCache examples require a supplied runtime image. The suite also exercises two local experimental inputs when present. [Compatibility snapshot](../tests/fixtures/pipelinerun-compatibility.json)
+The clean-checkout compatibility suite covers 123 experiments. With the default inputs, 120 resolve to 782 child or single PipelineRuns and 87 matrix supervisors. Three LMCache examples require a supplied runtime image. The suite also exercises two local experimental inputs when present. [Compatibility snapshot](../tests/fixtures/pipelinerun-compatibility.json)
+
+The two Nemotron multi-node matrices cover native filesystem and Mooncake offload across 14 children. Raw vLLM matrices can queue independent releases together. Repeated measurements against the same external endpoint wait for each other. Each submitted child retains its own Kueue reservation. [Nemotron setup and storage guide](site/guides/nemotron-multinode.rst) · [Execution and ownership](site/concepts/execution.rst)
+
+Managed raw vLLM supports delayed Python stack sampling with py-spy. A diagnostic bundle retains the capture for local reporting and MLflow publication. The runner workflow builds and checks separate native Linux images for AMD64 and ARM64 before publishing their image index. [Python profiling guide](site/guides/python-profiling.rst) · [Runner workflow](../.github/workflows/build-images.yaml)
 
 A separate cross-check loaded all 64 tracked Experiment files from original `main` at `aa54b85`. All 59 that resolved there still resolve using the packaged and study catalogs. Two previously invalid examples now resolve. The three LMCache examples still need an operator-supplied image. Of 453 child RunPlans serialized by the original implementation, 431 load directly and 22 pinned to pre-v0.9.0 llm-d fail validation with their obsolete ref.
 

@@ -28,6 +28,7 @@ FLAGS = {
         "eviction_ratio",
     },
     "mooncake_client": {
+        "host",
         "port",
         "master_server_address",
         "metadata_server",

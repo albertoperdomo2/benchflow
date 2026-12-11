@@ -39,6 +39,7 @@ class DeploymentRequest:
         data = asdict(self)
         data["deployment"].pop("_namespace_explicit")
         data["execution"].pop("_namespace_explicit")
+        data["execution"]["profiling"] = self.execution.profiling.to_dict()
         return {
             "api_version": "benchflow.io/v1alpha1",
             "kind": "DeploymentRequest",
@@ -72,6 +73,8 @@ class DeploymentRef:
     phase: str = "Requested"
     resources: list[dict] = field(default_factory=list)
     node_leases: list[dict] = field(default_factory=list)
+    dra_nodes: list[str] = field(default_factory=list)
+    dra_cleanup_pending: bool = False
     manifest_digest: str = ""
     schema_version: int = 1
     # On a direct unmanaged target the owner is stored there, too. The file is
@@ -79,4 +82,9 @@ class DeploymentRef:
     owner_kubeconfig: str = ""
 
     def to_dict(self):
-        return asdict(self)
+        document = asdict(self)
+        if not self.dra_nodes:
+            document.pop("dra_nodes")
+        if not self.dra_cleanup_pending:
+            document.pop("dra_cleanup_pending")
+        return document

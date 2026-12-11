@@ -18,6 +18,7 @@ from ..benchmarks.metrics import (
     metric_history_path,
     read_metric_history,
 )
+from ..bundle.profiling import require_performance_run
 from ..bundle import BundleManifest, load_bundle
 from ..benchmarks.readers import AIPERF_READER, GUIDELLM_READER
 from ..benchmarks.readers.guidellm import _get_nested
@@ -140,6 +141,8 @@ def _comparison_runs(bundles: tuple[Path, ...]) -> list[ComparisonRun]:
     if len(set(roots)) != len(roots):
         raise ValidationError("Choose distinct bundle directories to compare")
     manifests = [load_bundle(root) for root in roots]
+    for root, manifest in zip(roots, manifests, strict=True):
+        require_performance_run(root, manifest)
     names = [m.version_label or root.name for root, m in zip(roots, manifests)]
     counts = Counter(names)
     labels = set()

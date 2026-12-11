@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ..contracts.deployment import DeploymentRequest, ServingInstrumentation
 from ..contracts.model_cache import ModelCacheRequest
+from ..contracts.models import node_names
 from ..contracts.models import (
     Metadata,
     ModelSpec,
@@ -44,6 +45,8 @@ def request_for_model_cache(
     execution, target = profile_target(namespace, cluster, target_kubeconfig)
     spec = named_document(name, "deployment", profiles_dir).data["spec"]
     workload = spec.get("namespace")
+    claim = (spec.get("options") or {}).get("gpu_claim") or {}
+    excluded = claim.get("exclude_helpers_from", []) if isinstance(claim, dict) else []
     return configure_profile_target(
         ModelCacheRequest(
             metadata=Metadata(name=_operation_name(model, name)),
@@ -51,6 +54,9 @@ def request_for_model_cache(
             storage=ModelStorageSpec.from_dict(spec.get("model_storage")),
             namespace=resource_name(workload or execution.namespace, "namespace"),
             _namespace_explicit=bool(workload),
+            excluded_helper_nodes=node_names(
+                excluded, "gpu_claim.exclude_helpers_from"
+            ),
             execution=execution,
             target_cluster=target,
         )

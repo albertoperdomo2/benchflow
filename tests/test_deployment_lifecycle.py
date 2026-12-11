@@ -1726,3 +1726,131 @@ def test_reference_benchmark_without_a_collector_has_an_explicit_empty_url(
     del raw["profiles"]["metrics"]
     with pytest.raises(ValidationError, match="profiles.metrics"):
         load_run_plan_data(raw)
+
+
+@pytest.fixture
+def dra_target(monkeypatch):
+    from benchflow import rhoai_gateway as gateway
+    from benchflow.platforms import RhoaiPlatform, rhoai_dra
+
+    seen = []
+
+    def select(plan):
+        seen.append((plan.deployment.namespace, plan.deployment.release_name))
+        return [plan.deployment.options["gpu_claim"]["nodes"][-1]]
+
+    monkeypatch.setattr(rhoai_dra, "wait_for_gpu_nodes", select)
+    monkeypatch.setattr(
+        gateway,
+        "load_rhoai_gateway_configuration",
+        lambda _: gateway.RhoaiGatewayConfiguration(
+            "openshift-ingress", "test", {}, {"hostname": "test.example.net"}
+        ),
+    )
+    monkeypatch.setattr(RhoaiPlatform, "after_create", lambda *args: None)
+    monkeypatch.setattr(
+        "benchflow.deploy.rhoai._require_rhoai_inference_pool_api", lambda _: None
+    )
+    monkeypatch.setattr(
+        "benchflow.cleanup.rhoai.run_json_command", lambda argv: {"items": []}
+    )
+    return seen
+
+
+def test_dra_preview_apply_retry_and_owned_cleanup(cluster, tmp_path, dra_target):
+    import yaml
+    from benchflow.config.deployment import request_for_deployment
+
+    source = request_for_deployment(
+        "rhoai-mooncake-cephfs-nemotron253-multinode",
+        model="nvidia/model",
+        namespace="benchflow",
+    )
+    source.deployment.runtime.replicas = 1
+    claim = source.deployment.options["gpu_claim"]
+    selected = claim["nodes"][1]
+    seen = dra_target
+    bundle = tmp_path / "retained"
+    preview = life.render_deployment(source, bundle)
+    serving = next(
+        obj
+        for obj in yaml.safe_load_all(preview.read_text())
+        if obj["kind"] == "LLMInferenceService"
+    )
+    assert "benchflow.io/selected-gpu-nodes" not in serving["metadata"].get(
+        "annotations", {}
+    )
+    assert not seen
+    reference = bundle / "deployment-ref.json"
+    cluster.fail_kind = "LLMInferenceService"
+    with pytest.raises(life.CommandError, match="simulated"):
+        life.apply_deployment(source, reference=reference)
+    ref = json.loads(reference.read_text())
+    assert ref["dra_nodes"] == [selected]
+    assert seen == [(source.deployment.namespace, ref["release"])]
+    pvc = next(r for r in ref["resources"] if r["kind"] == "PersistentVolumeClaim")
+    assert pvc["name"] != source.deployment.runtime.pvc_mounts[0].claim_name
+    # Recover the exact admitted placement and owned PVC after losing local rendered bytes.
+    (bundle / "rendered-manifests/deployment.yaml").unlink()
+    cluster.fail_kind = ""
+    second = life.apply_deployment(source, reference=reference)
+    assert second.dra_nodes == [selected] and len(seen) == 1
+    actual = cluster.object("llminferenceservice", second.release)
+    assert (
+        actual["metadata"]["annotations"]["benchflow.io/selected-gpu-nodes"] == selected
+    )
+    assert (
+        cluster.object("persistentvolumeclaim", pvc["name"])["metadata"]["uid"]
+        == pvc["uid"]
+    )
+    recovered = life.plan_for_reference(reference)
+    assert recovered.deployment.options["gpu_claim"] == claim
+    life.delete_deployment(reference)
+    assert cluster.object("persistentvolumeclaim", pvc["name"]) is None
+
+
+def test_dra_scratch_cleanup_resumes_after_serving_pods_are_gone(
+    cluster, tmp_path, dra_target, monkeypatch
+):
+    from benchflow.config.deployment import request_for_deployment
+
+    source = request_for_deployment(
+        "rhoai-native-nvme-nemotron253-multinode",
+        model="nvidia/model",
+        namespace="tenant-models",
+    )
+    reference = tmp_path / "retained/deployment-ref.json"
+    ref = life.apply_deployment(source, reference=reference)
+    waits = []
+
+    def api(*args, **kwargs):
+        if args[0] == "wait":
+            assert args[1].startswith("job/bflow-clean-")
+            job = cluster.object("job", args[1].split("/")[1], ref.deployment_namespace)
+            waits.append(job["metadata"]["uid"])
+            pod = job["spec"]["template"]["spec"]
+            assert pod["nodeSelector"] == {"kubernetes.io/hostname": ref.dra_nodes[0]}
+            assert (
+                pod["serviceAccountName"]
+                == source.deployment.runtime.service_account_name
+            )
+            assert pod["containers"][0]["image"] == source.deployment.runtime.image
+            assert pod["containers"][0]["volumeMounts"][0]["subPath"] == ref.release
+            assert (
+                cluster.object(
+                    "llminferenceservice", ref.release, ref.deployment_namespace
+                )
+                is None
+            )
+            if len(waits) == 1:
+                raise life.CommandError("lost connection while cleaning")
+            return CompletedProcess(args, 0, "", "")
+        return cluster.api(*args, **kwargs)
+
+    monkeypatch.setattr(life, "_api", api)
+    with pytest.raises(life.CommandError, match="lost connection"):
+        life.delete_deployment(reference)
+    assert json.loads(reference.read_text())["dra_cleanup_pending"]
+    life.delete_deployment(reference)
+    assert len(waits) == 2 and waits[1] == waits[0]
+    assert json.loads(reference.read_text())["phase"] == "Deleted"

@@ -63,11 +63,15 @@ def platform_options(platform, values):
 def validate_features(plan):
     """Validate feature semantics on both profile resolution and saved RunPlan input."""
     from ..cluster import CommandError
+    from ..profiling.py_spy import validate as validate_py_spy
     from ..rhoai_mooncake import rhoai_mooncake_spec
     from ..serving_diagnostics import diagnostics_enabled, epp_node_name
     from ..storage_offloading import storage_offloading_config
+    from .rhoai_dra import validate_gpu_claim
 
     try:
+        validate_gpu_claim(plan)
+        validate_py_spy(plan)
         storage_offloading_config(plan)
         rhoai_mooncake_spec(plan)
         diagnostics_enabled(plan)

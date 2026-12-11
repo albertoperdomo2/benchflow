@@ -880,3 +880,134 @@ def test_file_metadata_roundtrips_with_its_original_bytes_and_exact_metric_histo
         if name == "downloaded":
             source_run = publish_bundle(output, tracking_uri=uri, experiment="test")
             assert history(source_run) == expected
+
+
+@pytest.mark.parametrize("profile_root", ["benchmark/profiling", "collected/profiling"])
+def test_py_spy_artifacts_and_diagnostic_identity_roundtrip(
+    store, bundle, tmp_path, profile_root
+):
+    from benchflow.profiling.py_spy_report import analyze_capture
+    from benchflow.reporting.comparison import report_compare
+    from benchflow.reporting.post_run import generate_post_run_reports
+
+    uri, client, _ = store
+    metadata = json.loads((bundle / "bundle.json").read_text())
+    if not profile_root.startswith("benchmark/"):
+        metadata["evidence"]["profiling"] = profile_root
+        (bundle / "bundle.json").write_text(json.dumps(metadata))
+    pod = bundle / profile_root / "py-spy/worker"
+    pod.mkdir(parents=True)
+    (pod / "capture.json").write_text(
+        json.dumps(
+            {
+                "status": "complete",
+                "required_pids": [2],
+                "processes": [{"pid": 2, "role": "worker"}],
+            }
+        )
+    )
+    (pod / "capture.speedscope.json").write_text(
+        json.dumps(
+            {
+                "shared": {"frames": [{"name": "sampled_function"}]},
+                "profiles": [
+                    {
+                        "name": "Process 2 Thread 5",
+                        "type": "sampled",
+                        "unit": "seconds",
+                        "samples": [[0]],
+                        "weights": [0.125],
+                    }
+                ],
+            }
+        )
+    )
+    analyze_capture(pod)
+    run_id = publish_bundle(bundle, tracking_uri=uri, experiment="test")
+    assert client.get_run(run_id).data.tags["profiling_diagnostic"] == "true"
+    sizes = _run_artifact_sizes(client, run_id)
+    for artifact in pod.iterdir():
+        assert (
+            sizes[f"profiling/py-spy/worker/{artifact.name}"] == artifact.stat().st_size
+        )
+        assert artifact.relative_to(bundle).as_posix() not in sizes
+
+    restored = download_bundle(run_id, tmp_path / "restored", tracking_uri=uri)
+    assert load_bundle(restored).evidence["profiling"] == profile_root
+    for artifact in pod.iterdir():
+        assert (
+            restored / artifact.relative_to(bundle)
+        ).read_bytes() == artifact.read_bytes()
+    reports = generate_post_run_reports(artifacts_dir=restored)
+    assert not reports.errors and "sampled_function" in reports.profiling.read_text()
+    with pytest.raises(ValidationError, match="diagnostic only.*py-spy"):
+        report_compare((restored, bundle), tmp_path / "comparison.html")
+    assert publish_bundle(bundle, tracking_uri=uri, experiment="test") == run_id
+
+
+def test_legacy_py_spy_mlflow_tags_exclude_history_even_with_no_capture(
+    store, tmp_path
+):
+    from benchflow.reporting.comparison import report_compare
+
+    uri, client, exp = store
+    native = client.create_run(
+        exp, tags={"profiling_backend": "py-spy", "benchmark_tool": "guidellm"}
+    )
+    run_id = native.info.run_id
+    client.log_metric(
+        run_id, "throughput/throughput_output_tokens_per_sec", 42, timestamp=1, step=1
+    )
+    client.set_terminated(run_id)
+    restored = download_bundle(run_id, tmp_path / "restored", tracking_uri=uri)
+    control = tmp_path / "control"
+    control.mkdir()
+    (control / "bundle.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "producer": "test",
+                "tool": "guidellm",
+                "evidence": {},
+            }
+        )
+    )
+    with pytest.raises(ValidationError, match="diagnostic only.*py-spy"):
+        report_compare((restored, control), tmp_path / "comparison.html")
+
+
+def test_unindexed_py_spy_summary_restores_diagnostic_without_tracking_tags(
+    store, tmp_path
+):
+    from benchflow.reporting.post_run import generate_post_run_reports
+
+    uri, client, exp = store
+    run_id = client.create_run(exp).info.run_id
+    client.log_text(
+        run_id,
+        json.dumps(
+            {
+                "backend": "py-spy",
+                "status": "failed",
+                "error": "Insufficient worker coverage",
+                "captures": [
+                    {"pod": "serving-1", "error": "No Python samples for PID 3"}
+                ],
+            }
+        ),
+        "profiling/py-spy/summary.json",
+    )
+    client.set_terminated(run_id, status="FAILED")
+    restored = download_bundle(run_id, tmp_path / "restored", tracking_uri=uri)
+    manifest = load_bundle(restored)
+    assert (
+        manifest.evidence["profiling"] == "profiling"
+        and manifest.tags["profiling_diagnostic"] == "true"
+    )
+    reports = generate_post_run_reports(artifacts_dir=restored)
+    assert not reports.errors and reports.benchmark is None
+    content = reports.profiling.read_text()
+    assert (
+        "Insufficient worker coverage" in content
+        and "No Python samples for PID 3" in content
+    )

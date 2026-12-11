@@ -295,7 +295,9 @@ def test_target_cache_uses_packaged_lmcache_storage_without_a_serving_image(
 
     def create(raw, *, kind, namespace, name):
         assert (kind, namespace) == ("job", "weights-ns")
-        assert name.startswith("benchflow-model-download-example-model-rhoai--")
+        prefix, digest = name.rsplit("-", 1)
+        assert prefix == "benchflow-model-download-example-model-rhoai"
+        assert len(digest) == 12
         created.append(yaml.safe_load(raw))
 
     monkeypatch.setattr(remote_jobs, "_create_manifest_idempotently", create)
@@ -373,6 +375,16 @@ def test_target_cache_uses_packaged_lmcache_storage_without_a_serving_image(
     recover_target_jobs(request, bundle)
     assert stopped[0][1:6] == ["delete", "job", metadata["name"], "-n", "weights-ns"]
     assert json.loads(journal.read_text())[metadata["name"]]["materialized"]
+    # Resume a journal written before name truncation started removing final hyphens.
+    prefix, digest = metadata["name"].rsplit("-", 1)
+    legacy_job = f"{prefix}--{digest}"
+    journal.write_text(
+        json.dumps({legacy_job: {**records[metadata["name"]], "materialized": False}})
+    )
+    job["metadata"]["name"] = legacy_job
+    recover_target_jobs(request, bundle)
+    assert stopped[-1][1:6] == ["delete", "job", legacy_job, "-n", "weights-ns"]
+    assert json.loads(journal.read_text())[legacy_job]["materialized"]
     pvc = tmp_path / "pvc"
     _write_complete_model(pvc / "models/example-model")
     args[args.index("--models-storage-path") + 1] = str(pvc)

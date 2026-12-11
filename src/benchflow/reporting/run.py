@@ -5,6 +5,7 @@ from pathlib import Path
 from ..benchmarks.metrics import metric_history_path
 from ..benchmarks.registry import TOOLS
 from ..bundle import load_bundle, record_report
+from ..bundle.profiling import diagnostic_backend
 from ..contracts import ValidationError
 from .output import check_html_output
 
@@ -38,6 +39,8 @@ def report_run(
     benchmark = bundle / location if location else None
     tool = TOOLS.get(manifest.tool)
     kind = tool.report_kind if tool else None
+    if diagnostic := diagnostic_backend(manifest):
+        title = f"{title or (tool.label if tool else manifest.tool)} — {diagnostic} diagnostic"
     if profile is not None and kind != "aiperf":
         raise ValidationError(
             "Single-run panel profiles apply to AIPerf and AgentX results"

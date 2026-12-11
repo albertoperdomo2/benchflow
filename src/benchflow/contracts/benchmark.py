@@ -1,5 +1,7 @@
 """Inputs shared by managed and endpoint-only benchmark execution."""
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass
 
 from .endpoint import endpoint_base_url
@@ -10,6 +12,9 @@ from .models import (
     ResolvedRunPlan,
     ValidationError,
 )
+
+
+NativeProcessWindow = Callable[[], AbstractContextManager[None]]
 
 
 @dataclass(frozen=True, slots=True)

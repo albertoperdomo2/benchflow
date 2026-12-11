@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 import tempfile
 import unittest
@@ -10,6 +11,8 @@ from unittest.mock import patch
 import yaml
 
 from benchflow.contracts import ValidationError
+from benchflow.contracts.models import resource_name, sanitize_name
+from benchflow.kueue import _workload_json, submission_configmap_name
 from benchflow.loaders import ProfileCatalog, load_experiment
 from benchflow.matrix import resolve_experiment_matrix
 from benchflow.orchestration.matrix_payloads import (
@@ -20,6 +23,8 @@ from benchflow.orchestration.matrix_payloads import (
     _MAX_COMPRESSED_RUN_PLANS_BYTES,
     create_matrix_run_plans_configmap,
     decode_matrix_run_plans_configmap,
+    matrix_results_configmap_name,
+    matrix_run_plans_configmap_name,
     write_matrix_run_plans_file,
 )
 from benchflow.orchestration.service import submit_execution_manifest
@@ -27,6 +32,44 @@ from benchflow.orchestration.tekton import render_matrix_pipelinerun
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_long_queued_runs_have_distinct_valid_workloads_and_configmaps():
+    prefix = "x" * 44 + "-" + "y" * 11
+    names = [f"{prefix}-{suffix}" for suffix in ("aaaaaa", "bbbbbb")]
+    assert sanitize_name(prefix, max_length=45) == "x" * 44
+    assert submission_configmap_name("short-run") == "short-run-submission"
+    assert matrix_run_plans_configmap_name("short-run") == "short-run-run-plans"
+    resources = set()
+    for execution in names:
+        submission = submission_configmap_name(execution)
+        run_plans = matrix_run_plans_configmap_name(execution)
+        results = matrix_results_configmap_name(execution)
+        kwargs = dict(
+            namespace="custom",
+            cluster_name="registered",
+            execution_prefix=prefix,
+            execution_name=execution,
+            submission_configmap_name=submission,
+            requested_gpu_count=2,
+            priority=100,
+        )
+        metadata = _workload_json(**kwargs)["metadata"]
+        reservation = metadata["name"]
+        assert _workload_json(**kwargs)["metadata"]["name"] == reservation
+        assert metadata["labels"]["benchflow.io/execution-name"] == execution
+        assert metadata["labels"]["benchflow.io/submission-configmap"] == submission
+        assert reservation.endswith("-reservation")
+        assert run_plans.endswith("-run-plans")
+        assert submission.endswith("-submission")
+        # A previous supervisor may already have stored results under this key.
+        digest = hashlib.sha1(execution.encode()).hexdigest()[:8]
+        assert results == f"{execution[:45]}-results-{digest}"
+        resources.update(
+            resource_name(name, "name")
+            for name in (submission, run_plans, results, reservation)
+        )
+    assert len(resources) == 8
 
 
 class MatrixPayloadConfigMapTest(unittest.TestCase):

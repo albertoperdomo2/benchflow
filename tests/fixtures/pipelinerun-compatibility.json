@@ -110,6 +110,16 @@
     "children_sha256": "aeb55fa22ac220f2d4bf2ac0dfe72acb6dac8ff04666e2abda639b4f5e349ee3",
     "plans": 1
   },
+  "experiments/rhoai/offloading/nemotron253-hbm-mooncake-multinode.yaml": {
+    "children_sha256": "aab4193dbb393c59b497c04999ac503d3ecbff1a2a59f10f6912bb1a26ec3025",
+    "matrix_sha256": "a63832be9f57a53a610a39761b77303c7752bbe3a79e4e45d477e555d88c9ef5",
+    "plans": 6
+  },
+  "experiments/rhoai/offloading/nemotron253-native-fs-multinode.yaml": {
+    "children_sha256": "0de29decb271af62e3be154c0ce17c8714311879b5d594e81262b19809450e27",
+    "matrix_sha256": "55e4c1a9d40ff662fb162bb41f08cc8a914b96d2731dd29c539f1b49c4ed28c3",
+    "plans": 8
+  },
   "experiments/rhoai/offloading/nemotron253-native-mooncake-cpu.yaml": {
     "children_sha256": "13edfaa05592c83d2226d3a1467f1f76b8cc48f766acdfc1030f34e2733fc1ce",
     "matrix_sha256": "c4ef6337264139d933d4ad37bdbafb78187df89f73aa109f72f5ac7f1a748aee",
@@ -236,6 +246,10 @@
     "children_sha256": "92c21ca0dc5af7dcf4f5fbb0f873a96eee692d404c9098283317bcd65372b786",
     "matrix_sha256": "f019bd77be44518ab6ad9aba31ad1aadf116085305ae66a3a8613b15cb2c0e0e",
     "plans": 3
+  },
+  "experiments/smoke/qwen3-06b-vllm-py-spy-smoke.yaml": {
+    "children_sha256": "77623cfbc26251f3aa094ade98dedc51307d2b0b6a3169ddc0335d528f8c60ec",
+    "plans": 1
   },
   "experiments/smoke/qwen3-06b-vllm-smoke.yaml": {
     "children_sha256": "33819bec8ead40780e03da8c2e09bb980a6a40081e5568607f1d159978b834a5",

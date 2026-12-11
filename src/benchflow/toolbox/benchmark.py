@@ -76,12 +76,14 @@ def _execute_local(
 
     try:
         captures.prepare()
+        native_process = captures.native_process_window()
         run_benchmark(
             plan=plan,
             target=target_url,
             output_dir=output_dir,
             on_measurement_start=start_measurement,
             on_load_generator_launch=lambda: captures.start(Phase.LOAD_LAUNCH),
+            **({"native_process": native_process} if native_process else {}),
         )
     except BaseException as exc:
         # Preserve the primary load-generator or interruption error and stop

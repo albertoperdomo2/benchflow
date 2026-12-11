@@ -9,6 +9,7 @@ from itertools import chain
 from pathlib import Path, PurePosixPath
 
 from ..bundle.manifest import EVIDENCE_ROOTS
+from ..bundle.profiling import py_spy_directory
 from ..contracts import BundleManifest, ValidationError
 from ..json_io import read_object
 from .artifacts import (
@@ -30,7 +31,7 @@ def json_file(path: Path, data: object) -> None:
 
 
 def publish_files(
-    root: Path, manifest: BundleManifest, scratch: Path
+    root: Path, manifest: BundleManifest, scratch: Path, *, previous_paths=()
 ) -> dict[str, Path]:
     """Return MLflow destination -> source and an index for unambiguous downloads."""
     evidence = {p.name: p.name for p in root.iterdir() if p.name in EVIDENCE_ROOTS}
@@ -72,9 +73,17 @@ def publish_files(
         return True
 
     benchmark_root = Path(manifest.evidence.get("benchmark", "benchmark"))
+    captures = py_spy_directory(root, evidence)
     benchmark_files = {}
     for name in sorted(local):
         source = Path(name)
+        if captures is not None and (root / source).is_relative_to(captures):
+            relative = (root / source).relative_to(captures)
+            added = add_alias((Path("profiling/py-spy") / relative).as_posix(), name)
+            # New uploads transfer the raw capture once. Preserve the native path in old receipts.
+            if added and name not in previous_paths:
+                del remote[name]
+            continue
         if source == benchmark_root:
             relative = Path(source.name)
         elif source.is_relative_to(benchmark_root):
@@ -139,6 +148,8 @@ def publish_files(
 def _historical_path(remote: str, sizes: dict[str, int]) -> str:
     path = artifact_path(remote)
     prefix, *tail = path.parts
+    if path.parts[:2] == ("profiling", "py-spy") and f"benchmark/{remote}" in sizes:
+        return f"benchmark/{remote}"
     if tail and prefix in {"results", "logs", "reports"}:
         native = PurePosixPath("benchmark", *tail).as_posix()
         if native in sizes:
@@ -188,8 +199,13 @@ def download_files(client, run_id: str, root: Path, cache: Path) -> None:
             (root / value).mkdir(parents=True, exist_ok=True)
         mapping = index["paths"]
         benchmark = PurePosixPath("benchmark")
+        capture_root = None
         if "bundle.json" in sizes:
             portable = read_object(fetch("bundle.json")).get("evidence")
+            if isinstance(portable, dict) and "profiling" in portable:
+                capture_root = artifact_path(portable["profiling"])
+                if capture_root.name != "py-spy":
+                    capture_root /= "py-spy"
             if isinstance(portable, dict) and "benchmark" in portable:
                 benchmark = artifact_path(portable["benchmark"])
                 if benchmark.parts[0] in {"bundle.json", "publish.json"}:
@@ -198,12 +214,20 @@ def download_files(client, run_id: str, root: Path, cache: Path) -> None:
                     )
         for source, target in mapping.items():
             target_path = artifact_path(target)
+            source_path = artifact_path(source)
+            capture_alias = (
+                capture_root is not None
+                and source_path.is_relative_to("profiling/py-spy")
+                and target_path
+                == capture_root / source_path.relative_to("profiling/py-spy")
+            )
             if (
                 source in {"bundle.json", INDEX}
                 or source not in sizes
                 or target == INDEX
                 or not (
                     target_path.is_relative_to(benchmark)
+                    or capture_alias
                     or (source, target) == (_METADATA_FILE_ARTIFACT, "metadata")
                 )
             ):

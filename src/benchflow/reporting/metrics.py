@@ -13,6 +13,7 @@ from typing import Any
 import plotly.graph_objects as go
 from .html import html_document
 
+from ..bundle.profiling import require_performance_run
 from ..bundle import load_bundle
 from ..contracts import ValidationError
 from ..json_io import read_object
@@ -714,6 +715,8 @@ def report_metrics(
     runs = []
     for index, root in enumerate(bundles):
         manifest = load_bundle(root)
+        if len(bundles) > 1:
+            require_performance_run(root, manifest)
         metrics_dir = root / manifest.evidence.get("metrics", "metrics")
         if not (metrics_dir / "metrics_summary.json").is_file():
             raise ValidationError(f"No collected metrics summary in {metrics_dir}")

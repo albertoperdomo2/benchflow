@@ -2,12 +2,12 @@
 
 from typing import Any, Protocol
 
-from ..contracts import ResolvedRunPlan
-from ..profiling import nsys
+from ..contracts.deployment import DeploymentSource
+from ..profiling import nsys, py_spy
 
 
 class PodPatch(Protocol):
-    def apply(self, container: dict, pod: dict, plan: ResolvedRunPlan) -> None: ...
+    def apply(self, container: dict, pod: dict, plan: DeploymentSource) -> None: ...
 
 
 def _merge_named(items: list[dict], item: dict[str, Any]) -> None:
@@ -66,9 +66,18 @@ class NsightInstrumentation:
         nsys.instrument(container, pod, plan)
 
 
-POD_PATCHES: tuple[PodPatch, ...] = (RuntimeVolumes(), NsightInstrumentation())
+class PySpyInstrumentation:
+    def apply(self, container, pod, plan):
+        py_spy.instrument(container, pod, plan)
 
 
-def patch_runtime_pod(container: dict, pod: dict, plan: ResolvedRunPlan) -> None:
+POD_PATCHES: tuple[PodPatch, ...] = (
+    RuntimeVolumes(),
+    NsightInstrumentation(),
+    PySpyInstrumentation(),
+)
+
+
+def patch_runtime_pod(container: dict, pod: dict, plan: DeploymentSource) -> None:
     for patch in POD_PATCHES:
         patch.apply(container, pod, plan)

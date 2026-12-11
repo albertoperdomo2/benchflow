@@ -4,7 +4,11 @@ import os
 from pathlib import Path
 from typing import Callable
 
-from ..contracts.benchmark import BenchmarkSource, EndpointBenchmark
+from ..contracts.benchmark import (
+    BenchmarkSource,
+    EndpointBenchmark,
+    NativeProcessWindow,
+)
 from . import runtime as runtime_module
 
 
@@ -36,6 +40,7 @@ def run_benchmark(
     output_dir: Path,
     on_load_generator_launch: Callable[[], None] | None = None,
     on_measurement_start: Callable[[], None] | None = None,
+    native_process: NativeProcessWindow | None = None,
 ) -> None:
     spec = plan.benchmark.guidellm
     before_warmup = None
@@ -61,5 +66,6 @@ def run_benchmark(
         output_dir=str(output_dir),
         before_replay_warmup=before_warmup,
         on_measurement_start=on_measurement_start,
+        **({"native_process": native_process} if native_process else {}),
         environment=environment,
     )

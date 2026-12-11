@@ -26,6 +26,18 @@ def plan_targets_external(plan: ResolvedRunPlan) -> bool:
     )
 
 
+def endpoint_identity(url: str) -> tuple[str, str, int, str]:
+    """Canonical HTTP service root shared by measurement and scheduling."""
+    parts = urlsplit(endpoint_base_url(url))
+    default_port = 443 if parts.scheme == "https" else 80
+    return (
+        parts.scheme,
+        parts.hostname or "",
+        parts.port if parts.port is not None else default_port,
+        parts.path,
+    )
+
+
 def same_endpoint(first: str | None, second: str | None) -> bool:
     if (
         not isinstance(first, str)
@@ -35,18 +47,8 @@ def same_endpoint(first: str | None, second: str | None) -> bool:
     ):
         return False
 
-    def identity(url: str):
-        parts = urlsplit(endpoint_base_url(url))
-        default_port = 443 if parts.scheme == "https" else 80
-        return (
-            parts.scheme,
-            parts.hostname,
-            parts.port if parts.port is not None else default_port,
-            parts.path,
-        )
-
     try:
-        return identity(first) == identity(second)
+        return endpoint_identity(first) == endpoint_identity(second)
     except ValidationError:
         return False
 

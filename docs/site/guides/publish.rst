@@ -33,6 +33,16 @@ reports include recorded session and request measurements. Use a report
 metrics profile to place the collected infrastructure panels in the same
 comparison. These panels require matching Prometheus series in the bundles.
 
+When a bundle contains py-spy captures, ``bflow report run`` also writes
+``reports/py-spy.html``. It shows each pod and process, weighted self and
+inclusive function percentages, and any capture failures. Open a pod's
+``capture.speedscope.json`` in Speedscope for full stacks, or use its
+``functions.csv`` for the complete table. Sample weights measure Python stack
+residency, including idle threads. Instrumented runs are for diagnosis.
+Use uninstrumented runs for benchmark and multi-run metrics comparisons.
+The same commands work on a locally restored MLflow run. Capture requirements
+and a managed example are in :doc:`/guides/python-profiling`.
+
 Historical runs that contain only MLflow metric histories use the stored
 integer steps and timestamps. Native fractional rates, hardware inventory and
 request distributions require evidence for those measurements. For Forge,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -97,7 +98,17 @@ def normalize_idle_seconds(value: Any, field_name: str) -> int | None:
 def sanitize_name(value: str, max_length: int = 42) -> str:
     cleaned = value.lower().replace("/", "-").replace(".", "")
     cleaned = cleaned.strip("-")
-    return cleaned[:max_length]
+    return cleaned[:max_length].rstrip("-")
+
+
+def scoped_resource_name(owner: str, suffix: str) -> str:
+    """Keep the resource purpose and owner identity within a Kubernetes label."""
+    candidate = f"{owner}-{suffix}"
+    if len(candidate) <= 63:
+        return candidate
+    digest = hashlib.sha1(candidate.encode("utf-8")).hexdigest()[:10]
+    prefix_length = 63 - len(suffix) - len(digest) - 2
+    return f"{owner[:prefix_length].rstrip('-')}-{digest}-{suffix}"
 
 
 def normalize_profile_refs(value: str | list[str], field_name: str) -> list[str]:
@@ -202,6 +213,8 @@ class ProfilingSpec:
     idle_seconds: int | None = None
     backend: str = "torch"
     duration_seconds: int = 30
+    start_delay_seconds: int = 0
+    rate: int = 100
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "ProfilingSpec":
@@ -209,8 +222,37 @@ class ProfilingSpec:
         if not isinstance(raw, dict):
             raise ValidationError("execution.profiling must be a mapping")
         backend = str(raw.get("backend", "torch")).strip()
-        if backend not in {"torch", "nsys"}:
-            raise ValidationError("execution.profiling.backend must be torch or nsys")
+        if backend not in {"torch", "nsys", "py-spy"}:
+            raise ValidationError(
+                "execution.profiling.backend must be torch, nsys or py-spy"
+            )
+        delay = raw.get("start_delay_seconds", 0)
+        rate = raw.get("rate", 100)
+        if (
+            isinstance(delay, bool)
+            or not isinstance(delay, int)
+            or not 0 <= delay <= 86400
+        ):
+            raise ValidationError(
+                "execution.profiling.start_delay_seconds must be an integer from 0 to 86400"
+            )
+        if isinstance(rate, bool) or not isinstance(rate, int) or not 1 <= rate <= 1000:
+            raise ValidationError(
+                "execution.profiling.rate must be an integer from 1 to 1000"
+            )
+        if backend != "py-spy" and (delay != 0 or rate != 100):
+            raise ValidationError(
+                "start_delay_seconds and rate currently require backend: py-spy"
+            )
+        # RunPlans serialize the legacy Torch default even for other backends.
+        if backend == "py-spy" and (
+            raw.get("call_ranges") not in (None, "100-150")
+            or raw.get("profiling_ranges") is not None
+            or raw.get("idle_seconds") is not None
+        ):
+            raise ValidationError(
+                "py-spy does not support torch call ranges or idle_seconds"
+            )
         duration = raw.get("duration_seconds", 30)
         if (
             isinstance(duration, bool)
@@ -255,7 +297,16 @@ class ProfilingSpec:
             idle_seconds=idle_seconds,
             backend=backend,
             duration_seconds=duration,
+            start_delay_seconds=delay,
+            rate=rate,
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        # Keep older sealed plan digests when these backend-specific fields do not apply.
+        if self.backend != "py-spy":
+            del payload["start_delay_seconds"], payload["rate"]
+        return payload
 
 
 def resource_name(value: object, field_name: str) -> str:
@@ -263,6 +314,21 @@ def resource_name(value: object, field_name: str) -> str:
     if len(name) > 63 or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", name):
         raise ValidationError(f"{field_name} must be a DNS label")
     return name
+
+
+def node_names(values, field):
+    if not isinstance(values, list) or not all(
+        isinstance(node, str) for node in values
+    ):
+        raise ValidationError(f"{field} must be a list of Kubernetes hostnames")
+    for node in values:
+        if len(node) > 253 or not node or node.strip() != node:
+            raise ValidationError(f"Invalid hostname in {field}")
+        for label in node.split("."):
+            resource_name(label, field)
+    if len(set(values)) != len(values):
+        raise ValidationError(f"Duplicate hostname in {field}")
+    return values
 
 
 @dataclass(slots=True)
@@ -749,6 +815,7 @@ class ResolvedRunPlan:
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["execution"].pop("_namespace_explicit", None)
+        payload["execution"]["profiling"] = self.execution.profiling.to_dict()
         payload["deployment"].pop("_namespace_explicit", None)
         if isinstance(self.metrics, ServingInstrumentation):
             payload["instrumentation"] = payload.pop("metrics")

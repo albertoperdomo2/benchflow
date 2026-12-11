@@ -7,6 +7,9 @@ metadata:
     app.kubernetes.io/name: benchflow
     benchflow.io/purpose: runner-rbac
 rules:
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceclaimtemplates"]
+    verbs: ["get"]
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["*"]
     verbs: ["*"]

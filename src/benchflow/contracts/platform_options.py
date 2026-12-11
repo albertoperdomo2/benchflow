@@ -34,6 +34,7 @@ class MooncakeOptions(TypedDict, total=False):
     device_name: str
     store_global_segment_size: str
     host_path_name: str
+    volume_name: str
     offload_path: str
     offload_size_limit_bytes: str
     resources: dict
@@ -67,12 +68,19 @@ class LlmdOptions(EppOptions, total=False):
     storage_offloading: OffloadOptions | bool
 
 
+class GpuClaimOptions(TypedDict, total=False):
+    template: str
+    nodes: list
+    exclude_helpers_from: list
+
+
 class RhoaiOptions(EppOptions, total=False):
     precise_prefix_cache_routing: bool
     enable_auth: bool
     tracing_provider: str
     startup_probe: ProbeOptions | bool
     mooncake_store: MooncakeOptions
+    gpu_claim: GpuClaimOptions
 
 
 class DistributedOptions(TypedDict, total=False):

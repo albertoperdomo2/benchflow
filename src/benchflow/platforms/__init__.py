@@ -277,6 +277,7 @@ class RhoaiPlatform(Platform):
 
         if getattr(plan, "replay", None):
             from ..replay.rhoai import verify_rhoai
+
             verify_rhoai(plan)
         super().prepare_apply(plan)
         if plan.deployment.target.resource_kind == "LLMInferenceService":
@@ -345,21 +346,52 @@ class RhoaiPlatform(Platform):
 
     def prepare_delete(self, plan):
         from ..cleanup.rhoai import (
-            _clean_mooncake_nvme_store,
+            _clean_mooncake_store,
             _clean_runtime_host_path_contents,
         )
+        from .rhoai_dra import gpu_claim
+
+        if gpu_claim(plan):
+            # The owner cleans its recorded nodes after all model pods have stopped.
+            return
 
         binary = require_any_command("oc", "kubectl")
         _clean_runtime_host_path_contents(
             plan, kubectl_cmd=binary, namespace=plan.deployment.namespace
         )
-        _clean_mooncake_nvme_store(
+        _clean_mooncake_store(
             plan, kubectl_cmd=binary, namespace=plan.deployment.namespace
         )
 
 
 class VllmPlatform(Platform):
     manages_prerequisites = False
+
+    def prepare_apply(self, plan):
+        from ..profiling.py_spy import SERVICE_ACCOUNT, enabled
+
+        super().prepare_apply(plan)
+        if enabled(plan):
+            namespace = plan.deployment.namespace
+            account = run_command(
+                [
+                    require_any_command("oc", "kubectl"),
+                    "get",
+                    "serviceaccount",
+                    SERVICE_ACCOUNT,
+                    "-n",
+                    namespace,
+                    "--ignore-not-found",
+                    "-o",
+                    "name",
+                ],
+                capture_output=True,
+            )
+            if not account.stdout.strip():
+                raise ValidationError(
+                    f"py-spy needs service account {SERVICE_ACCOUNT} in target namespace {namespace}. "
+                    "Run bflow bootstrap namespace for this workload namespace."
+                )
 
     def documents(self, plan, output):
         from ..renderers.deployment import render_vllm_manifests

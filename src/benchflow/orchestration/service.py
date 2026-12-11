@@ -9,6 +9,7 @@ from typing import Any
 
 from ..cluster import CommandError, create_manifest, is_transient_kubernetes_error
 from ..contracts import ResolvedRunPlan, ValidationError
+from ..contracts.endpoint import endpoint_identity
 from ..kueue import (
     create_reservation_workload,
     delete_reservation_workload,
@@ -492,9 +493,46 @@ def submit_execution_manifest(manifest: dict[str, Any], namespace: str) -> str:
 def _submit_matrix_children_in_parallel(
     plans: list[ResolvedRunPlan], matrix_platform: str
 ) -> bool:
-    return matrix_platform in {"llm-d", "rhoai"} and not any(
+    independent_deployments = matrix_platform in {"llm-d", "rhoai"} or (
+        matrix_platform == "vllm"
+        and all(p.deployment.mode == "raw-vllm" for p in plans)
+    )
+    return independent_deployments and not any(
         plan.execution.mode == "sequential" for plan in plans
     )
+
+
+def _matrix_submission_order(
+    plans: list[ResolvedRunPlan], parallel: bool
+) -> list[tuple[int, int | None]]:
+    """Return original child indices and the prior child each must wait for."""
+    if not parallel:
+        return [
+            (index, index - 1 if index > 1 else None)
+            for index in range(1, len(plans) + 1)
+        ]
+
+    waves: list[list[tuple[int, int | None]]] = [[]]
+    next_for_target: dict[tuple, tuple[int, int]] = {}
+    for index, plan in enumerate(plans, start=1):
+        wave, previous = 0, None
+        if plan.stages.benchmark and not plan.stages.deploy:
+            target = plan.deployment.target
+            if target.discovery == "static":
+                key = endpoint_identity(target.base_url)
+            else:
+                key = (
+                    target.discovery,
+                    plan.deployment.namespace,
+                    target.resource_name,
+                )
+            wave, previous = next_for_target.get(key, (0, None))
+            next_for_target[key] = (wave + 1, index)
+        if wave == len(waves):
+            waves.append([])
+        waves[wave].append((index, previous))
+    # Queue the first measurement for every destination before waiting for a repeat.
+    return [child for wave in waves for child in wave]
 
 
 def _wait_for_matrix_children(
@@ -560,6 +598,11 @@ def run_matrix_supervisor(
     if not plans:
         raise ValidationError("matrix execution requires at least one RunPlan")
 
+    platforms = {plan.deployment.platform for plan in plans}
+    parallel = _submit_matrix_children_in_parallel(
+        plans, platforms.pop() if len(platforms) == 1 else ""
+    )
+    order = _matrix_submission_order(plans, parallel)
     release_scope = parent_execution_name or f"local-{secrets.token_hex(5)}"
     plans = [
         scope_matrix_child_release(plan, matrix_execution_name=release_scope)
@@ -582,20 +625,11 @@ def run_matrix_supervisor(
     )
     failures: list[str] = []
     total = len(plans)
-    submitted: dict[str, str] = {}
-    submit_children_in_parallel = False
+    submitted: dict[int, str] = {}
+    pending: dict[int, str] = {}
     results_configmap_name = ""
 
-    matrix_platform = (
-        plans[0].deployment.platform
-        if len({plan.deployment.platform for plan in plans}) == 1
-        else ""
-    )
-    sequential_execution = any(plan.execution.mode == "sequential" for plan in plans)
-    submit_children_in_parallel = _submit_matrix_children_in_parallel(
-        plans, matrix_platform
-    )
-    if sequential_execution:
+    if any(plan.execution.mode == "sequential" for plan in plans):
         detail(
             "Sequential execution requested; child executions will run one at a time"
         )
@@ -611,7 +645,14 @@ def run_matrix_supervisor(
         )
         detail(f"Matrix results ConfigMap: {results_configmap_name}")
 
-    for index, plan in enumerate(plans, start=1):
+    for index, predecessor in order:
+        plan = plans[index - 1]
+        if predecessor is not None and predecessor in pending:
+            _wait_for_matrix_children(
+                [pending.pop(predecessor)],
+                namespace=plan.execution.namespace,
+                failures=failures,
+            )
         descriptor = (
             f"deployment={plan.profiles.deployment}, "
             f"benchmark={plan.profiles.benchmark}, "
@@ -654,18 +695,13 @@ def run_matrix_supervisor(
             failures.append(failure)
             warning(failure)
             continue
-        submitted[name] = descriptor
+        submitted[index] = name
+        pending[index] = name
         detail(f"Queued execution {name} in namespace {plan.execution.namespace}")
-        if not submit_children_in_parallel:
-            _wait_for_matrix_children(
-                [name],
-                namespace=plan.execution.namespace,
-                failures=failures,
-            )
 
-    if submit_children_in_parallel:
+    if pending:
         _wait_for_matrix_children(
-            list(submitted),
+            list(pending.values()),
             namespace=plans[0].execution.namespace,
             failures=failures,
         )
@@ -673,7 +709,7 @@ def run_matrix_supervisor(
         print_matrix_results_summary(
             namespace=plans[0].execution.namespace,
             configmap_name=results_configmap_name,
-            child_names=list(submitted),
+            child_names=[submitted[index] for index in sorted(submitted)],
         )
 
     if failures:
