@@ -1,0 +1,68 @@
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: benchflow-py-spy-runtime
+  labels:
+    app.kubernetes.io/name: benchflow
+    benchflow.io/purpose: py-spy-runtime
+allowPrivilegedContainer: false
+allowPrivilegeEscalation: false
+allowHostDirVolumePlugin: false
+allowHostNetwork: false
+allowHostPID: false
+allowHostIPC: false
+allowHostPorts: false
+readOnlyRootFilesystem: false
+allowedCapabilities: [SYS_PTRACE]
+requiredDropCapabilities: [ALL]
+runAsUser:
+  type: MustRunAsRange
+seLinuxContext:
+  type: MustRunAs
+fsGroup:
+  type: MustRunAs
+supplementalGroups:
+  type: RunAsAny
+seccompProfiles: [runtime/default]
+volumes:
+  - configMap
+  - csi
+  - downwardAPI
+  - emptyDir
+  - ephemeral
+  - persistentVolumeClaim
+  - projected
+  - secret
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: benchflow-py-spy-runtime
+  namespace: "{{ BENCHFLOW_NAMESPACE }}"
+  labels:
+    app.kubernetes.io/name: benchflow
+    benchflow.io/purpose: py-spy-runtime
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: benchflow-py-spy-runtime
+rules:
+  - apiGroups: [security.openshift.io]
+    resources: [securitycontextconstraints]
+    resourceNames: [benchflow-py-spy-runtime]
+    verbs: [use]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: benchflow-py-spy-runtime-scc
+  namespace: "{{ BENCHFLOW_NAMESPACE }}"
+subjects:
+  - kind: ServiceAccount
+    name: benchflow-py-spy-runtime
+    namespace: "{{ BENCHFLOW_NAMESPACE }}"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: benchflow-py-spy-runtime

@@ -1,0 +1,20 @@
+# bflow experiment run experiments/smoke/qwen3-06b-rhaiis-py-spy-smoke.yaml --cluster-name psap-h200-fire-athena --benchflow-image <new-release-containing-py-spy> --follow
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: qwen3-06b-rhaiis-py-spy-smoke
+spec:
+  model:
+    name: Qwen/Qwen3-0.6B
+  deployment_profile: rhaiis-py-spy-smoke
+  benchmark_profile: guidellm-smoke
+  metrics_profile: default
+  namespace: benchflow
+  execution:
+    timeout: 1h
+    profiling:
+      enabled: true
+      backend: py-spy
+      start_delay_seconds: 10
+      duration_seconds: 15
+      rate: 100

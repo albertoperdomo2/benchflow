@@ -34,7 +34,6 @@ from ..models import (
     OverrideRuntimeSpec,
     OverrideScaleSpec,
     OverrideSpec,
-    ProfilingSpec,
     RuntimeResourcesSpec,
     StageSpec,
     ValidationError,
@@ -465,11 +464,7 @@ def experiment_from_args(args: argparse.Namespace) -> Experiment:
                     if getattr(args, "verify_completions", None) is not None
                     else base_experiment.spec.execution.verify_completions
                 ),
-                profiling=ProfilingSpec(
-                    enabled=base_experiment.spec.execution.profiling.enabled,
-                    call_ranges=base_experiment.spec.execution.profiling.call_ranges,
-                    idle_seconds=base_experiment.spec.execution.profiling.idle_seconds,
-                ),
+                profiling=deepcopy(base_experiment.spec.execution.profiling),
             ),
             target=resolved_target,
             target_cluster=ClusterTargetSpec(

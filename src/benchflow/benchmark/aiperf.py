@@ -215,7 +215,12 @@ def _artifact_dir(output_dir: Path | None) -> Path:
 
 
 def _run_subprocess(
-    argv: list[str], *, env: dict[str, str], timeout: int | None = None
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    timeout: int | None = None,
+    on_launch: Callable[[], None] | None = None,
+    on_exit: Callable[[], None] | None = None,
 ) -> None:
     # Public dataset loaders currently cache downloads beneath a relative
     # .cache directory. Remote benchmark containers do not have a writable
@@ -223,7 +228,7 @@ def _run_subprocess(
     # Keep it separate from the artifact directory to avoid uploading cached
     # dataset contents to MLflow.
     with tempfile.TemporaryDirectory(prefix="benchflow-aiperf-work-") as work_dir:
-        if timeout is None:
+        if timeout is None and on_launch is None and on_exit is None:
             return_code = subprocess.run(
                 argv,
                 env=env,
@@ -242,6 +247,8 @@ def _run_subprocess(
                 start_new_session=True,
             ) as process:
                 try:
+                    if on_launch is not None:
+                        on_launch()
                     return_code = process.wait(timeout=timeout)
                 except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
                     try:
@@ -260,6 +267,9 @@ def _run_subprocess(
                     raise CommandError(
                         f"{argv[0]} exceeded max_seconds={timeout}"
                     ) from exc
+                finally:
+                    if on_exit is not None:
+                        on_exit()
     if return_code != 0:
         raise CommandError(f"{' '.join(argv)} exited with status {return_code}")
 
@@ -419,6 +429,7 @@ def run_benchmark(
     mlflow_run_id: str = "",
     extra_tags: dict[str, str] | None = None,
     on_load_generator_launch: Callable[[], None] | None = None,
+    on_load_generator_exit: Callable[[], None] | None = None,
 ) -> tuple[str, str, str]:
     tool = plan.benchmark.tool
     label = "AgentX" if tool == "agentx" else "AIPerf"
@@ -510,13 +521,20 @@ def run_benchmark(
                 mlflow.log_param("pp", plan.deployment.runtime.pipeline_parallelism)
                 mlflow.log_param("replicas", plan.deployment.runtime.replicas)
                 mlflow.log_param("version", benchmark_version_from_plan(plan))
-                if on_load_generator_launch is not None:
-                    on_load_generator_launch()
                 try:
                     _run_subprocess(
                         command,
                         env=benchmark_env,
                         **({"timeout": aiperf.max_seconds} if tool == "agentx" else {}),
+                        **(
+                            {
+                                "on_launch": on_load_generator_launch,
+                                "on_exit": on_load_generator_exit,
+                            }
+                            if on_load_generator_launch is not None
+                            or on_load_generator_exit is not None
+                            else {}
+                        ),
                     )
                     summary = _load_json(_summary_path(artifact_dir))
                     _log_summary_metrics(summary)
@@ -527,12 +545,19 @@ def run_benchmark(
                     # or marks the workload invalid.
                     _log_artifacts(artifact_dir)
         else:
-            if on_load_generator_launch is not None:
-                on_load_generator_launch()
             _run_subprocess(
                 command,
                 env=benchmark_env,
                 **({"timeout": aiperf.max_seconds} if tool == "agentx" else {}),
+                **(
+                    {
+                        "on_launch": on_load_generator_launch,
+                        "on_exit": on_load_generator_exit,
+                    }
+                    if on_load_generator_launch is not None
+                    or on_load_generator_exit is not None
+                    else {}
+                ),
             )
             summary_path = _summary_path(artifact_dir)
             if tool == "agentx":
@@ -2055,6 +2080,9 @@ def generate_report(
     try:
         for run_id in mlflow_run_ids:
             run = client.get_run(run_id)
+            from ..profiling import reject_diagnostic_comparison
+
+            reject_diagnostic_comparison(run.data.tags)
             if not _matches_requested_version(run, requested_versions):
                 continue
             resolved_run_id = str(run.info.run_id or run_id).strip()

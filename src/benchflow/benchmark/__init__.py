@@ -79,6 +79,7 @@ def run_benchmark(
     extra_tags: dict[str, str] | None = None,
     on_load_generator_launch: Callable[[], None] | None = None,
     on_measurement_start: Callable[[], None] | None = None,
+    on_load_generator_exit: Callable[[], None] | None = None,
 ) -> tuple[str, str, str]:
     if plan.benchmark.tool == "guidellm":
         return guidellm_backend.run_benchmark(
@@ -90,6 +91,11 @@ def run_benchmark(
             mlflow_run_id=mlflow_run_id,
             extra_tags=extra_tags,
             on_load_generator_launch=on_load_generator_launch,
+            **(
+                {"on_load_generator_exit": on_load_generator_exit}
+                if on_load_generator_exit is not None
+                else {}
+            ),
             **(
                 {"on_measurement_start": on_measurement_start}
                 if on_measurement_start is not None
@@ -106,6 +112,11 @@ def run_benchmark(
             mlflow_run_id=mlflow_run_id,
             extra_tags=extra_tags,
             on_load_generator_launch=on_load_generator_launch,
+            **(
+                {"on_load_generator_exit": on_load_generator_exit}
+                if on_load_generator_exit is not None
+                else {}
+            ),
         )
     if plan.benchmark.tool == "inference-perf":
         return inference_perf_backend.run_benchmark(

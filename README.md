@@ -32,6 +32,10 @@ deployments on all three platforms for GuideLLM diagnostics. BenchFlow supplies
 the CLI and collects raw traces, SQLite exports, summaries, and worker coverage.
 Live GPU qualification is pending.
 
+[Python process profiling](docs/py-spy-profiling.md) adds a delayed py-spy
+capture for raw vLLM with GuideLLM, AIPerf or AgentX, collecting process stacks
+and function summaries in MLflow. The model smoke requires a new BenchFlow image.
+
 ## Quickstart
 
 Install the CLI from the repository root:

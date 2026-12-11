@@ -389,6 +389,12 @@ def apply_namespaced_resources(installer: Any) -> None:
         variables=installer._base_asset_variables(),
     )
     apply_hostpath_runtime_security(installer)
+    installer._apply_asset_documents(
+        "rbac/py-spy-runtime.yaml",
+        namespace=None,
+        description="applying managed Python profiling security",
+        variables=installer._base_asset_variables(),
+    )
     apply_runner_rbac(installer)
     apply_cluster_monitoring_rbac(installer)
     apply_cluster_monitoring_config(installer)

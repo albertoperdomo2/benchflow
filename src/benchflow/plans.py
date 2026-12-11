@@ -179,6 +179,8 @@ def _validate_profiling_support(
         return
     if backend == "nsys" and platform in {"rhaiis", "llm-d", "rhoai"}:
         return
+    if backend == "py-spy" and platform == "rhaiis":
+        return
     if platform != "rhoai":
         raise ValidationError(
             "execution.profiling is currently supported only for the rhoai platform"
@@ -1270,4 +1272,7 @@ def resolve_run_plan(
     from .profiling.nsys import validate as validate_nsys
 
     validate_nsys(plan)
+    from .profiling.py_spy import validate as validate_py_spy
+
+    validate_py_spy(plan)
     return plan

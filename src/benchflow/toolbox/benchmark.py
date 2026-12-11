@@ -18,6 +18,7 @@ from ..cluster import CommandError, require_any_command
 from ..lmcache import lmcache_spec, lmcache_readback_snapshot, verify_lmcache_readback
 from ..profiling import EppPprofCaptureError, EppPprofSession
 from ..profiling.nsys import NsysSession, enabled as nsys_enabled
+from ..profiling.py_spy import PySpySession, enabled as py_spy_enabled
 from ..serving_diagnostics import ServingDiagnosticsSession, diagnostics_enabled
 from ..remote_jobs import (
     RemoteJobFailed,
@@ -249,6 +250,24 @@ def run_plan_benchmark(
             )
         diagnostics_session = ServingDiagnosticsSession(plan, Path(output_dir))
     effective_tags = dict(extra_tags or {})
+    py_spy_session: PySpySession | None = None
+    if py_spy_enabled(plan):
+        if output_dir is None:
+            raise BenchmarkRunFailed("py-spy requires a benchmark output directory")
+        py_spy_session = PySpySession(plan, Path(output_dir))
+        effective_tags.update(
+            {
+                "profiling_backend": "py-spy",
+                "profiling_diagnostic": "true",
+                "py_spy_start_delay_seconds": str(
+                    plan.execution.profiling.start_delay_seconds
+                ),
+                "py_spy_duration_seconds": str(
+                    plan.execution.profiling.duration_seconds
+                ),
+                "py_spy_rate": str(plan.execution.profiling.rate),
+            }
+        )
     nsys_session: NsysSession | None = None
     if nsys_enabled(plan):
         if output_dir is None:
@@ -282,6 +301,8 @@ def run_plan_benchmark(
         )
 
     def start_captures() -> None:
+        if py_spy_session is not None:
+            py_spy_session.start()
         if diagnostics_session is not None:
             diagnostics_session.start()
         if pprof_session is not None:
@@ -289,6 +310,11 @@ def run_plan_benchmark(
 
     def finish_captures(ended_at: str) -> list[str]:
         errors: list[str] = []
+        if py_spy_session is not None:
+            try:
+                py_spy_session.finish(ended_at)
+            except CommandError as exc:
+                errors.append(str(exc))
         if nsys_session is not None:
             try:
                 nsys_session.finish(ended_at)
@@ -311,6 +337,8 @@ def run_plan_benchmark(
             os.environ["EXECUTION_NAME"] = execution_name
         if nsys_session is not None:
             nsys_session.prepare()
+        if py_spy_session is not None:
+            py_spy_session.prepare()
         run_id, start_time, end_time = run_benchmark(
             plan=plan,
             target=target_url,
@@ -320,13 +348,20 @@ def run_plan_benchmark(
             extra_tags=effective_tags,
             mlflow_run_id=mlflow_run_id,
             **(
+                {"on_load_generator_exit": py_spy_session.end}
+                if py_spy_session is not None
+                else {}
+            ),
+            **(
                 {"on_measurement_start": nsys_session.start}
                 if nsys_session is not None
                 else {}
             ),
             on_load_generator_launch=(
                 start_captures
-                if pprof_session is not None or diagnostics_session is not None
+                if pprof_session is not None
+                or diagnostics_session is not None
+                or py_spy_session is not None
                 else None
             ),
         )

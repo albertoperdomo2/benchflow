@@ -14,6 +14,7 @@ helmfile --version
 kustomize version
 oc version --client=true
 kubectl version --client=true
+test "$(py-spy --version)" = "py-spy 0.4.4"
 
 bflow --help >/dev/null
 guidellm --help >/dev/null

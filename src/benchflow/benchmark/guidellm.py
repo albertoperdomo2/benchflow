@@ -115,6 +115,7 @@ def run_benchmark(
     extra_tags: dict[str, str] | None = None,
     on_load_generator_launch: Callable[[], None] | None = None,
     on_measurement_start: Callable[[], None] | None = None,
+    on_load_generator_exit: Callable[[], None] | None = None,
 ) -> tuple[str, str, str]:
     module = _load_guidellm_module()
     benchmark_target = target or plan.deployment.target.base_url
@@ -157,13 +158,20 @@ def run_benchmark(
         try:
             if enable_mlflow:
                 step("Executing GuideLLM benchmark with MLflow tracking")
-                if on_load_generator_launch is not None:
-                    on_load_generator_launch()
                 run_id = module.run_benchmark_with_mlflow(
                     target=benchmark_target,
                     model=plan.model.name,
                     benchmark_args=benchmark_args,
                     pre_warmup=guidellm.pre_warmup,
+                    **(
+                        {
+                            "on_load_generator_launch": on_load_generator_launch,
+                            "on_load_generator_exit": on_load_generator_exit,
+                        }
+                        if on_load_generator_launch is not None
+                        or on_load_generator_exit is not None
+                        else {}
+                    ),
                     **(
                         {"on_measurement_start": on_measurement_start}
                         if on_measurement_start is not None
@@ -187,13 +195,20 @@ def run_benchmark(
                         "--output-dir is required when MLflow is disabled"
                     )
                 step("Executing GuideLLM benchmark without MLflow tracking")
-                if on_load_generator_launch is not None:
-                    on_load_generator_launch()
                 module.run_benchmark_without_mlflow(
                     target=benchmark_target,
                     model=plan.model.name,
                     benchmark_args=benchmark_args,
                     pre_warmup=guidellm.pre_warmup,
+                    **(
+                        {
+                            "on_load_generator_launch": on_load_generator_launch,
+                            "on_load_generator_exit": on_load_generator_exit,
+                        }
+                        if on_load_generator_launch is not None
+                        or on_load_generator_exit is not None
+                        else {}
+                    ),
                     **(
                         {"on_measurement_start": on_measurement_start}
                         if on_measurement_start is not None

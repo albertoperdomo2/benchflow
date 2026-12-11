@@ -20,7 +20,6 @@ from .models import (
     OverrideRuntimeSpec,
     OverrideScaleSpec,
     OverrideSpec,
-    ProfilingSpec,
     ResolvedRunPlan,
     StageSpec,
     ValidationError,
@@ -211,13 +210,7 @@ def expand_experiment_matrix(experiment: Experiment) -> list[Experiment]:
                         timeout=experiment.spec.execution.timeout,
                         priority=experiment.spec.execution.priority,
                         verify_completions=experiment.spec.execution.verify_completions,
-                        profiling=ProfilingSpec(
-                            enabled=experiment.spec.execution.profiling.enabled,
-                            call_ranges=experiment.spec.execution.profiling.call_ranges,
-                            idle_seconds=experiment.spec.execution.profiling.idle_seconds,
-                            backend=experiment.spec.execution.profiling.backend,
-                            duration_seconds=experiment.spec.execution.profiling.duration_seconds,
-                        ),
+                        profiling=deepcopy(experiment.spec.execution.profiling),
                     ),
                     target=ExperimentTargetSpec(
                         base_url=experiment.spec.target.base_url,

@@ -83,7 +83,9 @@ RUN python -m venv /opt/benchflow/venvs/inference-perf \
         "inference-perf @ git+https://github.com/kubernetes-sigs/inference-perf.git@f6c714bb479fea4cedf1e088b04d81a4d0e76fa2" \
     && ln -s /opt/benchflow/venvs/inference-perf/bin/inference-perf /usr/local/bin/inference-perf
 
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir . \
+    && pip install --no-cache-dir --only-binary=:all: "py-spy==0.4.4" \
+    && py-spy --version
 
 COPY build/check-image.sh /usr/local/share/benchflow/check-image.sh
 

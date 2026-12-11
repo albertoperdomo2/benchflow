@@ -1,0 +1,26 @@
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhaiis-py-spy-smoke
+spec:
+  platform: rhaiis
+  mode: raw-vllm
+  endpoint_path: /v1/models
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+    mount_path: /mnt
+  runtime:
+    # Same amd64 Python 3.14 image as the H200 Inkling study, with both fixes.
+    image: quay.io/rh-ee-aperdomo/vllm@sha256:5da29eeb8ede73b162654f6db19686835953711bbed9d4cf24709528e665034d
+    replicas: 1
+    tensor_parallelism: 2
+    shared_memory_size: 4Gi
+    node_selector:
+      kubernetes.io/hostname: psap-fire-athena-bnfx9-worker-2-gpu-h200-k6qsd
+    env:
+      HOME: /tmp
+    vllm_args:
+      - --max-model-len=2048
+      - --gpu-memory-utilization=0.50
+      - --enable-prompt-tokens-details

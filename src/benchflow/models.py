@@ -197,6 +197,8 @@ class ProfilingSpec:
     idle_seconds: int | None = None
     backend: str = "torch"
     duration_seconds: int = 30
+    start_delay_seconds: int = 0
+    rate: int = 100
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "ProfilingSpec":
@@ -204,8 +206,37 @@ class ProfilingSpec:
         if not isinstance(raw, dict):
             raise ValidationError("execution.profiling must be a mapping")
         backend = str(raw.get("backend", "torch")).strip()
-        if backend not in {"torch", "nsys"}:
-            raise ValidationError("execution.profiling.backend must be torch or nsys")
+        if backend not in {"torch", "nsys", "py-spy"}:
+            raise ValidationError(
+                "execution.profiling.backend must be torch, nsys or py-spy"
+            )
+        delay = raw.get("start_delay_seconds", 0)
+        rate = raw.get("rate", 100)
+        if (
+            isinstance(delay, bool)
+            or not isinstance(delay, int)
+            or not 0 <= delay <= 86400
+        ):
+            raise ValidationError(
+                "execution.profiling.start_delay_seconds must be an integer from 0 to 86400"
+            )
+        if isinstance(rate, bool) or not isinstance(rate, int) or not 1 <= rate <= 1000:
+            raise ValidationError(
+                "execution.profiling.rate must be an integer from 1 to 1000"
+            )
+        if backend != "py-spy" and (delay != 0 or rate != 100):
+            raise ValidationError(
+                "start_delay_seconds and rate currently require backend: py-spy"
+            )
+        # RunPlans serialize the legacy Torch default even for other backends.
+        if backend == "py-spy" and (
+            raw.get("call_ranges") not in (None, "100-150")
+            or raw.get("profiling_ranges") is not None
+            or raw.get("idle_seconds") is not None
+        ):
+            raise ValidationError(
+                "py-spy does not support torch call ranges or idle_seconds"
+            )
         duration = raw.get("duration_seconds", 30)
         if (
             isinstance(duration, bool)
@@ -250,6 +281,8 @@ class ProfilingSpec:
             idle_seconds=idle_seconds,
             backend=backend,
             duration_seconds=duration,
+            start_delay_seconds=delay,
+            rate=rate,
         )
 
 

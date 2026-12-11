@@ -16,6 +16,7 @@ from ..placement import (
 )
 from ..profiling.nsys import instrument as instrument_nsys
 from ..profiling.nsys import validate as validate_nsys
+from ..profiling.py_spy import instrument as instrument_py_spy
 from ..rhoai_mooncake import (
     mooncake_configmap_name,
     rhoai_mooncake_model_env,
@@ -860,6 +861,7 @@ def _rhaiis_raw_vllm_pod_spec(
     if runtime.image_pull_secrets:
         pod_spec["imagePullSecrets"] = list(runtime.image_pull_secrets)
     instrument_nsys(container_spec, pod_spec, plan)
+    instrument_py_spy(container_spec, pod_spec, plan)
     return pod_spec
 
 

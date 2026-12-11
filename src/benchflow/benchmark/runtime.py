@@ -16,6 +16,7 @@ from mlflow.store.artifact.artifact_repository_registry import get_artifact_repo
 
 from ..mlflow_compat import configure_mlflow_tracking, create_mlflow_client
 from ..ui import configure_logging, emit
+from ..profiling import reject_diagnostic_comparison
 from .comparison_metrics import build_comparison_metric_panels
 
 # Disable SSL warnings if using self-signed certificates
@@ -920,6 +921,8 @@ def run_guidellm_cli(
     model: str,
     benchmark_args: dict[str, Any],
     output_path: str = "benchmark_output.json",
+    on_load_generator_launch: Any = None,
+    on_load_generator_exit: Any = None,
 ) -> tuple[str, str]:
     output_path_obj = Path(output_path)
     cmd = build_guidellm_v07_command(
@@ -946,12 +949,17 @@ def run_guidellm_cli(
                 errors="replace",
             )
 
-            for line in process.stdout:
-                emit(line, end="")
-                log_file.write(line)
-                log_file.flush()
-
-            return_code = process.wait()
+            try:
+                if on_load_generator_launch is not None:
+                    on_load_generator_launch()
+                for line in process.stdout:
+                    emit(line, end="")
+                    log_file.write(line)
+                    log_file.flush()
+                return_code = process.wait()
+            finally:
+                if on_load_generator_exit is not None:
+                    on_load_generator_exit()
 
             if return_code != 0:
                 logger.error(f"Guidellm command failed with return code {return_code}")
@@ -1124,6 +1132,8 @@ def _run_and_process_benchmark(
     model: str,
     benchmark_args: dict[str, Any],
     output_dir: str,
+    on_load_generator_launch: Any = None,
+    on_load_generator_exit: Any = None,
 ) -> tuple:
     """Helper to run guidellm and process results."""
     Path(output_dir).mkdir(parents=True, exist_ok=True)
@@ -1134,6 +1144,15 @@ def _run_and_process_benchmark(
         model=model,
         benchmark_args=benchmark_args,
         output_path=output_json,
+        **(
+            {
+                "on_load_generator_launch": on_load_generator_launch,
+                "on_load_generator_exit": on_load_generator_exit,
+            }
+            if on_load_generator_launch is not None
+            or on_load_generator_exit is not None
+            else {}
+        ),
     )
 
     benchmarks = []
@@ -1164,8 +1183,18 @@ def run_benchmark_without_mlflow(
     runtime_args: str = "",
     replicas: int = 1,
     on_measurement_start: Any = None,
+    on_load_generator_launch: Any = None,
+    on_load_generator_exit: Any = None,
 ) -> str:
     """Run benchmark without MLflow tracking, saving results to specified directory."""
+    launch_hooks = (
+        {
+            "on_load_generator_launch": on_load_generator_launch,
+            "on_load_generator_exit": on_load_generator_exit,
+        }
+        if on_load_generator_launch is not None or on_load_generator_exit is not None
+        else {}
+    )
     load_values = _guidellm_load_values(benchmark_args)
     load_values_text = _rates_to_string(load_values)
     logger.info("Running benchmark without MLflow tracking")
@@ -1209,6 +1238,7 @@ def run_benchmark_without_mlflow(
                 model=model,
                 benchmark_args=iteration_args,
                 output_path=output_json,
+                **launch_hooks,
             )
 
             benchmarks = []
@@ -1252,6 +1282,7 @@ def run_benchmark_without_mlflow(
         model=model,
         benchmark_args=benchmark_args,
         output_dir=output_dir,
+        **launch_hooks,
     )
 
     for i, benchmark in enumerate(benchmarks):
@@ -1283,7 +1314,17 @@ def run_benchmark_with_mlflow(
     decode_replicas: str = "N/A",
     output_dir: str | None = None,
     on_measurement_start: Any = None,
+    on_load_generator_launch: Any = None,
+    on_load_generator_exit: Any = None,
 ) -> str:
+    launch_hooks = (
+        {
+            "on_load_generator_launch": on_load_generator_launch,
+            "on_load_generator_exit": on_load_generator_exit,
+        }
+        if on_load_generator_launch is not None or on_load_generator_exit is not None
+        else {}
+    )
     configure_mlflow_tracking(mlflow_tracking_uri)
 
     mlflow.set_experiment(experiment_name)
@@ -1453,6 +1494,7 @@ def run_benchmark_with_mlflow(
                             model=model,
                             benchmark_args=iteration_args,
                             output_path=output_json,
+                            **launch_hooks,
                         )
 
                         # Process results
@@ -1549,6 +1591,7 @@ def run_benchmark_with_mlflow(
                     model=model,
                     benchmark_args=benchmark_args,
                     output_dir=output_dir or "/tmp",
+                    **launch_hooks,
                 )
 
                 if not benchmarks:
@@ -1623,6 +1666,7 @@ def fetch_mlflow_runs(run_ids: list, mlflow_tracking_uri: str = None) -> list:
 
             params = run.data.params
             tags = run.data.tags
+            reject_diagnostic_comparison(tags)
 
             # Compose version with epp tag first, then deployment profile.
             base_version = params.get("version", "unknown")

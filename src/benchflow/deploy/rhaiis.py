@@ -99,6 +99,19 @@ def deploy_rhaiis(
     workload_name = rhaiis_raw_vllm_deployment_name(plan)
     workload_kind = rhaiis_raw_vllm_workload_kind(plan)
     manifests = render_rhaiis_raw_vllm_manifests(plan)
+    from ..profiling.py_spy import enabled as py_spy_enabled, SERVICE_ACCOUNT
+
+    if py_spy_enabled(plan):
+        account = run_command(
+            [kubectl_cmd, "get", "serviceaccount", SERVICE_ACCOUNT, "-n", namespace],
+            capture_output=True,
+            check=False,
+        )
+        if account.returncode:
+            raise CommandError(
+                "Python profiling security is not installed; run bflow bootstrap "
+                "with the updated BenchFlow image on this target cluster"
+            )
 
     if skip_if_exists and _workload_exists(
         namespace, workload_kind, workload_name, kubectl_cmd
