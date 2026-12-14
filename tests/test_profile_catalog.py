@@ -212,8 +212,9 @@ def test_catalog_priority_and_same_name_inheritance(tmp_path, monkeypatch):
     checkout = _checkout(tmp_path / "checkout")
     first = tmp_path / "env-one"
     second = tmp_path / "env-two"
+    default_dir = tmp_path / "team profiles"
     explicit = tmp_path / "explicit"
-    for directory in (first, second, explicit):
+    for directory in (first, second, default_dir, explicit):
         directory.mkdir()
 
     def overlay(root, label):
@@ -223,6 +224,7 @@ def test_catalog_priority_and_same_name_inheritance(tmp_path, monkeypatch):
         (checkout, "SOURCE"),
         (first, "FIRST"),
         (second, "SECOND"),
+        (default_dir, "TEAM"),
         (explicit, "CLI"),
     ):
         overlay(root, marker)
@@ -230,6 +232,7 @@ def test_catalog_priority_and_same_name_inheritance(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "BENCHFLOW_PROFILES_PATH", os.pathsep.join(map(str, (first, second)))
     )
+    monkeypatch.setenv("BENCHFLOW_PROFILES_DIR", "")
 
     def environment(root=None):
         return named_document("vllm", "deployment", root).data["spec"]["runtime"]["env"]
@@ -240,6 +243,13 @@ def test_catalog_priority_and_same_name_inheritance(tmp_path, monkeypatch):
         "FIRST": "FIRST",
         "SECOND": "SECOND",
     }
+    monkeypatch.setenv("BENCHFLOW_PROFILES_DIR", str(default_dir))
+    assert environment() == {"USER": "benchflow", "SOURCE": "SOURCE", "TEAM": "TEAM"}
+    missing = tmp_path / "missing"
+    monkeypatch.setenv("BENCHFLOW_PROFILES_DIR", str(missing))
+    with pytest.raises(ValidationError) as error:
+        environment()
+    assert str(error.value) == f"Profiles directory does not exist: {missing}"
     assert environment(explicit) == {
         "USER": "benchflow",
         "SOURCE": "SOURCE",

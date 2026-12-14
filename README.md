@@ -47,7 +47,7 @@ On an onboarded cluster, submit the saved plan with `bflow experiment run runpla
 
 To see where vLLM workers spend time during a GuideLLM, AIPerf or AgentX run, enable a delayed py-spy capture. Its stacks and function summaries are available in the local bundle and in MLflow. [Python profiling guide](docs/site/guides/python-profiling.rst)
 
-Deploy a model with a deployment profile, collect pod logs by label, or query Prometheus for a time range. The results use the same bundle as a managed experiment. A source install picks up the checkout’s `profiles/` overrides. Use `--profiles-dir ./team-profiles` to select your own catalog from any installation. Hardware-specific tracing and KV fallback studies use an additional catalog. [Commands and required inputs](docs/site/concepts/execution.rst) · [Standalone examples](docs/site/guides/lifecycle.rst) · [Studies](studies/README.md)
+Deploy a model with a deployment profile, collect pod logs by label, or query Prometheus for a time range. The results use the same bundle as a managed experiment. A source install picks up the checkout’s `profiles/` overrides. Set `BENCHFLOW_PROFILES_DIR` to your catalog’s absolute path, or use `--profiles-dir` for one command. Hardware-specific tracing and KV fallback studies use an additional catalog. [Commands and required inputs](docs/site/concepts/execution.rst) · [Standalone examples](docs/site/guides/lifecycle.rst) · [Studies](studies/README.md)
 
 ## Documentation and development
 

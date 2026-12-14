@@ -1,4 +1,4 @@
-"""Keep local test runs independent of the operator's tracking configuration."""
+"""Isolate local tests from the operator's profile catalogs and tracking store."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,6 +23,8 @@ def pytest_configure(config):
     config.add_cleanup(store.cleanup)
     config.add_cleanup(environment.undo)
     for name in (
+        "BENCHFLOW_PROFILES_DIR",
+        "BENCHFLOW_PROFILES_PATH",
         "MLFLOW_WORKSPACE",
         "MLFLOW_WORKSPACE_STORE_URI",
         "MLFLOW_REGISTRY_URI",

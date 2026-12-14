@@ -65,18 +65,9 @@ def test_sealed_plan_outlives_catalog_and_registry(
             }
         )
     )
+    monkeypatch.setenv("BENCHFLOW_PROFILES_DIR", str(overrides))
     saved = tmp_path / "plan.json"
-    saved.write_text(
-        command(
-            "experiment",
-            "resolve",
-            str(source),
-            "--profiles-dir",
-            str(overrides),
-            "--format",
-            "json",
-        )
-    )
+    saved.write_text(command("experiment", "resolve", str(source), "--format", "json"))
     original = json.loads(saved.read_text())
     assert original["deployment"]["runtime"]["replicas"] == 3
     assert original["replay"]["runner_image"].endswith("@" + replay_origins[2])

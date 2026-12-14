@@ -8,9 +8,9 @@ file from a user or checkout catalog. Shipped paths are relative to the installe
 catalog. Each profile is identified by its kind and name.
 BenchFlow takes the first matching definition in this order.
 
-1. The directory given by ``--profiles-dir``, or the directories in
-   ``BENCHFLOW_PROFILES_PATH`` from left to right. An explicit directory
-   replaces the environment list for that command.
+1. The directory given by ``--profiles-dir`` for this command, or by
+   ``BENCHFLOW_PROFILES_DIR`` for the shell. If both are unset, BenchFlow uses
+   the directories in ``BENCHFLOW_PROFILES_PATH`` from left to right.
 2. The ``profiles/`` directory of the BenchFlow checkout containing the current
    working directory. Outside a checkout, an editable or local-directory pip
    install also uses its source checkout while it is available.
@@ -35,7 +35,8 @@ inside a directory named ``team-profiles``.
 
 .. code-block:: bash
 
-   bflow profiles show team-vllm --profiles-dir ./team-profiles
+   export BENCHFLOW_PROFILES_DIR="$PWD/team-profiles"
+   bflow profiles show team-vllm
    bflow experiment resolve smoke.yaml --set overrides.scale.replicas=2
 
 Mappings merge by key, lists replace the inherited list and ``null`` removes
@@ -45,7 +46,11 @@ same ``metadata.name`` as its parent and set ``extends`` to that name. It
 inherits the next lower-priority definition. Put checkout overrides in
 ``profiles/``. The built-in definitions live in
 ``src/benchflow/assets/profiles/`` and are included in the wheel.
-Separate environment directories with ``:`` on Unix or ``;`` on Windows.
+Use an absolute path for ``BENCHFLOW_PROFILES_DIR`` to keep using the same
+catalog when you change working directories. For multiple directories,
+separate entries in ``BENCHFLOW_PROFILES_PATH`` with ``:`` on Unix or ``;``
+on Windows. A missing catalog is reported when a command looks up profiles.
+Saved RunPlans use the profiles recorded at resolution.
 
 ``--set`` accepts YAML values under ``overrides``, ``model_overrides``, ``stages``,
 ``mlflow``, ``execution``, ``target`` and ``target_cluster``. You can also set

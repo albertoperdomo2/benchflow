@@ -13,7 +13,8 @@ def profile_option(func):
     return click.option(
         "--profiles-dir",
         type=click.Path(exists=True, file_okay=False, path_type=Path),
-        help="Look here first for profiles. Replaces BENCHFLOW_PROFILES_PATH for this command.",
+        help="Look here first for profiles. Overrides BENCHFLOW_PROFILES_DIR and "
+        "BENCHFLOW_PROFILES_PATH.",
     )(func)
 
 

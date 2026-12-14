@@ -64,9 +64,10 @@ class ProfileDocument:
 def _roots(
     extra: Path | None, file: Path | None = None
 ) -> tuple[list[Path], Path | None]:
+    directory = extra or os.environ.get("BENCHFLOW_PROFILES_DIR")
     user = (
-        [extra]
-        if extra is not None
+        [Path(directory)]
+        if directory
         else [
             Path(p)
             for p in os.environ.get("BENCHFLOW_PROFILES_PATH", "").split(os.pathsep)

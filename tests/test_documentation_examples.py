@@ -85,12 +85,9 @@ def test_quickstarts_from_the_public_site(tmp_path, monkeypatch, replay_origins)
     Path("team-profiles/profile.yaml").write_text(
         _block("concepts/profiles.rst", "yaml")
     )
-    assert (
-        yaml.safe_load(
-            _bflow("profiles", "show", "team-vllm", "--profiles-dir", "team-profiles")
-        )["spec"]["runtime"]["replicas"]
-        == 1
-    )
+    monkeypatch.setenv("BENCHFLOW_PROFILES_DIR", str(tmp_path / "team-profiles"))
+    shown = yaml.safe_load(_bflow("profiles", "show", "team-vllm"))
+    assert shown["spec"]["runtime"]["replicas"] == 1
 
 
 def test_existing_endpoint_quickstart_uses_the_local_runner(tmp_path, monkeypatch):

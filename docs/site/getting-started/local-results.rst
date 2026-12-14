@@ -13,8 +13,9 @@ includes the deployment, benchmark, collection and plotting profiles.
    $ bflow --help
 
 For development, run ``python -m pip install -e .`` from a checkout and put
-local profile overrides in its ``profiles/`` directory. From either installation
-you can select another directory with ``--profiles-dir``.
+local profile overrides in its ``profiles/`` directory. From either installation,
+set ``BENCHFLOW_PROFILES_DIR`` to your catalog's absolute path, or select a
+directory for one command with ``--profiles-dir``.
 
 .. _existing-endpoint-quickstart:
 
