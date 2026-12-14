@@ -1886,6 +1886,7 @@ def list_profile_entries(
 # Resolve Experiment sources written before the direct-serving platform was renamed.
 _RENAMED_DEPLOYMENT_PROFILES = {
     "rhaiis-raw-vllm": "vllm",
+    "rhaiis-py-spy-smoke": "vllm-py-spy-smoke",
     "rhaiis-glm-5-2-fp8-h200-node2": "vllm-glm-5-2-fp8-h200-node2",
     "rhaiis-kimi-k3-tp8-dp4-ep32": "vllm-kimi-k3-tp8-dp4-ep32",
 }

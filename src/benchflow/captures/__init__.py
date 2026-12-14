@@ -165,6 +165,11 @@ class Captures:
 
         return window
 
+    def load_launch_callback(self) -> Callable[[], None] | None:
+        if any(session.phase is Phase.LOAD_LAUNCH for session in self.sessions):
+            return lambda: self.start(Phase.LOAD_LAUNCH)
+        return None
+
     def prepare(self) -> None:
         self.start(Phase.BEFORE_LOAD)
         for session in self.sessions:

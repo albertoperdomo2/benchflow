@@ -22,9 +22,7 @@ from ..contracts.benchmark import (
 )
 from ..contracts.models import AiperfBenchmarkSpec, ValidationError
 from ..ui import detail, step
-from .common import (
-    BenchmarkRunFailed,
-)
+from .common import BenchmarkRunFailed, load_process_window
 from .cli_args import render_cli_args
 
 
@@ -291,14 +289,13 @@ def run_benchmark(
     else:
         detail("AIPerf dataset: synthetic")
     detail(f"Artifact directory: {artifact_dir}")
-    if on_load_generator_launch is not None:
-        on_load_generator_launch()
+    window = load_process_window(on_load_generator_launch, native_process)
     if on_measurement_start is not None:
         on_measurement_start()
     _run_subprocess(
         command,
         env=benchmark_env,
-        **({"native_process": native_process} if native_process else {}),
+        **({"native_process": window} if window else {}),
         **({"timeout": aiperf.max_seconds} if tool == "agentx" else {}),
     )
     paths = AIPERF_READER.files(artifact_dir)

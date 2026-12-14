@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
+
 from ..accelerator import discover_plan_accelerator
 from ..cluster import CommandError, require_any_command, run_json_command
+from ..contracts.benchmark import NativeProcessWindow
 from ..contracts.models import ResolvedRunPlan
 from ..llmd_layout import LLMD_REVISION_ANNOTATION
 from ..setup.rhoai import (
@@ -22,6 +26,26 @@ class BenchmarkRunFailed(CommandError):
         super().__init__(message)
         self.start_time = start_time
         self.end_time = end_time
+
+
+def load_process_window(
+    on_launch: Callable[[], None] | None, native_process: NativeProcessWindow | None
+) -> NativeProcessWindow | None:
+    """Start run-wide captures when the first measured native process exists."""
+    if on_launch is None:
+        return native_process
+    launched = False
+
+    @contextmanager
+    def window():
+        nonlocal launched
+        with (native_process or nullcontext)():
+            if not launched:
+                launched = True
+                on_launch()
+            yield
+
+    return window
 
 
 def benchmark_version_from_plan(plan: ResolvedRunPlan) -> str:

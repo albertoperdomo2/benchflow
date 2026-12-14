@@ -182,6 +182,7 @@ def test_historical_llmd_plan_reports_pinned_version_during_validation():
     ("old", "new"),
     [
         ("rhaiis-raw-vllm", "vllm"),
+        ("rhaiis-py-spy-smoke", "vllm-py-spy-smoke"),
         ("rhaiis-glm-5-2-fp8-h200-node2", "vllm-glm-5-2-fp8-h200-node2"),
         ("rhaiis-kimi-k3-tp8-dp4-ep32", "vllm-kimi-k3-tp8-dp4-ep32"),
     ],

@@ -1,8 +1,9 @@
 Bring an existing experiment or run forward
 ===========================================
 
-Experiments reference named profiles. Existing Experiments resolve the three
-renamed profiles below. Use their current names when editing or sharing YAML. Saved RunPlans and result bundles contain their resolved inputs.
+Experiments can still use the previous deployment profile names listed below.
+Use the current names when editing or sharing YAML. Saved RunPlans and result
+bundles contain their resolved inputs.
 
 Direct vLLM deployments
 -----------------------
@@ -18,6 +19,8 @@ arguments. Custom deployment profiles for this platform use
      - Current deployment profile
    * - ``rhaiis-raw-vllm``
      - ``vllm``
+   * - ``rhaiis-py-spy-smoke``
+     - ``vllm-py-spy-smoke``
    * - ``rhaiis-glm-5-2-fp8-h200-node2``
      - ``vllm-glm-5-2-fp8-h200-node2``
    * - ``rhaiis-kimi-k3-tp8-dp4-ep32``

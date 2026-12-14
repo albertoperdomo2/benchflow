@@ -91,6 +91,11 @@ waits. Summed thread weights can exceed wall time. For a Python frame around a
 native call, the stack identifies the caller. C++ and GPU kernel execution
 require different instrumentation.
 
+On the H200 smoke run with two tensor-parallel workers, sampling at 100 Hz
+stretched a requested 15-second window to 32 seconds. At 10 Hz it completed
+in about 16 seconds. Check each pod's ``record.log`` for
+``behind in sampling`` and its ``summary.json`` for failed stack reads.
+
 Verify a serving interpreter locally
 ------------------------------------
 

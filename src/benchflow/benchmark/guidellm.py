@@ -10,6 +10,7 @@ from ..contracts.benchmark import (
     NativeProcessWindow,
 )
 from . import runtime as runtime_module
+from .common import load_process_window
 
 
 def _configure_benchmark_runtime() -> dict[str, str]:
@@ -55,8 +56,7 @@ def run_benchmark(
         environment.update(_configure_benchmark_runtime())
     environment.update(plan.benchmark.env)
     environment["GUIDELLM_OUTPUT_DIR"] = str(output_dir)
-    if on_load_generator_launch is not None:
-        on_load_generator_launch()
+    window = load_process_window(on_load_generator_launch, native_process)
     runtime_module.run_guidellm(
         target=target,
         model=plan.model.name,
@@ -66,6 +66,6 @@ def run_benchmark(
         output_dir=str(output_dir),
         before_replay_warmup=before_warmup,
         on_measurement_start=on_measurement_start,
-        **({"native_process": native_process} if native_process else {}),
+        **({"native_process": window} if window else {}),
         environment=environment,
     )

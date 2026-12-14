@@ -82,7 +82,7 @@ def _execute_local(
             target=target_url,
             output_dir=output_dir,
             on_measurement_start=start_measurement,
-            on_load_generator_launch=lambda: captures.start(Phase.LOAD_LAUNCH),
+            on_load_generator_launch=captures.load_launch_callback(),
             **({"native_process": native_process} if native_process else {}),
         )
     except BaseException as exc:

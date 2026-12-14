@@ -17,8 +17,9 @@ from click.testing import CliRunner
 from benchflow import captures
 from benchflow.bundle import load_bundle
 from benchflow.cli import cli
-from benchflow.benchmark import aiperf, runtime
+from benchflow.benchmark import aiperf, run_benchmark, runtime
 from benchflow.cluster import CommandError
+from benchflow.config.inputs import resolve_endpoint_benchmark
 from benchflow.loaders import ProfileCatalog, load_experiment, load_run_plan_data
 from benchflow.matrix import resolve_experiment_matrix
 from benchflow.models import ProfilingSpec, ValidationError
@@ -277,6 +278,52 @@ def test_aiperf_hooks_bracket_actual_process(exit_code):
     except CommandError:
         assert exit_code == 2
     assert calls == ["launch", "exit"]
+
+
+@pytest.mark.parametrize("profile", ["aiperf-smoke", "agentx"])
+@pytest.mark.parametrize("can_launch", [True, False])
+@pytest.mark.parametrize("with_profiler", [False, True])
+def test_load_capture_follows_successful_aiperf_or_agentx_spawn(
+    tmp_path, monkeypatch, profile, can_launch, with_profiler
+):
+    plan = resolve_endpoint_benchmark("http://unused.invalid", "test", profile)
+    binary = tmp_path / plan.benchmark.tool
+    interpreter = sys.executable if can_launch else tmp_path / "missing-interpreter"
+    binary.write_text(
+        f"#!{interpreter}\n"
+        "import json, os\nfrom pathlib import Path\n"
+        "output = Path(os.environ['AIPERF_ARTIFACT_DIR'], 'profile_export_aiperf.json')\n"
+        "output.write_text(json.dumps({'request_count': 1, 'metadata': {'submission_valid': True}}))\n"
+    )
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    calls = []
+    popen = aiperf.subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        calls.append("spawn")
+        return process
+
+    monkeypatch.setattr(aiperf.subprocess, "Popen", spawn)
+    options = dict(
+        plan=plan,
+        target=plan.endpoint,
+        output_dir=tmp_path / "result",
+        on_measurement_start=lambda: calls.append("measurement"),
+        on_load_generator_launch=lambda: calls.append("run capture"),
+        native_process=native_window(calls) if with_profiler else None,
+    )
+    if can_launch:
+        run_benchmark(**options)
+        captured = (
+            ["launch", "run capture", "exit"] if with_profiler else ["run capture"]
+        )
+        assert calls == ["measurement", "spawn", *captured]
+    else:
+        with pytest.raises(FileNotFoundError):
+            run_benchmark(**options)
+        assert calls == ["measurement"]
 
 
 def test_guidellm_hooks_bracket_actual_process(tmp_path, monkeypatch):
@@ -578,11 +625,25 @@ def test_profile_account_is_registered_for_workload_namespace(
     ]
 
 
-def test_guidellm_delay_excludes_separate_prewarm(tmp_path, monkeypatch):
+@pytest.mark.parametrize("can_launch", [True, False])
+@pytest.mark.parametrize("with_profiler", [False, True])
+def test_guidellm_capture_starts_once_after_prewarm_and_successful_spawn(
+    tmp_path, monkeypatch, can_launch, with_profiler
+):
     events = []
+    plan = resolve_endpoint_benchmark("http://unused.invalid", "test", "guidellm-smoke")
+    spec = plan.benchmark.guidellm
+    spec.args = {
+        "profile": {"streams": [1, 2]},
+        "data": {"prompt_tokens": "2*concurrency"},
+    }
+    spec.pre_warmup.enabled = True
+    spec.pre_warmup.args = {"rate": 1}
 
     def native(*, output_path, **_):
         events.append(Path(output_path).name)
+        if not can_launch and Path(output_path).name != "pre_warmup_output.json":
+            return [str(tmp_path / "missing-guidellm")]
         script = "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2])"
         return [
             sys.executable,
@@ -593,20 +654,26 @@ def test_guidellm_delay_excludes_separate_prewarm(tmp_path, monkeypatch):
         ]
 
     monkeypatch.setattr(runtime, "build_guidellm_v07_command", native)
-    runtime.run_guidellm(
-        target="http://unused.invalid",
-        model="test",
-        benchmark_args={},
-        output_dir=str(tmp_path),
-        pre_warmup={"enabled": True, "rate": 1},
-        native_process=native_window(events),
+    options = dict(
+        plan=plan,
+        target=plan.endpoint,
+        output_dir=tmp_path,
+        on_measurement_start=lambda: events.append("measurement"),
+        on_load_generator_launch=lambda: events.append("run capture"),
+        native_process=native_window(events) if with_profiler else None,
     )
-    assert events == [
-        "pre_warmup_output.json",
-        "benchmark_output.json",
-        "launch",
-        "exit",
-    ]
+    expected = ["pre_warmup_output.json", "measurement", "benchmark_output_rate_1.json"]
+    if can_launch:
+        run_benchmark(**options)
+        first = ["launch", "run capture", "exit"] if with_profiler else ["run capture"]
+        second = ["launch", "exit"] if with_profiler else []
+        assert events == [*expected, *first, "benchmark_output_rate_2.json", *second]
+    else:
+        with pytest.raises(
+            runtime.BenchmarkExecutionError, match="multiturn benchmark failed"
+        ):
+            run_benchmark(**options)
+        assert events == [*expected, "benchmark_output_rate_2.json"]
 
 
 def test_local_copy_failure_retains_the_exact_remote_attempt(

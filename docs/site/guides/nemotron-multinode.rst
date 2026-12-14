@@ -76,3 +76,8 @@ The ``nemotron-fs-multinode`` metrics profile samples every 15 seconds. Check
 request errors, completed sessions, per-replica traffic, positive cache readback
 and disk or CephFS pressure before interpreting a throughput difference. Ceph
 pool, OSD and MDS metrics also include activity from other workloads.
+
+The Diadochos preflight returned pool I/O, health and OSD apply/commit latency.
+MDS request counters and OSD client-operation latency counters were unavailable.
+Treat an empty series as missing data. When moving the study to another target,
+match the metrics profile's node and pool selectors to that cluster.
