@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -233,11 +234,16 @@ def test_generate_trace_distribution_report_is_standalone_html(
     assert "P95" in report
     assert "P99" in report
     assert "RHOAI 3.5 | H200 | TP 1 | PP 1 | R 1" in report
-    assert "Profiles:" in report
-    assert "\u2003\u2003• Deploy: rhoai-distributed-default-tracing" in report
-    assert "\u2003\u2003• Benchmark: aiperf-smoke" in report
-    assert "\u2003\u2003• Metrics: detailed-tracing" in report
-    assert "Workload: ISL 64 ± 0 tokens · OSL 16 ± 0 tokens" in report
+    # Plotly can serialize Unicode literally or as JSON escape sequences.
+    header = next(
+        json.loads(value)
+        for value in re.findall(r'"text"\s*:\s*("(?:[^"\\]|\\.)*")', report)
+        if "Profiles:" in value
+    )
+    assert "\u2003\u2003• Deploy: rhoai-distributed-default-tracing" in header
+    assert "\u2003\u2003• Benchmark: aiperf-smoke" in header
+    assert "\u2003\u2003• Metrics: detailed-tracing" in header
+    assert "Workload: ISL 64 ± 0 tokens · OSL 16 ± 0 tokens" in header
     assert "plotly.js" in report
 
 
