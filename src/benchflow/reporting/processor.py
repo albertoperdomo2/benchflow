@@ -19,7 +19,7 @@ from ..benchmarks.readers.guidellm import (
     parse_request_profile,
     _parse_request_data,
 )
-from ..benchmarks.load_axis import native_load
+from ..benchmarks.load_axis import PHYSICAL_AXES, labeled_load
 from .html import html_document
 from ..contracts import ValidationError
 from ..plotting import REPORT_COLOR_PALETTE
@@ -326,6 +326,12 @@ def _render_comparison_table(
             raise ValueError(
                 f"Baseline version '{baseline_version}' is not present in the comparison data"
             )
+    compare_baseline = bool(baseline_version) and axis_label in PHYSICAL_AXES
+    comparison_note = ""
+    if compare_baseline:
+        comparison_note = f" Inline Δ values compare each row to baseline version {html.escape(baseline_version)} for the same accelerator, TP, and replica shape."
+    elif baseline_version:
+        comparison_note = " Benchmark indices identify observations. Baseline deltas require recorded physical loads."
     table_df = table_df.sort_values(
         by=["intended concurrency", "accelerator", "version", "TP", "replicas"]
     )
@@ -350,7 +356,7 @@ def _render_comparison_table(
             "</tr>"
         )
         baseline_lookup: dict[tuple[str, str, str], pd.Series] = {}
-        if baseline_version is not None:
+        if compare_baseline:
             baseline_rows = group_data[group_data[baseline_column] == baseline_version]
             for _, baseline_row in baseline_rows.iterrows():
                 baseline_lookup[
@@ -391,7 +397,7 @@ def _render_comparison_table(
 <section class="benchflow-report-table-section">
   <details class="benchflow-report-table-details">
     <summary>Raw Comparison Table</summary>
-    <p>Exact benchmark metrics grouped by intended {html.escape(axis_label.lower())}.{f" Inline Δ values compare each row to baseline version {html.escape(baseline_version)} for the same accelerator, TP, and replica shape." if baseline_version else ""}</p>
+    <p>Exact benchmark metrics grouped by {html.escape(axis_label.lower())}.{comparison_note}</p>
     <div class="benchflow-report-table-shell">
       <table class="benchflow-report-table">
         {colgroup}
@@ -537,13 +543,7 @@ class BenchmarkProcessor:
         return parse_request_profile(requests_data)
 
     def _load_point(self, benchmark: dict, index: int) -> tuple[str, float]:
-        axis, value = native_load(
-            benchmark, index, Path(getattr(self, "json_path", ""))
-        )
-        label = {"request_rate": "RPS", "load_step": "Benchmark index"}.get(
-            axis, "Concurrency"
-        )
-        return label, value
+        return labeled_load(benchmark, index, Path(getattr(self, "json_path", "")))
 
     def process_benchmark_section(
         self, benchmark_run: Dict[str, Any], benchmark_index: int
@@ -1259,9 +1259,14 @@ class BenchmarkProcessor:
             row_heights = [1.8, 1.5, 1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.15]
 
         row_map: dict[int, int] = {}
-        if not has_gpu_rows:
-            del subplot_titles[1:3]
-        if self.comparison_metric_panels or not has_gpu_rows:
+        hidden_rows = (
+            {2, 3}
+            if not has_gpu_rows
+            else ({2} if axis_label not in PHYSICAL_AXES else set())
+        )
+        for row in sorted(hidden_rows, reverse=True):
+            del subplot_titles[row - 1]
+        if self.comparison_metric_panels or hidden_rows:
             section_spacer_before = (
                 {4, 7, 8, 9, 10} if has_ttft_distribution else {4, 6, 7, 8, 9}
             )
@@ -1271,7 +1276,7 @@ class BenchmarkProcessor:
                 zip(specs, row_heights, strict=True),
                 start=1,
             ):
-                if not has_gpu_rows and logical_row in (2, 3):
+                if logical_row in hidden_rows:
                     continue
                 if (
                     self.comparison_metric_panels
@@ -1369,7 +1374,7 @@ class BenchmarkProcessor:
             ] / filtered_data["intended concurrency"].replace(0, pd.NA)
             filtered_data["throughput_per_concurrency"] = filtered_data[
                 "throughput_per_concurrency"
-            ].where(filtered_data["load axis"].isin(["RPS", "Concurrency"]))
+            ].where(filtered_data["load axis"].isin(PHYSICAL_AXES))
 
         # Collect all configurations for consistent coloring
         all_configs = set()
@@ -1883,7 +1888,7 @@ class BenchmarkProcessor:
         axis_labels = [
             (_plot_row(row), col, x_label, y_label)
             for row, col, x_label, y_label in axis_labels
-            if has_gpu_rows or row not in (2, 3)
+            if row not in hidden_rows
         ]
         if metric_start_row is not None:
             for panel_index, panel in enumerate(self.comparison_metric_panels):
@@ -2005,13 +2010,11 @@ class BenchmarkProcessor:
             )
 
         legend_positions = [("legend", _row_top(_plot_row(1)))]
-        if has_gpu_rows:
-            legend_positions.extend(
-                [
-                    ("legend2", _row_top(_plot_row(2))),
-                    ("legend3", _row_top(_plot_row(3))),
-                ]
-            )
+        for logical_row in (2, 3):
+            if logical_row not in hidden_rows:
+                legend_positions.append(
+                    (f"legend{logical_row}", _row_top(_plot_row(logical_row)))
+                )
         if has_ttft_distribution:
             legend_positions.extend(
                 [

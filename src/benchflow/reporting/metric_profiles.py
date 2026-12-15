@@ -9,6 +9,7 @@ from typing import Any
 from ..config.profiles import file_document
 
 from ..contracts import ValidationError
+from .timeline import archive_origin, elapsed_minutes
 
 
 _QUERY_RATE_INTERVAL = "5m"
@@ -474,30 +475,6 @@ def _metric_name_and_points_for_spec(
     return metric_name, [], False
 
 
-def _run_start_timestamp(metrics_dir: Path, points: list[dict[str, Any]]) -> float:
-    summary_path = metrics_dir / "metrics_summary.json"
-    if summary_path.exists():
-        try:
-            summary = _load_json(summary_path)
-            start = str(summary.get("benchmark_start_time") or "")
-            if start:
-                from datetime import datetime, timezone
-
-                return (
-                    datetime.fromisoformat(start.replace("Z", "+00:00"))
-                    .astimezone(timezone.utc)
-                    .timestamp()
-                )
-        except Exception:  # noqa: BLE001
-            pass
-    timestamps = [
-        float(point["timestamp"])
-        for point in points
-        if isinstance(point, dict) and point.get("timestamp") is not None
-    ]
-    return min(timestamps) if timestamps else 0.0
-
-
 def _series_group_key(point: dict[str, Any]) -> str:
     labels = point.get("labels") or {}
     if isinstance(labels, dict) and labels:
@@ -558,18 +535,18 @@ def _append_averaged_point(
     grouped.setdefault(trace_name, {}).setdefault(timestamp, []).append(value)
 
 
-def build_metric_panel(
+def _build_metric_panel(
     *,
     spec: ReportMetricSpec,
-    archives: list[tuple[str, Path | None]],
+    archives: list[tuple[str, Path | None, float | None]],
 ) -> ComparisonMetricPanel:
     missing_runs: list[str] = []
     first_metric_name: str | None = None
     grouped_values: dict[str, dict[float, list[float]]] = {}
     trace_yaxis: dict[str, str] = {}
 
-    for run_label, metrics_dir in archives:
-        if metrics_dir is None:
+    for run_label, metrics_dir, origin in archives:
+        if metrics_dir is None or origin is None:
             missing_runs.append(run_label)
             continue
         metric_name, points, used_fallback = _metric_name_and_points_for_spec(
@@ -584,7 +561,6 @@ def build_metric_panel(
             missing_runs.append(run_label)
             continue
 
-        start_timestamp = _run_start_timestamp(metrics_dir, points)
         yaxis_title = _inferred_yaxis(metric_name, spec)
         value_scale = _inferred_scale(metric_name, spec)
         for series, bucket in _group_points(points).items():
@@ -603,7 +579,7 @@ def build_metric_panel(
             trace_yaxis[trace_name] = yaxis_title
             for point in bucket["points"]:
                 try:
-                    timestamp = (float(point["timestamp"]) - start_timestamp) / 60.0
+                    timestamp = elapsed_minutes(float(point["timestamp"]), origin)
                     value = float(point["value"]) * value_scale
                 except (KeyError, TypeError, ValueError):
                     continue
@@ -658,78 +634,6 @@ def build_metric_panel(
     )
 
 
-def _build_run_metric_panel(
-    *,
-    spec: ReportMetricSpec,
-    metrics_dir: Path,
-) -> ComparisonMetricPanel:
-    metric_name, points, used_fallback = _metric_name_and_points_for_spec(
-        metrics_dir, spec
-    )
-    trace_yaxis: dict[str, str] = {}
-    grouped_values: dict[str, dict[float, list[float]]] = {}
-
-    if metric_name and points:
-        start_timestamp = _run_start_timestamp(metrics_dir, points)
-        yaxis_title = _inferred_yaxis(metric_name, spec)
-        value_scale = _inferred_scale(metric_name, spec)
-        for series, bucket in _group_points(points).items():
-            labels = dict(bucket.get("labels") or {})
-            trace_name = _trace_name(
-                spec=spec,
-                labels=labels,
-                series=series,
-                version_label="",
-                series_template=(
-                    spec.fallback_series_template
-                    if used_fallback and spec.fallback_series_template
-                    else None
-                ),
-            )
-            trace_yaxis[trace_name] = yaxis_title
-            for point in bucket["points"]:
-                try:
-                    timestamp = (float(point["timestamp"]) - start_timestamp) / 60.0
-                    value = float(point["value"]) * value_scale
-                except (KeyError, TypeError, ValueError):
-                    continue
-                _append_averaged_point(
-                    grouped_values,
-                    trace_name=trace_name,
-                    timestamp=timestamp,
-                    value=value,
-                )
-
-    traces: list[ComparisonMetricTrace] = []
-    for trace_name, points_by_timestamp in sorted(grouped_values.items()):
-        timestamps = sorted(points_by_timestamp)
-        traces.append(
-            ComparisonMetricTrace(
-                name=trace_name,
-                x=timestamps,
-                y=[
-                    sum(points_by_timestamp[timestamp])
-                    / len(points_by_timestamp[timestamp])
-                    for timestamp in timestamps
-                ],
-                yaxis_title=trace_yaxis.get(
-                    trace_name,
-                    _inferred_yaxis(metric_name or spec.metric or spec.name, spec),
-                ),
-            )
-        )
-
-    return ComparisonMetricPanel(
-        title=spec.title
-        or _humanize_metric_name(metric_name or spec.metric or spec.name),
-        description=spec.description,
-        yaxis_title=_inferred_yaxis(metric_name or spec.metric or spec.name, spec),
-        traces=traces,
-        missing_runs=[] if traces else ["local artifacts"],
-        reference_lines=list(spec.reference_lines),
-    )
-
-
 def find_metrics_artifacts_dir(root: Path) -> Path | None:
     for candidate in (
         root,
@@ -742,13 +646,15 @@ def find_metrics_artifacts_dir(root: Path) -> Path | None:
     return None
 
 
-def build_run_metric_panels(
-    *,
+def build_metric_panels(
     spec: ReportMetricsSpec,
-    metrics_dir: Path,
+    archives: list[tuple[str, Path | None, dict | None]],
 ) -> list[ComparisonMetricPanel]:
-    panels = [
-        _build_run_metric_panel(spec=metric, metrics_dir=metrics_dir)
+    timed_archives = [
+        (label, path, archive_origin(path, window) if path is not None else None)
+        for label, path, window in archives
+    ]
+    return [
+        _build_metric_panel(spec=metric, archives=timed_archives)
         for metric in spec.metrics
     ]
-    return [panel for panel in panels if panel.traces]

@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 
 BENCHMARK_INDEX_KEY = "_benchflow_benchmark_index"
+INDEX_AXIS = "Benchmark index"
+PHYSICAL_AXES = ("Concurrency", "RPS")
 
 
 def _get_nested(data: dict[str, Any], *keys: str, default: Any = None) -> Any:
@@ -103,11 +105,16 @@ def is_rate_based_benchmark(benchmark_run: dict[str, Any]) -> bool:
     return native_load(benchmark_run, 0)[0] == "request_rate"
 
 
+def labeled_load(
+    benchmark: dict, index: int, path: Path | None = None
+) -> tuple[str, float]:
+    axis, value = native_load(benchmark, index, path)
+    label = {"request_rate": "RPS", "load_step": INDEX_AXIS}.get(axis, "Concurrency")
+    return label, value
+
+
 def benchmark_axis_label(benchmark_run: dict[str, Any], benchmark_index: int) -> str:
-    axis, _ = native_load(benchmark_run, benchmark_index)
-    return {"request_rate": "RPS", "load_step": "Benchmark index"}.get(
-        axis, "Concurrency"
-    )
+    return labeled_load(benchmark_run, benchmark_index)[0]
 
 
 def format_load_value(value: Any) -> str:

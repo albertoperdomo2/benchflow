@@ -18,7 +18,7 @@ from ..reporting.guidellm import (
     select_ccdf_levels,
     temporal_bins,
 )
-from ..benchmarks.load_axis import format_load_value
+from ..benchmarks.load_axis import INDEX_AXIS, PHYSICAL_AXES, format_load_value
 
 
 PLOTLY_CONFIG = {
@@ -62,7 +62,7 @@ def target_load_axis_title(rows: list[dict], *, per_gpu: bool = False) -> str:
         return "Target RPS per GPU" if per_gpu else "Target RPS"
     if axis_label == "Concurrency":
         return "Target concurrency per GPU" if per_gpu else "Target concurrency"
-    return f"Target {axis_label.lower()} per GPU" if per_gpu else f"Target {axis_label}"
+    return axis_label
 
 
 def load_hover_label(rows: list[dict]) -> str:
@@ -118,27 +118,20 @@ def apply_layout(
     return fig
 
 
-def apply_log_concurrency_axis(
-    fig: go.Figure, axis: str, concurrency: np.ndarray
-) -> None:
-    tickvals = list(concurrency)
-    ticktext = [
-        str(int(value)) if abs(value - round(value)) < 1e-9 else f"{value:g}"
-        for value in concurrency
-    ]
-    kwargs = {
-        "type": "log",
-        "tickmode": "array",
-        "tickvals": tickvals,
-        "ticktext": ticktext,
-        "showgrid": True,
-        "gridcolor": "rgba(0,0,0,0.08)",
-        "zeroline": False,
-    }
-    if axis == "x":
-        fig.update_xaxes(**kwargs)
-    else:
-        fig.update_yaxes(**kwargs)
+def apply_load_axis(fig: go.Figure, rows: list[dict], coordinates: np.ndarray) -> None:
+    # Index zero and a configured zero load must remain visible.
+    positive_physical = load_axis_label(rows) in PHYSICAL_AXES and np.all(
+        coordinates > 0
+    )
+    fig.update_xaxes(
+        type="log" if positive_physical else "linear",
+        tickmode="array",
+        tickvals=list(coordinates),
+        ticktext=[format_load_value(value) for value in coordinates],
+        showgrid=True,
+        gridcolor="rgba(0,0,0,0.08)",
+        zeroline=False,
+    )
 
 
 def discrete_colorscale(colors: list[str]) -> list[list[float | str]]:
@@ -225,7 +218,7 @@ def build_tail_amplification(rows: list[dict]) -> go.Figure:
             marker={"symbol": symbol, "size": 8},
             hovertemplate=f"{hover_label}=%{{x}}<br>{name}=%{{y:.2f}}<extra></extra>",
         )
-    apply_log_concurrency_axis(fig, "x", concurrency)
+    apply_load_axis(fig, rows, concurrency)
     fig.update_xaxes(title_text=target_load_axis_title(rows))
     fig.update_yaxes(
         title_text="Tail amplification ratio (pXX/p50)",
@@ -254,7 +247,7 @@ def build_ttft_tpot_coupling(rows: list[dict]) -> go.Figure:
         showlegend=False,
     )
     fig.add_hline(y=0.0, line_dash="dash", line_color=COLORS["gray"], line_width=1)
-    apply_log_concurrency_axis(fig, "x", concurrency)
+    apply_load_axis(fig, rows, concurrency)
     fig.update_xaxes(title_text=target_load_axis_title(rows))
     fig.update_yaxes(
         title_text="Correlation: TTFT vs TPOT",
@@ -274,7 +267,9 @@ def build_ttft_ccdf(rows: list[dict]) -> go.Figure:
     row_by_concurrency = {row["concurrency"]: row for row in rows}
     colors = [COLORS["blue"], COLORS["orange"], COLORS["green"], COLORS["red"]]
     symbols = ["circle", "square", "triangle-up", "triangle-down"]
-    level_prefix = "RPS" if load_axis_label(rows) == "RPS" else "C"
+    level_prefix = {"Concurrency": "C", INDEX_AXIS: "#"}.get(
+        load_axis_label(rows), "RPS"
+    )
 
     fig = go.Figure()
     for level, color, symbol in zip(levels, colors, symbols):
@@ -471,7 +466,7 @@ def build_request_throughput(rows: list[dict]) -> go.Figure:
         hovertemplate=f"{hover_label}=%{{x}}<br>Total req/s=%{{y:.3f}}<extra></extra>",
         showlegend=False,
     )
-    apply_log_concurrency_axis(fig, "x", concurrency)
+    apply_load_axis(fig, rows, concurrency)
     fig.update_xaxes(title_text=target_load_axis_title(rows))
     fig.update_yaxes(
         title_text="Total request throughput (req/s)",
@@ -519,7 +514,7 @@ def build_delivered_token_throughput(rows: list[dict]) -> go.Figure:
             name=name,
             hovertemplate=f"{hover_label}=%{{x}}<br>{name}=%{{y:.3f}} k tok/s<extra></extra>",
         )
-    apply_log_concurrency_axis(fig, "x", concurrency)
+    apply_load_axis(fig, rows, concurrency)
     fig.update_xaxes(title_text=target_load_axis_title(rows))
     fig.update_yaxes(
         title_text="Delivered token throughput (k tok/s)",
@@ -533,45 +528,50 @@ def build_delivered_token_throughput(rows: list[dict]) -> go.Figure:
     )
 
 
-def build_scaling_efficiency(rows: list[dict]) -> go.Figure:
-    concurrency = np.asarray([row["concurrency"] for row in rows], dtype=float)
-    baseline = min(rows, key=lambda row: row["concurrency"])
+def build_scaling_efficiency(rows: list[dict]) -> go.Figure | None:
+    if load_axis_label(rows) not in PHYSICAL_AXES:
+        return None
+    rows = sorted(
+        (row for row in rows if row["concurrency"] > 0),
+        key=lambda row: row["concurrency"],
+    )
+    if len({row["concurrency"] for row in rows}) < 2:
+        return None
+    baseline = rows[0]
     hover_label = load_hover_label(rows)
-    baseline_load = baseline["concurrency"] or 1.0
-
-    def efficiency(metric: str) -> list[float]:
-        baseline_rate = baseline[metric]
-        return [
-            row[metric] * baseline_load / (baseline_rate * row["concurrency"])
-            if baseline_rate > 0 and row["concurrency"] > 0
-            else np.nan
-            for row in rows
-        ]
-
-    req_eff = efficiency("raw_success_rps")
-    tok_eff = efficiency("successful_output_toksps")
-
+    coordinates = np.asarray([row["concurrency"] for row in rows])
     fig = go.Figure()
-    fig.add_scatter(
-        x=concurrency,
-        y=req_eff,
-        mode="lines+markers",
-        line={"color": COLORS["gray"], "width": 2},
-        marker={"size": 8},
-        name="Req/s",
-        hovertemplate=f"{hover_label}=%{{x}}<br>Req/s efficiency=%{{y:.3f}}<extra></extra>",
-    )
-    fig.add_scatter(
-        x=concurrency,
-        y=tok_eff,
-        mode="lines+markers",
-        line={"color": COLORS["orange"], "width": 2},
-        marker={"size": 8, "symbol": "square"},
-        name="Output tok/s",
-        hovertemplate=f"{hover_label}=%{{x}}<br>Output tok/s efficiency=%{{y:.3f}}<extra></extra>",
-    )
+    for key, name, color, symbol in (
+        ("raw_success_rps", "Req/s", COLORS["gray"], "circle"),
+        ("successful_output_toksps", "Output tok/s", COLORS["orange"], "square"),
+    ):
+        if not (
+            np.isfinite(baseline[key])
+            and baseline[key] > 0
+            and any(
+                row["concurrency"] > baseline["concurrency"] and np.isfinite(row[key])
+                for row in rows
+            )
+        ):
+            continue
+        fig.add_scatter(
+            x=coordinates,
+            y=[
+                row[key]
+                * baseline["concurrency"]
+                / (baseline[key] * row["concurrency"])
+                for row in rows
+            ],
+            mode="lines+markers",
+            line={"color": color, "width": 2},
+            marker={"size": 8, "symbol": symbol},
+            name=name,
+            hovertemplate=f"{hover_label}=%{{x}}<br>{name} efficiency=%{{y:.3f}}<extra></extra>",
+        )
+    if not fig.data:
+        return None
     fig.add_hline(y=1.0, line_dash="dash", line_color=COLORS["gray"], line_width=1)
-    apply_log_concurrency_axis(fig, "x", concurrency)
+    apply_load_axis(fig, rows, coordinates)
     fig.update_xaxes(title_text=target_load_axis_title(rows))
     fig.update_yaxes(
         title_text="Scaling efficiency = observed / linear baseline",
@@ -581,7 +581,7 @@ def build_scaling_efficiency(rows: list[dict]) -> go.Figure:
     return apply_layout(
         fig,
         title="(j) Scaling Efficiency",
-        subtitle=f"Computed as throughput / (baseline throughput x target {load_axis_label(rows).lower()} ratio), shown for req/s and output tok/s. Values closer to 1 are better.",
+        subtitle=f"Throughput relative to linear scaling from {hover_label}={row_load_label(baseline)}. A value of 1 matches linear scaling.",
     )
 
 
@@ -607,7 +607,7 @@ def build_per_request_decode_rate(rows: list[dict]) -> go.Figure:
         name="p05",
         hovertemplate=f"{hover_label}=%{{x}}<br>p05=%{{y:.2f}} output tok/s<extra></extra>",
     )
-    apply_log_concurrency_axis(fig, "x", concurrency)
+    apply_load_axis(fig, rows, concurrency)
     fig.update_xaxes(title_text=target_load_axis_title(rows))
     fig.update_yaxes(
         title_text="Per-request decode rate (output tok/s)",
@@ -650,7 +650,9 @@ def build_best_concurrency_sweep(
     _, best_concurrency = compute_slo_sweep(rows, ttft_thresholds, itl_thresholds)
     unique_concurrency = sorted({float(row["concurrency"]) for row in rows})
     axis_label = load_axis_label(rows)
-    best_axis_title = "Best RPS" if axis_label == "RPS" else "Best concurrency"
+    best_axis_title = (
+        "Best RPS" if axis_label == "RPS" else f"Best {axis_label.lower()}"
+    )
     palette = [
         COLORS["blue"],
         COLORS["orange"],
@@ -710,7 +712,7 @@ def build_scheduler_queue_wait(rows: list[dict]) -> go.Figure:
         name="p95",
         hovertemplate=f"{hover_label}=%{{x}}<br>Queue wait p95=%{{y:.4f}} s<extra></extra>",
     )
-    apply_log_concurrency_axis(fig, "x", concurrency)
+    apply_load_axis(fig, rows, concurrency)
     fig.update_xaxes(title_text=target_load_axis_title(rows))
     fig.update_yaxes(
         type="log",
@@ -747,7 +749,7 @@ def build_effective_prefill_decode_rate(rows: list[dict]) -> go.Figure:
         name="Decode tok/s p50",
         hovertemplate=f"{hover_label}=%{{x}}<br>Decode p50=%{{y:.3f}} k tok/s<extra></extra>",
     )
-    apply_log_concurrency_axis(fig, "x", concurrency)
+    apply_load_axis(fig, rows, concurrency)
     fig.update_xaxes(title_text=target_load_axis_title(rows))
     fig.update_yaxes(
         title_text="Effective stage throughput (k tok/s)",
@@ -817,7 +819,7 @@ def build_cancelled_request_progress(rows: list[dict]) -> go.Figure:
         name="p50",
         hovertemplate=f"{hover_label}=%{{x}}<br>p50 progress=%{{y:.1f}}%<extra></extra>",
     )
-    apply_log_concurrency_axis(fig, "x", concurrency)
+    apply_load_axis(fig, rows, concurrency)
     fig.update_xaxes(title_text=target_load_axis_title(rows))
     fig.update_yaxes(
         title_text="Cancelled progress (% of target output)",
@@ -832,10 +834,11 @@ def build_cancelled_request_progress(rows: list[dict]) -> go.Figure:
 
 
 def build_token_throughput_per_gpu(rows: list[dict]) -> go.Figure:
-    concurrency_per_gpu = np.asarray(
-        [row["concurrency_per_gpu"] for row in rows], dtype=float
+    physical = load_axis_label(rows) in PHYSICAL_AXES
+    coordinates = np.asarray(
+        [row["concurrency_per_gpu" if physical else "concurrency"] for row in rows]
     )
-    hover_label = load_hover_label(rows)
+    x_title = target_load_axis_title(rows, per_gpu=physical)
     fig = go.Figure()
     series = [
         (
@@ -859,16 +862,16 @@ def build_token_throughput_per_gpu(rows: list[dict]) -> go.Figure:
     ]
     for name, values, color, symbol in series:
         fig.add_scatter(
-            x=concurrency_per_gpu,
+            x=coordinates,
             y=values,
             mode="lines+markers",
             line={"color": color, "width": 2},
             marker={"size": 8, "symbol": symbol},
             name=name,
-            hovertemplate=f"{hover_label}/GPU=%{{x:g}}<br>{name}=%{{y:.3f}} k tok/s/GPU<extra></extra>",
+            hovertemplate=f"{x_title}=%{{x:g}}<br>{name}=%{{y:.3f}} k tok/s/GPU<extra></extra>",
         )
-    apply_log_concurrency_axis(fig, "x", concurrency_per_gpu)
-    fig.update_xaxes(title_text=target_load_axis_title(rows, per_gpu=True))
+    apply_load_axis(fig, rows, coordinates)
+    fig.update_xaxes(title_text=x_title)
     fig.update_yaxes(
         title_text="Delivered token throughput (k tok/s/GPU)",
         showgrid=True,
@@ -877,7 +880,7 @@ def build_token_throughput_per_gpu(rows: list[dict]) -> go.Figure:
     return apply_layout(
         fig,
         title="(r) Token Throughput per GPU",
-        subtitle=f"Computed as delivered prompt, output, and total tok/s divided by GPU count; x is {target_load_axis_title(rows, per_gpu=True).lower()}. Higher is better.",
+        subtitle=f"Computed as delivered prompt, output, and total tok/s divided by GPU count; x is {x_title.lower()}. Higher is better.",
     )
 
 
@@ -1036,7 +1039,7 @@ def build_delay_decomposition(rows: list[dict]) -> go.Figure:
             name=name,
             hovertemplate=f"{hover_label}=%{{x}}<br>{name}=%{{y:.4f}} s<extra></extra>",
         )
-    apply_log_concurrency_axis(fig, "x", concurrency)
+    apply_load_axis(fig, rows, concurrency)
     fig.update_xaxes(title_text=target_load_axis_title(rows))
     fig.update_yaxes(
         type="log",
@@ -1142,8 +1145,8 @@ def build_figures(
     )
     add("delivered_token_throughput", build_delivered_token_throughput, token_rates)
     sweep = with_measurements("raw_success_rps", "successful_output_toksps")
-    if len({row["concurrency"] for row in sweep}) > 1:
-        add("scaling_efficiency", build_scaling_efficiency, sweep)
+    if (figure := build_scaling_efficiency(sweep)) is not None:
+        figures.append(("scaling_efficiency", figure))
     add(
         "per_request_decode_rate",
         build_per_request_decode_rate,
@@ -1195,7 +1198,11 @@ def build_figures(
         add(
             "throughput_efficiency_per_gpu",
             build_throughput_efficiency_per_gpu,
-            [row for row in output_rates if row["concurrency"] > 0],
+            [
+                row
+                for row in output_rates
+                if row["load_axis"] in PHYSICAL_AXES and row["concurrency"] > 0
+            ],
         )
     add(
         "ttft_vs_actual_concurrency",

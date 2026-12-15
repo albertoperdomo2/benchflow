@@ -20,6 +20,7 @@ from ..contracts import ValidationError
 from ..json_io import read_object
 from ..plotting import REPORT_COLOR_PALETTE
 from .output import check_html_output
+from .timeline import elapsed_minutes, recorded_window, start_timestamp
 
 _QUERY_RATE_INTERVAL = "5m"
 _LEGEND_TEMPLATE_RE = re.compile(r"\{\{([^{}]+)\}\}")
@@ -47,17 +48,13 @@ class ViewerRunData:
     release_name: str
     benchmark_start_time: str
     benchmark_end_time: str
-    start_timestamp: int | None
+    start_timestamp: float | None
     label: str
     color: str
 
 
 def _load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _parse_iso8601(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
 def _normalize_query(query: str) -> str:
@@ -309,19 +306,9 @@ def load_metrics_archive(
         or params.get("target")
         or "unknown"
     )
-    window = measurement_window or {}
-    start_time = str(
-        archive_index.get("benchmark_start_time") or window.get("start") or ""
+    start_time, end_time = recorded_window(
+        archive_index, metrics_summary, measurement_window
     )
-    end_time = str(archive_index.get("benchmark_end_time") or window.get("end") or "")
-    try:
-        start_timestamp = (
-            int(_parse_iso8601(start_time).timestamp()) if start_time else None
-        )
-    except ValueError as exc:
-        raise ValidationError(
-            f"Invalid benchmark start time in {metrics_dir}: {start_time!r}"
-        ) from exc
     return ViewerRunData(
         run_id=run_id,
         metrics_dir=metrics_dir,
@@ -334,7 +321,7 @@ def load_metrics_archive(
         release_name=release_name,
         benchmark_start_time=start_time,
         benchmark_end_time=end_time,
-        start_timestamp=start_timestamp,
+        start_timestamp=start_timestamp(start_time),
         label=_compose_run_label(
             run_id=run_id,
             params=params,
@@ -348,14 +335,19 @@ def load_metrics_archive(
 def _trace_x_values(
     points: list[dict[str, Any]],
     *,
-    start_timestamp: int | None,
+    start_timestamp: float | None,
     compare_mode: bool,
 ) -> tuple[list[Any], str]:
     if compare_mode and start_timestamp is not None:
         return [
-            max(0.0, (point["timestamp"] - start_timestamp) / 60.0) for point in points
+            elapsed_minutes(float(point["timestamp"]), start_timestamp)
+            for point in points
         ], "Elapsed benchmark time (minutes)"
-    return [point["time"] for point in points], "Wall clock time (UTC)"
+    return [
+        point.get("time")
+        or datetime.fromtimestamp(float(point["timestamp"]), timezone.utc).isoformat()
+        for point in points
+    ], "Wall clock time (UTC)"
 
 
 def _build_trace_name(
@@ -562,7 +554,7 @@ def _build_timeseries_figure(
             "zeroline": False,
         },
     )
-    if compare_mode:
+    if use_elapsed:
         figure.update_xaxes(ticksuffix=" min")
     if not figure.data:
         figure.add_annotation(
@@ -775,13 +767,14 @@ def report_metrics(
         return write_dashboard_page(run_data=runs, output_file=output)
 
     from .html import render_metric_panel, render_report_html
-    from .metric_profiles import build_metric_panel, parse_report_metrics_spec
+    from .metric_profiles import build_metric_panels, parse_report_metrics_spec
 
     spec = parse_report_metrics_spec(profile)
-    archives = [(run.label, run.metrics_dir) for run in _ensure_unique_labels(runs)]
-    panels = [
-        build_metric_panel(spec=metric, archives=archives) for metric in spec.metrics
+    archives = [
+        (run.label, run.metrics_dir, {"start": run.benchmark_start_time})
+        for run in _ensure_unique_labels(runs)
     ]
+    panels = build_metric_panels(spec, archives)
     if not any(panel.traces for panel in panels):
         raise ValidationError(
             "The selected report profile has no matching series in the collected metrics"

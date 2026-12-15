@@ -37,7 +37,7 @@ from ..contracts.models import ValidationError
 
 
 from ..reporting.metric_profiles import (
-    build_run_metric_panels,
+    build_metric_panels,
     find_metrics_artifacts_dir,
     load_report_metrics_spec,
     parse_report_metrics_spec,
@@ -632,9 +632,14 @@ def generate_run_report(
                     AIPERF_REPORT_PROFILE, "report-metrics", profiles_dir
                 ).data["spec"]
             panel_spec = parse_report_metrics_spec(profile)
-        metric_panels = build_run_metric_panels(
-            spec=panel_spec, metrics_dir=metrics_dir
-        )
+        metric_panels = [
+            panel
+            for panel in build_metric_panels(
+                panel_spec,
+                [("", metrics_dir, manifest.measurement_window if manifest else None)],
+            )
+            if panel.traces
+        ]
 
     figures = [_summary_table_figure(summary)] if summary else []
     for metric_name, distribution_title in (

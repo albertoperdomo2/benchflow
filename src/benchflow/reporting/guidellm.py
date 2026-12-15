@@ -9,10 +9,9 @@ import numpy as np
 
 from ..benchmarks.load_axis import (
     BENCHMARK_INDEX_KEY,
-    benchmark_axis_label,
+    PHYSICAL_AXES,
+    labeled_load,
     benchmark_load_sort_key,
-    coerce_load_number,
-    extract_intended_load,
     format_load_value,
 )
 
@@ -193,17 +192,17 @@ def summarize_benchmarks(
         breakdown = benchmark.get("requests") or {}
         requests = breakdown.get("successful") or []
         incomplete_requests = breakdown.get("incomplete") or []
-        load_value = extract_intended_load(benchmark, benchmark_index)
-        concurrency = coerce_load_number(load_value)
-        if concurrency is None:
-            concurrency = float(benchmark_index + 1)
-        load_axis = benchmark_axis_label(benchmark, benchmark_index)
+        load_axis, concurrency = labeled_load(benchmark, benchmark_index)
         duration = _number(benchmark.get("duration"))
         total_requests = _number(totals.get("total"))
         successful = _number(totals.get("successful"))
         incomplete = _number(totals.get("incomplete"))
         errored = _number(totals.get("errored"))
-        concurrency_per_gpu = concurrency / gpu_count if gpu_count else np.nan
+        concurrency_per_gpu = (
+            concurrency / gpu_count
+            if gpu_count and load_axis in PHYSICAL_AXES
+            else np.nan
+        )
 
         ttft = metrics.get("time_to_first_token_ms") or {}
         itl = metrics.get("inter_token_latency_ms") or {}

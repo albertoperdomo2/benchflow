@@ -21,13 +21,13 @@ from ..plotting import REPORT_COLOR_PALETTE
 from ..reporting.guidellm import parse_thresholds, summarize_benchmarks
 from ..benchmarks.load_axis import (
     BENCHMARK_INDEX_KEY,
-    benchmark_axis_label,
     benchmark_load_sort_key,
-    extract_intended_load as _extract_intended_concurrency,
     format_load_value,
+    labeled_load,
     native_load,
 )
 from .html import figure_grid, html_document
+from .timeline import archive_origin, elapsed_minutes
 from .guide_figures import (
     build_figures as build_plotly_benchmark_figures,
 )
@@ -126,21 +126,6 @@ def _resolve_artifact_paths(
     )
 
 
-def _merge_rate_values(values: list[object]) -> list[object]:
-    deduplicated: list[object] = []
-    seen: set[str] = set()
-    for value in values:
-        marker = str(value)
-        if marker in seen:
-            continue
-        seen.add(marker)
-        deduplicated.append(value)
-    try:
-        return sorted(deduplicated, key=lambda value: float(value))
-    except (TypeError, ValueError):
-        return deduplicated
-
-
 def _benchmark_sort_key(item: dict) -> tuple[float, tuple[int, float, str, int]]:
     try:
         start_time = float(item.get("start_time"))
@@ -159,7 +144,6 @@ def _load_benchmark_payload(paths: ArtifactPaths, *, partial: bool) -> dict:
     merged_args: dict[str, object] = {}
     scenario: dict = {}
     merged_benchmarks: list[dict] = []
-    merged_rates: list[object] = []
     errors: list[str] = []
 
     for benchmark_json in paths.benchmark_jsons:
@@ -173,14 +157,8 @@ def _load_benchmark_payload(paths: ArtifactPaths, *, partial: bool) -> dict:
         if not scenario:
             scenario = (payload.get("config") or {}).get("spec") or {}
         args = payload.get("args")
-        if isinstance(args, dict):
-            if not merged_args:
-                merged_args = dict(args)
-            rate_values = args.get("rate")
-            if isinstance(rate_values, list):
-                merged_rates.extend(rate_values)
-            elif rate_values is not None:
-                merged_rates.append(rate_values)
+        if not merged_args and isinstance(args, dict):
+            merged_args = dict(args)
 
         for index, item in enumerate(payload["benchmarks"]):
             if not isinstance(item, dict):
@@ -198,8 +176,6 @@ def _load_benchmark_payload(paths: ArtifactPaths, *, partial: bool) -> dict:
             item.setdefault(BENCHMARK_INDEX_KEY, index)
             merged_benchmarks.append(item)
 
-    if merged_rates:
-        merged_args["rate"] = _merge_rate_values(merged_rates)
     merged_benchmarks.sort(key=_benchmark_sort_key)
     return {
         "args": merged_args,
@@ -227,33 +203,35 @@ def _hostpath_nvme_metric_rows(paths: ArtifactPaths, metric_name: str) -> list[d
     ]
 
 
-def _rows_to_series(rows: list[dict]) -> dict[int, float]:
-    series: dict[int, float] = {}
+def _rows_to_series(rows: list[dict]) -> dict[float, float]:
+    series: dict[float, float] = {}
     for row in rows:
         try:
-            series[int(row["timestamp"])] = float(row["value"])
+            series[float(row["timestamp"])] = float(row["value"])
         except (KeyError, TypeError, ValueError):
             continue
     return dict(sorted(series.items()))
 
 
-def _rows_to_grouped_series(rows: list[dict], group_fn) -> dict[str, dict[int, float]]:
-    grouped: dict[str, dict[int, float]] = defaultdict(dict)
+def _rows_to_grouped_series(
+    rows: list[dict], group_fn
+) -> dict[str, dict[float, float]]:
+    grouped: dict[str, dict[float, float]] = defaultdict(dict)
     for row in rows:
         try:
-            grouped[group_fn(row)][int(row["timestamp"])] = float(row["value"])
+            grouped[group_fn(row)][float(row["timestamp"])] = float(row["value"])
         except (KeyError, TypeError, ValueError):
             continue
     return {key: dict(sorted(value.items())) for key, value in grouped.items()}
 
 
-def _align_series(timestamps: list[int], series: dict[int, float]) -> np.ndarray:
+def _align_series(timestamps: list[float], series: dict[float, float]) -> np.ndarray:
     return np.array([series.get(ts, np.nan) for ts in timestamps], dtype=float)
 
 
 def _aggregate_grouped(
-    grouped: dict[str, dict[int, float]],
-    timestamps: list[int],
+    grouped: dict[str, dict[float, float]],
+    timestamps: list[float],
     reducer,
 ) -> np.ndarray:
     values: list[float] = []
@@ -279,8 +257,8 @@ def _coefficient_of_variation(values: np.ndarray) -> float:
 
 
 def _grouped_share_matrix(
-    grouped: dict[str, dict[int, float]],
-    timestamps: list[int],
+    grouped: dict[str, dict[float, float]],
+    timestamps: list[float],
 ) -> tuple[list[str], np.ndarray]:
     labels = _sort_labels(list(grouped.keys()))
     matrix = np.array(
@@ -290,26 +268,27 @@ def _grouped_share_matrix(
         ],
         dtype=float,
     )
-    totals = np.nansum(matrix, axis=0)
+    # A missing replica makes the cluster total unknown at that instant.
+    totals = np.sum(matrix, axis=0)
     shares = np.divide(matrix, np.where(totals > 0, totals, np.nan))
     return labels, shares
 
 
 def _sum_grouped_series(
-    grouped: dict[str, dict[int, float]],
-    timestamps: list[int],
+    grouped: dict[str, dict[float, float]],
+    timestamps: list[float],
 ) -> np.ndarray:
     return _aggregate_grouped(grouped, timestamps, np.nansum)
 
 
 def _integrate_rate_grouped(
-    grouped: dict[str, dict[int, float]],
-) -> dict[str, dict[int, float]]:
-    integrated: dict[str, dict[int, float]] = {}
+    grouped: dict[str, dict[float, float]],
+) -> dict[str, dict[float, float]]:
+    integrated: dict[str, dict[float, float]] = {}
     for label, series in grouped.items():
-        previous_ts: int | None = None
+        previous_ts: float | None = None
         total = 0.0
-        output: dict[int, float] = {}
+        output: dict[float, float] = {}
         for ts, value in sorted(series.items()):
             if previous_ts is not None:
                 total += max(float(ts - previous_ts), 0.0) * max(float(value), 0.0)
@@ -320,7 +299,7 @@ def _integrate_rate_grouped(
 
 
 def _phase_reducer(
-    timestamps: list[int],
+    timestamps: list[float],
     values: np.ndarray,
     segments: list[dict[str, float | int | str]],
     reducer=np.nanmedian,
@@ -343,13 +322,6 @@ def _phase_reducer(
             }
         )
     return summary
-
-
-def _relative_minutes(timestamps: list[int]) -> list[float]:
-    if not timestamps:
-        return []
-    start = timestamps[0]
-    return [(ts - start) / 60.0 for ts in timestamps]
 
 
 def _short_pod_name(name: str) -> str:
@@ -585,16 +557,9 @@ def _load_report_metadata(
     benchmark_model = (
         backend_settings.get("model") if isinstance(backend_settings, dict) else None
     )
-    fallback_rates = [
-        _extract_intended_concurrency(item, index)
-        for index, item in enumerate(benchmark_entries)
-        if isinstance(item, dict)
-    ]
-    load_axis = (
-        benchmark_axis_label(benchmark_entries[0], 0)
-        if benchmark_entries and isinstance(benchmark_entries[0], dict)
-        else "Concurrency"
-    )
+    loads = [labeled_load(item, i) for i, item in enumerate(benchmark_entries)]
+    axes = {axis for axis, _ in loads}
+    load_axis = next(iter(axes)) if len(axes) == 1 else "Load"
 
     replicas = (manifest.replicas if manifest else None) or _hardware_count(
         metadata, "replicas"
@@ -622,14 +587,15 @@ def _load_report_metadata(
         metadata.get("accelerator") or "unknown"
     )
 
-    rates = args.get("rate") or fallback_rates
-    try:
+    if len(axes) > 1:
         load_points = ", ".join(
-            format_load_value(value) for value in sorted(float(v) for v in rates)
+            f"{axis} {format_load_value(value)}" for axis, value in loads
         )
-    except (TypeError, ValueError):
-        load_points = ", ".join(str(v) for v in rates)
-    load_points = load_points or "unknown"
+    else:
+        load_points = (
+            ", ".join(format_load_value(value) for _, value in sorted(loads))
+            or "unknown"
+        )
 
     return RunReportMetadata(
         model=model,
@@ -647,20 +613,8 @@ def _load_report_metadata(
 
 
 def _load_benchmark_phase_segments(
-    benchmarks: list[dict],
+    benchmarks: list[dict], origin: float
 ) -> list[dict[str, float | int | str]]:
-    if not isinstance(benchmarks, list) or not benchmarks:
-        return []
-
-    numeric_times = [
-        float(item["start_time"])
-        for item in benchmarks
-        if isinstance(item.get("start_time"), (int, float))
-    ]
-    if not numeric_times:
-        return []
-    global_start = min(numeric_times)
-
     segments: list[dict[str, float | int | str]] = []
     for index, item in enumerate(benchmarks):
         if not isinstance(item, dict):
@@ -670,12 +624,9 @@ def _load_benchmark_phase_segments(
             end = float(item["end_time"])
         except (KeyError, TypeError, ValueError):
             continue
-        concurrency = _extract_intended_concurrency(item, index)
-        try:
-            load_value = float(concurrency)
-        except (TypeError, ValueError):
+        if not (np.isfinite(start) and np.isfinite(end) and end >= start):
             continue
-        load_axis = benchmark_axis_label(item, index)
+        load_axis, load_value = labeled_load(item, index)
         load_prefix = {"RPS": "RPS", "Benchmark index": "#"}.get(load_axis, "C")
         segments.append(
             {
@@ -683,15 +634,15 @@ def _load_benchmark_phase_segments(
                 "label": f"{load_prefix}={format_load_value(load_value)}",
                 "start_ts": start,
                 "end_ts": end,
-                "start_min": (start - global_start) / 60.0,
-                "end_min": (end - global_start) / 60.0,
-                "mid_min": ((start + end) / 2.0 - global_start) / 60.0,
+                "start_min": elapsed_minutes(start, origin),
+                "end_min": elapsed_minutes(end, origin),
+                "mid_min": elapsed_minutes((start + end) / 2.0, origin),
             }
         )
     return segments
 
 
-def _common_timestamps(*series_dicts: dict[int, float]) -> list[int]:
+def _common_timestamps(*series_dicts: dict[float, float]) -> list[float]:
     non_empty = [set(item.keys()) for item in series_dicts if item]
     if not non_empty:
         return []
@@ -699,21 +650,21 @@ def _common_timestamps(*series_dicts: dict[int, float]) -> list[int]:
     return timestamps
 
 
-def _grouped_timestamps(grouped: dict[str, dict[int, float]]) -> list[int]:
-    timestamps: set[int] = set()
+def _grouped_timestamps(grouped: dict[str, dict[float, float]]) -> list[float]:
+    timestamps: set[float] = set()
     for series in grouped.values():
         timestamps.update(series.keys())
     return sorted(timestamps)
 
 
 def _heatmap_matrix(
-    grouped: dict[str, dict[int, float]],
-    timestamps: list[int],
+    grouped: dict[str, dict[float, float]],
+    timestamps: list[float],
     labels: list[str] | None = None,
 ) -> tuple[list[str], list[list[float]]]:
     ordered_labels = labels or _sort_labels(list(grouped.keys()))
     matrix = [
-        [float(grouped[label].get(ts, np.nan)) for ts in timestamps]
+        [float(grouped.get(label, {}).get(ts, np.nan)) for ts in timestamps]
         for label in ordered_labels
     ]
     return ordered_labels, matrix
@@ -721,14 +672,16 @@ def _heatmap_matrix(
 
 def _build_replica_heatmap_figure(
     minutes: list[float],
-    timestamps: list[int],
-    token_rate_by_pod: dict[str, dict[int, float]],
-    success_rate_by_pod: dict[str, dict[int, float]],
+    timestamps: list[float],
+    token_rate_by_pod: dict[str, dict[float, float]],
+    success_rate_by_pod: dict[str, dict[float, float]],
     segments: list[dict[str, float | int | str]],
 ) -> go.Figure:
     layout = _base_layout(height=590)
     layout["margin"] = {"l": 70, "r": 70, "t": 150, "b": 60}
-    pod_labels = _sort_labels(list(token_rate_by_pod.keys()))
+    pod_labels = _sort_labels(
+        list(token_rate_by_pod.keys() | success_rate_by_pod.keys())
+    )
     _, token_matrix = _heatmap_matrix(token_rate_by_pod, timestamps, pod_labels)
     _, success_matrix = _heatmap_matrix(success_rate_by_pod, timestamps, pod_labels)
 
@@ -799,8 +752,8 @@ def _build_replica_heatmap_figure(
 
 def _build_replica_share_figure(
     minutes: list[float],
-    timestamps: list[int],
-    token_rate_by_pod: dict[str, dict[int, float]],
+    timestamps: list[float],
+    token_rate_by_pod: dict[str, dict[float, float]],
     segments: list[dict[str, float | int | str]],
 ) -> go.Figure:
     labels, share_matrix = _grouped_share_matrix(token_rate_by_pod, timestamps)
@@ -890,8 +843,8 @@ def _build_prefix_cache_hit_rate_figure(
 def _build_grouped_line_figure(
     *,
     minutes: list[float],
-    timestamps: list[int],
-    grouped: dict[str, dict[int, float]],
+    timestamps: list[float],
+    grouped: dict[str, dict[float, float]],
     segments: list[dict[str, float | int | str]],
     title: str,
     subtitle: str,
@@ -939,7 +892,7 @@ def _build_grouped_line_figure(
 
 
 def _build_kv_offload_efficiency_figure(
-    timestamps: list[int],
+    timestamps: list[float],
     output_tok_rate: np.ndarray,
     offload_bytes_rate: np.ndarray,
     segments: list[dict[str, float | int | str]],
@@ -1003,8 +956,8 @@ def _build_kv_offload_efficiency_figure(
 
 def _build_gpu_heatmap_figure(
     minutes: list[float],
-    timestamps: list[int],
-    gpu_util_by_rank: dict[str, dict[int, float]],
+    timestamps: list[float],
+    gpu_util_by_rank: dict[str, dict[float, float]],
     segments: list[dict[str, float | int | str]],
 ) -> go.Figure:
     layout = _base_layout(height=570)
@@ -1044,7 +997,7 @@ def _build_gpu_heatmap_figure(
 
 
 def _build_gpu_frontier_figure(
-    timestamps: list[int],
+    timestamps: list[float],
     avg_gpu_util: np.ndarray,
     total_output_tok_rate: np.ndarray,
     ttft_p99: np.ndarray,
@@ -1136,9 +1089,21 @@ def _build_gpu_frontier_figure(
 def _build_system_figures(
     paths: ArtifactPaths,
     metadata: RunReportMetadata,
-    segments: list[dict[str, float | int | str]],
+    benchmarks: list[dict],
+    window: dict | None,
 ) -> list[go.Figure]:
+    origin = archive_origin(
+        paths.metrics_root,
+        window,
+        phase_starts=(b.get("start_time") for b in benchmarks),
+    )
+    if origin is None:
+        return []
+    segments = _load_benchmark_phase_segments(benchmarks, origin)
     figures: list[go.Figure] = []
+
+    def minutes_since_start(timestamps: list[float]) -> list[float]:
+        return [elapsed_minutes(t, origin) for t in timestamps]
 
     queue_p99 = _rows_to_series(_metric_rows(paths, "queue_time_p99_seconds"))
     ttft_p99 = _rows_to_series(_metric_rows(paths, "ttft_p99_seconds"))
@@ -1236,15 +1201,11 @@ def _build_system_figures(
 
     if token_rate_by_pod and success_rate_by_pod:
         timestamps = sorted(
-            set.intersection(
-                *(
-                    [set(series.keys()) for series in token_rate_by_pod.values()]
-                    + [set(series.keys()) for series in success_rate_by_pod.values()]
-                )
-            )
+            set(_grouped_timestamps(token_rate_by_pod))
+            | set(_grouped_timestamps(success_rate_by_pod))
         )
         if timestamps:
-            minutes = _relative_minutes(timestamps)
+            minutes = minutes_since_start(timestamps)
             figures.append(
                 _build_replica_heatmap_figure(
                     minutes,
@@ -1268,7 +1229,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_prefix_cache_hit_rate_figure(
-                    _relative_minutes(timestamps),
+                    minutes_since_start(timestamps),
                     _align_series(timestamps, prefix_cache_hit_rate),
                     segments,
                 )
@@ -1279,7 +1240,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=kv_offload_bytes_rate_by_pod,
                     segments=segments,
@@ -1301,7 +1262,7 @@ def _build_system_figures(
         )
         figures.append(
             _build_grouped_line_figure(
-                minutes=_relative_minutes(timestamps),
+                minutes=minutes_since_start(timestamps),
                 timestamps=timestamps,
                 grouped=cumulative_kv_offload_bytes_by_pod,
                 segments=segments,
@@ -1323,7 +1284,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=kv_offload_seconds_per_gib_by_pod,
                     segments=segments,
@@ -1344,7 +1305,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=model_memory_working_set_bytes_by_pod,
                     segments=segments,
@@ -1365,7 +1326,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=model_memory_rss_bytes_by_pod,
                     segments=segments,
@@ -1386,7 +1347,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=model_memory_failures_rate_by_pod,
                     segments=segments,
@@ -1406,7 +1367,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=model_cpu_throttling_ratio_by_pod,
                     segments=segments,
@@ -1426,7 +1387,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=gpu_pcie_tx_bytes_per_second_by_pod,
                     segments=segments,
@@ -1447,7 +1408,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=gpu_pcie_rx_bytes_per_second_by_pod,
                     segments=segments,
@@ -1485,7 +1446,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=storage_nvme_bytes_per_second_by_node_device,
                     segments=segments,
@@ -1507,7 +1468,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=storage_nvme_iops_by_node_device,
                     segments=segments,
@@ -1530,7 +1491,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=storage_nvme_busy_seconds_per_second_by_node_device,
                     segments=segments,
@@ -1552,7 +1513,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=storage_nvme_filesystem_avail_bytes_by_node_mount,
                     segments=segments,
@@ -1576,7 +1537,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=storage_nvme_filesystem_usage_percent_by_node_mount,
                     segments=segments,
@@ -1597,7 +1558,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=storage_nfs_requests_rate_by_node_method,
                     segments=segments,
@@ -1618,7 +1579,7 @@ def _build_system_figures(
         if timestamps:
             figures.append(
                 _build_grouped_line_figure(
-                    minutes=_relative_minutes(timestamps),
+                    minutes=minutes_since_start(timestamps),
                     timestamps=timestamps,
                     grouped=storage_nfs_retransmissions_rate_by_node,
                     segments=segments,
@@ -1635,15 +1596,11 @@ def _build_system_figures(
             )
 
     if gpu_util_by_rank:
-        timestamps = sorted(
-            set.intersection(
-                *[set(series.keys()) for series in gpu_util_by_rank.values()]
-            )
-        )
+        timestamps = _grouped_timestamps(gpu_util_by_rank)
         if timestamps:
             figures.append(
                 _build_gpu_heatmap_figure(
-                    _relative_minutes(timestamps),
+                    minutes_since_start(timestamps),
                     timestamps,
                     gpu_util_by_rank,
                     segments,
@@ -1695,13 +1652,23 @@ def _build_benchmark_figures(
     )
     ttft_thresholds = parse_thresholds("100,150,200,300,500,750,1000,2000,4000,8000")
     itl_thresholds = parse_thresholds("15,20,25,30,40,50,60,80,100")
-    return build_plotly_benchmark_figures(
-        benchmark_rows,
-        ttft_thresholds,
-        itl_thresholds,
-        10,
-        include_per_gpu=bool(metadata.total_gpus),
-    )
+    sweeps = defaultdict(list)
+    for row in benchmark_rows:
+        sweeps[row["load_axis"]].append(row)
+    figures = []
+    for axis, rows in sweeps.items():
+        prefix = axis.lower().replace(" ", "_") + "_" if len(sweeps) > 1 else ""
+        figures.extend(
+            (prefix + name, figure)
+            for name, figure in build_plotly_benchmark_figures(
+                rows,
+                ttft_thresholds,
+                itl_thresholds,
+                10,
+                include_per_gpu=bool(metadata.total_gpus),
+            )
+        )
+    return figures
 
 
 def _resolve_output_path(
@@ -1721,9 +1688,11 @@ def _build_header_figure(
     metadata: RunReportMetadata, columns: int, title: str
 ) -> go.Figure:
     width = columns * FIGURE_WIDTH + max(columns - 1, 0) * 24
-    load_axis_text = {"RPS": "RPS levels", "Benchmark index": "benchmark indices"}.get(
-        metadata.load_axis, "concurrency levels"
-    )
+    load_axis_text = {
+        "RPS": "RPS levels",
+        "Benchmark index": "benchmark indices",
+        "Load": "load points",
+    }.get(metadata.load_axis, "concurrency levels")
     details = []
     if metadata.model != "unknown" and metadata.model != title:
         details.append(metadata.model)
@@ -1839,10 +1808,14 @@ def generate_run_report(
     entries = benchmark["benchmarks"]
     named_figures = _build_benchmark_figures(entries, metadata)
     benchmark_figures = [
-        figure for slug, figure in named_figures if slug != "best_concurrency_sweep"
+        figure
+        for slug, figure in named_figures
+        if not slug.endswith("best_concurrency_sweep")
     ]
     system_figures = (
-        _build_system_figures(paths, metadata, _load_benchmark_phase_segments(entries))
+        _build_system_figures(
+            paths, metadata, entries, manifest.measurement_window if manifest else None
+        )
         if paths.metrics_root.is_dir()
         else []
     )

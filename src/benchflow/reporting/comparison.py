@@ -275,15 +275,15 @@ def _metric_details(runs, kind):
 
 def _metric_panels(runs, profile):
     from .html import render_metric_panel
-    from .metric_profiles import build_metric_panel, parse_report_metrics_spec
+    from .metric_profiles import build_metric_panels, parse_report_metrics_spec
 
     if profile is None:
         return []
-    archives = [(run.label, run.evidence("metrics")) for run in runs]
-    panels = [
-        build_metric_panel(spec=spec, archives=archives)
-        for spec in parse_report_metrics_spec(profile).metrics
+    archives = [
+        (run.label, run.evidence("metrics"), run.manifest.measurement_window)
+        for run in runs
     ]
+    panels = build_metric_panels(parse_report_metrics_spec(profile), archives)
     if not any(panel.traces for panel in panels):
         raise ValidationError(
             "The selected report profile has no matching series in the collected metrics"

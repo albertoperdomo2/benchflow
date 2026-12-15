@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from ..benchmarks.load_axis import BENCHMARK_INDEX_KEY
 from ..benchmarks.readers import GUIDELLM_READER
 from ..benchmarks.readers.guidellm import parse_request_profile, _get_nested
 from ..contracts import ValidationError
@@ -176,7 +177,9 @@ def comparison_content(
                 continue
             raise
         payload["benchmarks"] = [
-            entry for entry in payload["benchmarks"] if isinstance(entry, dict)
+            {BENCHMARK_INDEX_KEY: i, **entry}
+            for i, entry in enumerate(payload["benchmarks"])
+            if isinstance(entry, dict)
         ]
         if not payload["benchmarks"]:
             continue
@@ -227,7 +230,7 @@ def comparison_content(
     axes = set(data["load axis"].dropna())
     if len(axes) > 1:
         raise ValidationError(
-            "GuideLLM comparison cannot combine request rate and concurrency on one axis"
+            "GuideLLM comparison cannot combine request rate and concurrency or benchmark indices on one axis"
         )
     processor.combined_df = data.assign(_composed_version=data["version"])
     processor.compare_versions = list(data["version"].unique())

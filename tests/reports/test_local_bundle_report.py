@@ -217,3 +217,182 @@ def test_failed_aiperf_run_retains_completed_request_records(tmp_path: Path) -> 
     assert "Run outcome: failed" in html
     assert "Skipped 1 unreadable AIPerf request records" in html
     assert "Request Latency Distribution" in html
+
+
+def test_ordinal_guidellm_points_remain_visible_without_load_scaling(
+    tmp_path, monkeypatch
+):
+    from benchflow.reporting import guide_run
+
+    data = _guide_output()
+    entry = data["benchmarks"][0]
+    del entry["config"]
+    data["benchmarks"] = [entry, entry, entry]
+    _write(tmp_path / "benchmark/benchmarks.json", data)
+    _manifest(tmp_path, "guidellm", {"benchmark": "benchmark"}, gpu_count=4)
+    charts = {}
+
+    def capture(*, figures, output_path, **_):
+        charts.update({f.layout.title.text.split("<br>")[0]: f for f in figures})
+        output_path.write_text("")
+
+    monkeypatch.setattr(guide_run, "_render_run_report_html", capture)
+    report_run(tmp_path, tmp_path / "guide.html")
+    throughput = charts["(h) Request Throughput"]
+    assert throughput.layout.xaxis.type == "linear"
+    assert throughput.layout.xaxis.title.text == "Benchmark index"
+    assert list(throughput.data[0].x) == [0, 1, 2]
+    gpu = charts["(r) Token Throughput per GPU"]
+    output = next(trace for trace in gpu.data if trace.name == "Output")
+    assert gpu.layout.xaxis.title.text == "Benchmark index"
+    assert list(output.x) == [0, 1, 2] and list(output.y) == [2, 2, 2]
+    assert not any("Efficiency" in title for title in charts)
+
+
+def test_guidellm_scaling_uses_positive_physical_load_and_measured_baseline():
+    from benchflow.reporting.guide_figures import build_scaling_efficiency
+
+    rows = [
+        {
+            "load_axis": "RPS",
+            "concurrency": load,
+            "raw_success_rps": requests,
+            "successful_output_toksps": tokens,
+        }
+        for load, requests, tokens in [(0, 60, 120), (0.25, 4, 0), (1, 8, 24)]
+    ]
+    figure = build_scaling_efficiency(rows)
+    assert [trace.name for trace in figure.data] == ["Req/s"]
+    assert list(figure.data[0].x) == [0.25, 1] and list(figure.data[0].y) == [1, 0.5]
+    assert build_scaling_efficiency(rows[:2]) is None
+    assert (
+        build_scaling_efficiency([dict(r, load_axis="Benchmark index") for r in rows])
+        is None
+    )
+
+
+@pytest.mark.parametrize("origin_source", ["manifest", "archive_index", "native"])
+def test_native_report_aligns_phase_bands_and_subsecond_telemetry(
+    tmp_path, monkeypatch, origin_source
+):
+    from benchflow.reporting import guide_run
+
+    origin = 1000.25
+    stamp = "1970-01-01T00:16:40.250Z"
+    window = {"start": stamp, "end": "1970-01-01T00:19:00Z"}
+    data = _guide_output()
+    phase_start = origin if origin_source == "native" else origin + 30
+    data["benchmarks"][0].update(start_time=phase_start, end_time=phase_start + 60)
+    _write(tmp_path / "bench/benchmarks.json", data)
+    _write(tmp_path / "telemetry/metrics_summary.json", {})
+    if origin_source == "archive_index":
+        _write(
+            tmp_path / "telemetry/archive_index.json", {"benchmark_start_time": stamp}
+        )
+    _manifest(
+        tmp_path,
+        "guidellm",
+        {"benchmark": "bench", "metrics": "telemetry"},
+        measurement_window=window if origin_source == "manifest" else {},
+    )
+    _write(
+        tmp_path / "telemetry/raw/prefix_cache_hit_rate.json",
+        [
+            {"timestamp": t, "value": v}
+            for t, v in [(940.25, 0.25), (1060.25, 0.5), (1060.75, 0.6)]
+        ],
+    )
+    _write(
+        tmp_path / "telemetry/raw/kv_offload_bytes_rate_by_pod.json",
+        [{"timestamp": origin + 90, "value": 1024, "labels": {"pod": "replica-a"}}],
+    )
+    figures = []
+
+    def capture(*, output_path, **kwargs):
+        figures.extend(kwargs["figures"])
+        output_path.write_text("")
+
+    monkeypatch.setattr(guide_run, "_render_run_report_html", capture)
+    report_run(tmp_path, tmp_path / "guide.html")
+    prefix = next(f for f in figures if "Prefix cache hit ratio" in f.layout.title.text)
+    offload = next(
+        f for f in figures if "KV offload throughput by replica" in f.layout.title.text
+    )
+    assert list(prefix.data[0].x) == pytest.approx([-1, 1, 60.5 / 60])
+    assert list(offload.data[0].x) == [1.5]
+    for figure in (prefix, offload):
+        band = figure.layout.shapes[0]
+        assert (band.x0, band.x1) == (
+            (0, 1) if origin_source == "native" else (0.5, 1.5)
+        )
+
+
+def test_mixed_sweep_keeps_measured_units_and_visible_zero_load(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from benchflow.reporting import guide_run
+
+    data = _guide_output()
+    known = data["benchmarks"][0]
+    zero = deepcopy(known)
+    zero["config"]["strategy"]["rate"] = 0
+    unknown = {k: v for k, v in known.items() if k != "config"}
+    data["benchmarks"] = [zero, known, unknown]
+    _write(tmp_path / "benchmark/benchmarks.json", data)
+    plotted = []
+
+    def capture(*, figures, output_path, **_):
+        plotted.extend(figures)
+        output_path.write_text("")
+
+    monkeypatch.setattr(guide_run, "_render_run_report_html", capture)
+    report_run(tmp_path, tmp_path / "mixed.html")
+    axes = {
+        f.layout.xaxis.title.text: (list(f.data[0].x), f.layout.xaxis.type)
+        for f in plotted
+        if "Request Throughput" in f.layout.title.text
+    }
+    assert axes == {
+        "Target RPS": ([0, 4], "linear"),
+        "Benchmark index": ([2], "linear"),
+    }
+    assert not any("Scaling Efficiency" in f.layout.title.text for f in plotted)
+
+
+def test_replica_heatmap_keeps_staggered_samples_and_gaps(tmp_path, monkeypatch):
+    from math import isnan
+    from benchflow.reporting import guide_run
+
+    def series(metric, rows):
+        _write(
+            tmp_path / f"metrics/raw/{metric}.json",
+            [
+                {"timestamp": t, "labels": {"pod": f"serving-{pod}"}, "value": v}
+                for t, pod, v in rows
+            ],
+        )
+
+    series("generation_token_rate_per_second", [(60, "a", 10), (120, "b", 20)])
+    series("request_success_rate_by_pod", [(120, "b", 3), (180, "c", 4)])
+    _manifest(tmp_path, "guidellm", {"metrics": "metrics"}, outcome="failed")
+    figures = []
+
+    def capture(*, output_path, **kwargs):
+        figures.extend(kwargs["figures"])
+        output_path.write_text("")
+
+    monkeypatch.setattr(guide_run, "_render_run_report_html", capture)
+    report_run(tmp_path, tmp_path / "sparse.html")
+    heatmap = next(
+        f for f in figures if "Replica imbalance heatmaps" in f.layout.title.text
+    )
+    tokens, requests = heatmap.data
+    assert list(tokens.x) == list(requests.x) == [0, 1, 2]
+    assert list(tokens.y) == list(requests.y) == ["a", "b", "c"]
+    assert tokens.z[0][0] == 10 and tokens.z[1][1] == 20 and isnan(tokens.z[2][2])
+    assert isnan(requests.z[0][0]) and requests.z[1][1] == 3 and requests.z[2][2] == 4
+    shares = next(
+        f
+        for f in figures
+        if "Replica throughput share over time" in f.layout.title.text
+    )
+    assert all(isnan(value) for trace in shares.data for value in trace.y)

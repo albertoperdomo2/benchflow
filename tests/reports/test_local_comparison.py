@@ -759,3 +759,108 @@ def test_historical_forge_csv_scopes_workload_and_retains_concurrency_units(
     a = _archived(tmp_path / "agent", "aiperf", [("request_count", 0, 10, 140)])
     with pytest.raises(ValidationError, match="only to GuideLLM and Forge"):
         report_compare((a,), output, additional_csv=(csv,))
+
+
+def test_ordinal_comparison_keeps_valid_per_gpu_rates_and_archived_indices(
+    tmp_path, charts
+):
+    root = _native_guide(tmp_path / "indices", 1, gpu_count=4, outcome="failed")
+    path = root / "native/benchmarks.json"
+    data = json.loads(path.read_text())
+    for point in data["benchmarks"]:
+        del point["scheduler"]
+    data["benchmarks"].insert(1, None)
+    _write(path, data)
+    other = _native_guide(tmp_path / "replicate", 1, gpu_count=4, outcome="failed")
+    _write(other / "native/benchmarks.json", data)
+    page = report_compare((root, other), tmp_path / "ordinal.html").read_text()
+    assert "Baseline deltas require recorded physical loads" in page
+    assert "Δ +0.0%" not in page
+    rich = next(
+        fig for fig in charts.values() if any(trace.type == "box" for trace in fig.data)
+    )
+    assert list(_data_on(rich, "Token throughput (tok/s)")[0].x) == [0, 2]
+    annotations = [a.text for a in rich.layout.annotations]
+    assert not any("Throughput Efficiency by GPU" in text for text in annotations)
+    assert any(
+        "Token Throughput per GPU vs End-to-End Latency" in text for text in annotations
+    )
+    assert list(charts["throughput/throughput_output_tokens_per_sec"].data[0].x) == [
+        0,
+        2,
+    ]
+
+
+def test_profile_and_dashboard_share_the_recorded_clock_for_each_bundle(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timezone
+    from benchflow.reporting import html, metrics
+
+    roots = []
+    for i, source in enumerate(("archive", "manifest")):
+        start = 1000.25 + 600 * i
+        stamp = datetime.fromtimestamp(start, timezone.utc).isoformat()
+        end = datetime.fromtimestamp(start + 180, timezone.utc).isoformat()
+        root = tmp_path / source
+        archive = root / "custom/telemetry"
+        _write(archive / "metrics_summary.json", {})
+        if source == "archive":
+            _write(archive / "archive_index.json", {"benchmark_start_time": stamp})
+        for name, offsets in (("early", [-60, 0.5]), ("late", [30, 60])):
+            _write(
+                archive / f"raw/{name}.json",
+                [{"timestamp": start + t, "value": t} for t in offsets],
+            )
+        write_manifest(
+            root,
+            BundleManifest(
+                producer="external",
+                tool="guidellm",
+                evidence={"metrics": "custom/telemetry"},
+                measurement_window={"start": stamp, "end": end}
+                if source == "manifest"
+                else {},
+            ),
+        )
+        roots.append(root)
+    profile = {
+        "metrics": [{"metric": name, "title": name} for name in ("early", "late")]
+    }
+    panels = []
+    monkeypatch.setattr(
+        html, "render_metric_panel", lambda panel, _: panels.append(panel) or ""
+    )
+    metrics.report_metrics(tuple(roots), tmp_path / "profile.html", profile=profile)
+    dashboard = []
+    render = metrics._build_timeseries_figure
+
+    def capture(panel, *, run_data):
+        figure = render(panel, run_data=run_data)
+        dashboard.append(figure)
+        return figure
+
+    monkeypatch.setattr(metrics, "_build_timeseries_figure", capture)
+    metrics.report_metrics(tuple(roots), tmp_path / "dashboard.html")
+    assert len(panels) == len(dashboard) == 2
+    for panel, figure, offsets in zip(
+        panels, dashboard, [[-1, 0.5 / 60], [0.5, 1]], strict=True
+    ):
+        assert len(panel.traces) == len(figure.data) == 2
+        for trace in [*panel.traces, *figure.data]:
+            assert list(trace.x) == pytest.approx(offsets)
+
+
+def test_profile_without_recorded_start_uses_one_origin_for_staggered_metrics(tmp_path):
+    from benchflow.reporting.metric_profiles import (
+        build_metric_panels,
+        parse_report_metrics_spec,
+    )
+
+    spec = parse_report_metrics_spec(
+        {"metrics": [{"metric": "early"}, {"metric": "late"}]}
+    )
+    _write(tmp_path / "raw/early.json", [{"timestamp": 60.5, "value": 1}])
+    _write(tmp_path / "raw/late.json", [{"timestamp": 120.5, "value": 2}])
+    early, late = build_metric_panels(spec, [("test", tmp_path, None)])
+    assert early.traces[0].x == [0] and late.traces[0].x == [1]
