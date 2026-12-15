@@ -97,6 +97,32 @@ A disconnected controller's grants stay on the target until their owner
 reconciles them. Each control plane uses its own credentials and execution
 records. A local run needs access to its target and the services it uses.
 
+Release retained capacity
+-------------------------
+
+A standalone deployment or a release retained with ``stages.cleanup: false``
+holds its allocation until cleanup completes. These reservations have no
+expiry. The model can keep serving after the CLI exits or a PipelineRun ends.
+Use the owning control plane's context to find the release and its execution
+namespace, including after a partial deployment.
+
+.. code-block:: bash
+
+   bflow cluster --control-namespace bflow-system status
+   bflow deploy list --namespace team-a
+
+When the release is ready to retire, replace ``RELEASE`` with its recorded
+name. Check the allocation again after deletion.
+
+.. code-block:: bash
+
+   bflow deploy delete RELEASE --namespace team-a
+   bflow cluster --control-namespace bflow-system status
+
+If the owning controller is disconnected, restore its target access so it
+can reconcile the outstanding grants. A release held by a different control
+plane must be retired through that plane.
+
 Use preloaded model files
 -------------------------
 

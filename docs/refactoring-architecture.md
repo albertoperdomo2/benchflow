@@ -303,7 +303,7 @@ On a target registered with Kueue:
   2. Move the reservation and node leases to that owner.
   3. Record the reference in the bundle.
 
-  The deployment then keeps its reservation until `deploy delete`. Today such a deployment loses its reservation when the PipelineRun finishes and becomes invisible to setup-key ordering.
+  The deployment keeps its reservation and participates in setup-key ordering until `deploy delete` completes.
 
 Standalone `platform setup` and `platform teardown` record their operation in an owner ConfigMap in the execution namespace before requesting admission. It holds the target, action, resolved plan, reservation identity and last confirmed phase. The CLI watches the operation. The controller reconciles it using the same idempotent platform action, so it can finish after a disconnect or restart. Repeating the command attaches to the existing operation while it is active. The controller reopens admission only after it confirms teardown on the target.
 
@@ -566,11 +566,9 @@ A model and deployment profile can render and create a release, prepare its weig
 
 Platform status and teardown read the installed ownership record on the selected target. A deployment profile selects the desired setup, and on teardown it can guard the platform family. Pod snapshots accept a namespace and label selector on an accessible cluster. Metrics collection takes a named query profile, a reachable Prometheus service and either the bundle's measurement window or explicit timestamps. Both can add evidence to an existing benchmark or create a collection-only bundle. The CLI, target workers and experiment tasks share collectors and archive formats. The operational entry-point table describes credentials and inputs for each stage, including file-only reporting and MLflow exchange. [Execution guide](site/concepts/execution.rst) · [Standalone examples](site/guides/lifecycle.rst)
 
-## 14. Open items
+## 14. Reservation lifetime
 
-Study-specific assets live in the repository under `studies/`.
-
-- **Reservation lifetime.** Decide whether held reservations need a maximum lifetime. They start without one. `bflow cluster status` and `bflow deploy list` make them visible.
+Retained deployments hold capacity until confirmed cleanup. A time limit could admit a second workload onto GPUs that still serve the first release. A disconnected controller preserves its grants while it reconciles ownership. Operators inspect and release retained deployments from the owning control plane. [Reservation recovery](site/guides/cluster.rst#release-retained-capacity)
 
 ---
 
