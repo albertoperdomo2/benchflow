@@ -25,7 +25,9 @@ Import native files with `bundle init`, render with `report run` or `report metr
 
 ## Development
 
-For an editable install, use `python -m pip install -e '.[dev,docs]'`. Install pytest to run the local test suite. Set `KUBECONFIG=/dev/null` and select a temporary SQLite tracking store when running offline checks. The CLI, orchestration, contracts, platform implementations and result readers each have a separate owner in the package. Changes to a task must match its Pipeline parameters and the installed command signature. Generate the documentation from the same package used for validation. [Extension guide](site/guides/extending.rst) · [Architecture and compatibility checks](refactoring-architecture.md)
+For an editable install, use `python -m pip install -e '.[dev,docs]' pytest`. Run `KUBECONFIG=/dev/null python -m pytest -q -rs` to see which optional checks ran. The suite isolates the tracking store and profile and target defaults. CI also provides Helm, Kustomize, Skopeo, kubectl, an isolated GuideLLM 0.7.3 interpreter and Chrome for static figures. [Functional and native checks](../.github/workflows/test.yaml)
+
+The CLI, orchestration, contracts, platform implementations and result readers each have a separate owner in the package. Changes to a task must match its Pipeline parameters and the installed command signature. Generate the documentation from the same package used for validation. [Extension guide](site/guides/extending.rst) · [Architecture and compatibility checks](refactoring-architecture.md)
 
 Build a BenchFlow runtime image from `build/Containerfile` for cluster execution. Its isolated tool environments provide GuideLLM, AIPerf, AgentX and Inference Perf. The runtime image workflow builds on native Linux AMD64 and ARM64 runners. It runs the packaged CLI, benchmark tools, Skopeo and py-spy 0.4.4 with networking disabled on each architecture before publishing a shared tag. The `image build` command prepares the separate serving images from `config/images/`. [Image workflow](../.github/workflows/build-images.yaml)
 

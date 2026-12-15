@@ -313,7 +313,7 @@ On a target not registered with Kueue (for example a dev cluster), these command
 
 - The controller checks PipelineRuns, deployment owners and standalone platform operations during reconciliation and orphan detection. It releases a finished run's reservation once it confirms cleanup, including any resources from a partial apply. A deployment that keeps serving holds its transferred quota and node leases until confirmed deletion.
 - Exclusive reservations (teardown) drain the target: while one is pending at the head of the queue, nothing else is admitted.
-- `bflow cluster status` lists held reservations with owner and age. There is no automatic expiry at first.
+- `bflow cluster status` lists held reservations with owner and age. Retained capacity is released after confirmed cleanup.
 
 **Matrix supervisor:** remove the setup it runs before admission. Each child's setup step is idempotent and runs under its own admission. The first admitted child installs the platform; the others find the key already matching.
 
@@ -514,7 +514,7 @@ Managed raw vLLM supports delayed Python stack sampling with py-spy. A diagnosti
 
 A separate cross-check loaded all 64 tracked Experiment files from original `main` at `aa54b85`. All 59 that resolved there still resolve using the packaged and study catalogs. Two previously invalid examples now resolve. The three LMCache examples still need an operator-supplied image. Of 453 child RunPlans serialized by the original implementation, 431 load directly and 22 pinned to pre-v0.9.0 llm-d fail validation with their obsolete ref.
 
-Local qualification covers the shipped catalogs, rendered PipelineRuns, fake cluster APIs, actual llm-d Helm and Kustomize inputs, and a local MLflow tracking store. The delivery table identifies the live cluster checks that remain pending. The problem statements and Appendix A record the pre-refactor baseline.
+Pull requests run the full suite with local fixtures, including the shipped catalogs, rendered PipelineRuns, fake cluster APIs, llm-d Helm and Kustomize inputs, native GuideLLM replay and a disposable MLflow store. CI builds each native runtime and exercises the installed wheel outside the checkout. The delivery table identifies the live cluster checks that remain pending. The problem statements and Appendix A record the pre-refactor baseline. [Functional and native checks](../.github/workflows/test.yaml) · [Wheel and documentation checks](../.github/workflows/docs.yaml)
 
 ### Sequence
 
