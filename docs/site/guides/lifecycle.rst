@@ -11,9 +11,11 @@ target named ``gpu-1`` in execution namespace ``team-a``.
 .. code-block:: bash
 
    export BENCHFLOW_PROFILES_DIR="$PWD/team-profiles"
-   bflow deploy render --model Qwen/Qwen3-0.6B --deployment-profile team-vllm --namespace team-a --cluster gpu-1 -o ./release
-   bflow model download --model Qwen/Qwen3-0.6B --deployment-profile team-vllm --namespace team-a --cluster gpu-1
-   bflow deploy apply --model Qwen/Qwen3-0.6B --deployment-profile team-vllm --namespace team-a --cluster gpu-1 --bundle ./release
+   export BENCHFLOW_NAMESPACE=team-a
+   export BENCHFLOW_CLUSTER=gpu-1
+   bflow deploy render --model Qwen/Qwen3-0.6B --deployment-profile team-vllm -o ./release
+   bflow model download --model Qwen/Qwen3-0.6B --deployment-profile team-vllm
+   bflow deploy apply --model Qwen/Qwen3-0.6B --deployment-profile team-vllm --bundle ./release
    bflow deploy wait --deployment-ref ./release/deployment-ref.json
 
 Inspect ``release/rendered-manifests/preview.yaml`` before apply. Passing

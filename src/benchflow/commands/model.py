@@ -4,6 +4,7 @@ from pathlib import Path
 import click
 
 from ..config.deployment import request_for_model_cache
+from ..config.targets import default_cluster, default_namespace
 from ..contracts import ExecutionContext, ValidationError
 from ..contracts.deployment import DeploymentSource
 from ..contracts.model_cache import ModelCacheRequest
@@ -83,6 +84,15 @@ def download_command(
     bundle,
 ):
     """Download weights to local storage or a target's models claim."""
+    if (
+        model is not None
+        and not source
+        and run_plan_json is None
+        and models_storage_path is None
+    ):
+        namespace = namespace or default_namespace()
+        if not target_kubeconfig:
+            cluster = cluster or default_cluster()
     if (
         deployment_profile
         or models_pvc is not None

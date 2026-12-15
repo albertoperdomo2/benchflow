@@ -21,10 +21,12 @@ from ..contracts.models import (
     ModelSpec,
     ResolvedRunPlan,
     ValidationError,
+    resource_name,
     sanitize_name,
 )
 from .profiles import named_document, read_document
 from .schema import patch_spec
+from .targets import default_cluster, default_namespace
 
 
 def resolve_benchmark_profile(
@@ -149,6 +151,7 @@ def resolve_inputs(
     elif not metadata.get("name") and model:
         metadata["name"] = sanitize_name(model[0] if isinstance(model, list) else model)
     if cluster:
+        cluster = resource_name(cluster, "cluster")
         spec["target_cluster"] = {"kubeconfig_secret": cluster}
     if priority is not None or timeout is not None:
         execution = spec.setdefault("execution", {})
@@ -165,6 +168,21 @@ def resolve_inputs(
         raise
     except (ValueError, TypeError, AttributeError) as exc:
         raise ValidationError(f"Invalid experiment field: {exc}") from exc
+    execution = experiment.spec.execution
+    if not execution._namespace_explicit and (
+        selected_namespace := default_namespace()
+    ):
+        execution.namespace = selected_namespace
+        execution._namespace_explicit = True
+    target = experiment.spec.target_cluster
+    target_fields = spec.get("target_cluster") or {}
+    if not {"kubeconfig", "kubeconfig_secret"}.intersection(target_fields):
+        cluster = default_cluster()
+        target.kubeconfig_secret = cluster or ""
+    # Local registrations use the control cluster's credentials. Preserve the
+    # name for onboarding lookup without mounting a Secret named "local".
+    if cluster == target.kubeconfig_secret == "local" and not target.kubeconfig:
+        target.name, target.kubeconfig_secret = "local", ""
     catalog = ProfileCatalog.load(profiles_dir, experiment=experiment)
     plans = resolve_experiment_matrix(experiment, catalog)
     if configure:

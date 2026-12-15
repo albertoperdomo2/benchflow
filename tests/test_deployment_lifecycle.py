@@ -668,6 +668,15 @@ def test_deploy_list_uses_control_registry_from_current_workload_context(
         "team-a",
         "team-b",
     }
+    monkeypatch.setenv("BENCHFLOW_NAMESPACE", "team-b")
+    assert [item["namespace"] for item in life.list_deployments(None)] == ["team-b"]
+    reference = tmp_path / "team-a" / "deployment-ref.json"
+    stored = life.plan_for_reference(reference)
+    assert stored.execution.namespace == "team-a"
+    release = life.list_deployments(None)[0]["release"]
+    assert life.plan_for_reference(release).execution.namespace == "team-b"
+    with pytest.raises(life.ValidationError, match="belongs to execution namespace"):
+        life.plan_for_reference(reference, namespace="team-b")
 
 
 @pytest.mark.parametrize("finalized_by", ["controller", "pipeline"])

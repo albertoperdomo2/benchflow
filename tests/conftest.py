@@ -23,6 +23,8 @@ def pytest_configure(config):
     config.add_cleanup(store.cleanup)
     config.add_cleanup(environment.undo)
     for name in (
+        "BENCHFLOW_NAMESPACE",
+        "BENCHFLOW_CLUSTER",
         "BENCHFLOW_PROFILES_DIR",
         "BENCHFLOW_PROFILES_PATH",
         "MLFLOW_WORKSPACE",

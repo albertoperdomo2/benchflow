@@ -66,9 +66,14 @@ def test_sealed_plan_outlives_catalog_and_registry(
         )
     )
     monkeypatch.setenv("BENCHFLOW_PROFILES_DIR", str(overrides))
+    monkeypatch.setenv("BENCHFLOW_NAMESPACE", "original-team")
+    monkeypatch.setenv("BENCHFLOW_CLUSTER", "local")
     saved = tmp_path / "plan.json"
     saved.write_text(command("experiment", "resolve", str(source), "--format", "json"))
     original = json.loads(saved.read_text())
+    assert original["execution"]["namespace"] == "original-team"
+    assert original["target_cluster"]["name"] == "local"
+    assert not original["target_cluster"]["kubeconfig_secret"]
     assert original["deployment"]["runtime"]["replicas"] == 3
     assert original["replay"]["runner_image"].endswith("@" + replay_origins[2])
     plan = load_run_plan_data(original)
@@ -84,6 +89,8 @@ def test_sealed_plan_outlives_catalog_and_registry(
     source.unlink()
     monkeypatch.setenv("BENCHFLOW_IMAGE", "example/changed:next")
     monkeypatch.setenv("BENCHFLOW_PROFILES_PATH", str(overrides))
+    monkeypatch.setenv("BENCHFLOW_NAMESPACE", "another-execution-namespace")
+    monkeypatch.setenv("BENCHFLOW_CLUSTER", "another-target")
 
     def unavailable(*a, **k):
         pytest.fail("A saved plan tried to resolve an authoring input")
@@ -101,6 +108,10 @@ def test_sealed_plan_outlives_catalog_and_registry(
     assert unpack_run_plan(json.loads(params["RUN_PLAN"])) == original
     assert rendered["spec"]["pipelineSpec"] == plan.replay.pipelines["benchflow-e2e"]
     assert all("taskRef" not in t for t in rendered["spec"]["pipelineSpec"]["tasks"])
+    assert resolve_inputs(run_plan_json=json.dumps(original))[0].to_dict() == original
+    for selector in ("--namespace", "--cluster"):
+        with pytest.raises(ValidationError, match="immutable"):
+            command("experiment", "render", str(saved), selector, "another")
     with pytest.raises(ValidationError, match="runner image"):
         command(
             "experiment",

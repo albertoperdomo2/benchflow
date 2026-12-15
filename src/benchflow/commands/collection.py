@@ -4,8 +4,10 @@ from pathlib import Path
 
 import click
 
+from ..config.targets import default_namespace
 from ..contracts import ResolvedRunPlan
 from ..contracts.deployment import DeploymentRequest
+from ..metrics.request import variables
 from .inputs import step_input, step_plan
 
 
@@ -69,6 +71,7 @@ def artifacts(
             "Choose a deployment reference or Experiment/RunPlan, or select pods directly with --namespace and --selector."
         )
     if not scoped:
+        namespace = namespace or default_namespace()
         if not (namespace and selector):
             raise click.UsageError(
                 "Supply --namespace and --selector, a deployment reference, or an Experiment/RunPlan."
@@ -208,6 +211,14 @@ def metrics(
                 "Supply --metrics-profile to select the queries for this collection."
             )
         profile = resolve_metrics_profile(selected, profiles_dir, prometheus_url)
+    values = _query_values(query_value)
+    if (
+        not deployment_ref
+        and not namespace
+        and "namespace" not in values
+        and "namespace" in variables(profile.spec.queries)
+    ):
+        namespace = default_namespace()
     click.echo(
         collect_profile_metrics(
             profile,
@@ -215,7 +226,7 @@ def metrics(
             prometheus_url=prometheus_url,
             namespace=None if deployment_ref else namespace,
             release=release,
-            query_values=_query_values(query_value),
+            query_values=values,
             start=start,
             end=end,
             deployment=plan,

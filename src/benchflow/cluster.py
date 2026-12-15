@@ -419,6 +419,7 @@ def create_manifest(manifest_yaml: str, namespace: str) -> dict[str, Any]:
 
 
 def get_current_namespace() -> str:
+    from .config.targets import default_namespace
     from .kube.namespaces import current_namespace
 
-    return current_namespace()
+    return default_namespace() or current_namespace()

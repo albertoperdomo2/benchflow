@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 from ..cluster import require_any_command, run_command
+from ..config.targets import default_cluster, default_namespace
 from ..contracts.deployment import DeploymentRequest
 from ..contracts.model_cache import (
     ModelCacheRequest,
@@ -239,6 +240,9 @@ def profile_target(
 ) -> tuple[ExecutionSpec, ClusterTargetSpec]:
     if cluster and target_kubeconfig:
         raise ValidationError("Choose either --cluster or --target-kubeconfig")
+    namespace = namespace or default_namespace()
+    if not target_kubeconfig:
+        cluster = cluster or default_cluster()
     execution = ExecutionSpec(
         namespace=resource_name(namespace or "benchflow", "namespace"),
         _namespace_explicit=bool(namespace),

@@ -21,6 +21,7 @@ from .contracts.deployment import DeploymentRef, DeploymentSource
 from .contracts.platform import PlatformTarget
 from .kube import target_plan
 from .kube.namespaces import TARGET_REGISTRATION_NAME, TARGET_REGISTRATION_NAMESPACE
+from .config.targets import default_namespace
 from .kube.registration import AUTHORITY_ANNOTATION, authorities
 from .loaders import load_deployment_source, load_run_plan_data
 from .contracts.models import sanitize_name
@@ -343,6 +344,7 @@ def _lookup(reference, namespace):
     else:
         snapshot = None
         release = str(reference)
+        namespace = namespace or default_namespace()
     if namespace is None:
         matches = [
             item for item in list_deployments(None) if item["release"] == release
@@ -917,6 +919,7 @@ def _finish_deployment(plan, owner, ref, path=None, *, as_runner=False):
 
 
 def list_deployments(namespace):
+    namespace = namespace or default_namespace()
     if namespace is None:
         from .kube.namespaces import (
             config_data,

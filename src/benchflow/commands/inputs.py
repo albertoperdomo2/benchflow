@@ -51,8 +51,15 @@ def experiment_options(func):
             callback=_axis,
             help="Repeat to create a matrix axis.",
         )(func)
-    for flag in ("name", "namespace", "cluster", "timeout"):
+    for flag in ("name", "timeout"):
         func = click.option(f"--{flag}")(func)
+    func = click.option("--namespace", help="Workload namespace (spec.namespace).")(
+        func
+    )
+    func = click.option(
+        "--cluster",
+        help="Registered target. Defaults to BENCHFLOW_CLUSTER when absent from the Experiment.",
+    )(func)
     func = click.option("--priority", type=click.IntRange(min=0))(func)
     func = click.option(
         "--set",

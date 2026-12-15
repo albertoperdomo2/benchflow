@@ -61,7 +61,17 @@ namespace can use multiple targets. Onboard it for each one it needs.
    bflow cluster --control-namespace bflow-system status
 
 Select ``--cluster gpu-west`` or ``--cluster gpu-east`` when authoring an
-Experiment. Use ``--results-pvc`` for the execution claim and
+Experiment. For a shell that usually submits from ``team-a`` to the west target,
+set the following defaults. The target registration supplies its workload
+namespace unless the Experiment or deployment profile selects one explicitly.
+
+.. code-block:: bash
+
+   export BENCHFLOW_NAMESPACE=team-a
+   export BENCHFLOW_CLUSTER=gpu-west
+   bflow experiment list
+
+Use ``--results-pvc`` for the execution claim and
 ``--target-results-pvc`` for Jobs on the target. For a target already prepared
 with accelerators and monitoring, ``bflow cluster register`` installs the
 registration and queue. Keep kubeconfig files out of source control and run
