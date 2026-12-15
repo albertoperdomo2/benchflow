@@ -8,6 +8,7 @@ from typing import Callable
 
 from ..cluster import CommandError, command_deadline
 from ..contracts import ResolvedRunPlan
+from ..contracts.bundle import FINALIZED_AT_TAG
 from ..mlflow import publish_bundle
 from ..reporting import report_run
 from ..reporting.tracing import generate_trace_distribution_report
@@ -144,7 +145,7 @@ def finalize(
 
     original_error = manifest.error_summary if manifest else None
 
-    def record():
+    def record(*, complete: bool = False):
         current = prepare_bundle(plan, root)
         if cancelled:
             outcome = "cancelled"
@@ -158,14 +159,17 @@ def finalize(
                 f"Tekton tasks={tasks_status}, benchmark={benchmark_status}, artifacts={artifacts_status}, metrics={metrics_status}"
             )
         reasons.extend(errors)
+        tags = {"execution_name": execution_name, "mlflow.runName": execution_name}
+        if complete:
+            tags[FINALIZED_AT_TAG] = now()
         return record_step(
             plan,
             root,
             "finalize",
-            outcome,
+            outcome if complete else "running",
             outcome=outcome,
             error="; ".join(dict.fromkeys(reasons)),
-            tags={"execution_name": execution_name, "mlflow.runName": execution_name},
+            tags=tags,
         )
 
     attempt("record run outcome", record)
@@ -185,7 +189,9 @@ def finalize(
             "generate tracing report",
             lambda: generate_trace_distribution_report(artifacts_dir=root),
         )
-    manifest = attempt("record deployment outcome", record)
+    manifest = attempt(
+        "record deployment outcome", lambda: record(complete=not publish)
+    )
     if publish:
         panel_options = {}
         if plan.benchmark.tool in {"aiperf", "agentx"}:
@@ -207,7 +213,9 @@ def finalize(
                 **panel_options,
             ),
         )
-        manifest = attempt("record final outcome", record)
+        # Hand off a terminal result only after cleanup and report generation.
+        # Publication and matrix notification can fail independently of it.
+        manifest = attempt("record final outcome", lambda: record(complete=True))
         if manifest is not None:
             run_id = (
                 attempt(

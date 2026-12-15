@@ -14,16 +14,17 @@ from datetime import datetime
 from itertools import batched
 from pathlib import Path
 from urllib.parse import urlencode
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from mlflow.entities import Metric
 from mlflow.exceptions import MlflowException
 
 from ..benchmarks.metrics import MetricSample, metric_history_path, read_metric_history
 from ..bundle import inspect_bundle, load_bundle
-from ..bundle.manifest import locked_bundle, write_manifest
-from ..json_io import read_object, write_object
+from ..bundle.manifest import locked_bundle, read_publication_receipt, write_manifest
+from ..json_io import write_object
 from ..contracts import ValidationError
+from ..contracts.bundle import FINALIZED_AT_TAG
 from ..mlflow_compat import create_mlflow_client
 from .artifacts import (
     _configure_resilient_artifact_uploads,
@@ -67,20 +68,11 @@ def _receipt(path: Path, uri: str, experiment: str, start: int | None) -> dict:
     if path.is_symlink():
         raise ValidationError("A publication receipt must be a regular file")
     if path.exists():
-        state = read_object(path)
+        state = read_publication_receipt(path)
         if (state.get("tracking_id"), state.get("experiment")) != (target, experiment):
             raise ValidationError(
                 f"{path} belongs to another MLflow tracking destination or experiment"
             )
-        try:
-            UUID(state["publication_id"])
-            if (
-                not isinstance(state["files"], dict)
-                or type(state["start_time"]) is not int
-            ):
-                raise ValueError("invalid upload state")
-        except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise ValidationError(f"Invalid publication receipt {path}: {exc}") from exc
         return state
     state = {
         "publication_version": _PUBLICATION_VERSION,
@@ -205,6 +197,18 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
         if receipt_path.exists()
         else None
     )
+    if (
+        (state or FINALIZED_AT_TAG in manifest.tags)
+        and (finalized := _STATUSES.get(manifest.steps.get("finalize", "")))
+        and finalized != status
+    ):
+        # Older execution snapshots could replace the outcome after the
+        # finalizer had already published it. Keep the original tracking run.
+        raise ValidationError(
+            f"The bundle outcome {manifest.outcome!r} conflicts with its finalized "
+            f"MLflow status {finalized}. Retrieve the execution again "
+            "with bflow experiment results or download the original MLflow run."
+        )
     files = publish_files(
         root, manifest, scratch, previous_paths=state["files"] if state else ()
     )

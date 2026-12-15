@@ -235,6 +235,67 @@ def test_corrupt_manifest_preserves_original_and_verified_partial_evidence(
     assert (root / "logs/worker.log").read_text() == "interrupted"
 
 
+def test_active_execution_remains_unpublishable_after_final_checkpoint(tmp_path):
+    status_path = tmp_path / "pipelinerun-status.json"
+    status_path.write_text("original evidence")
+    (tmp_path / "bundle.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "producer": "benchflow",
+                "tool": "guidellm",
+                "evidence": {"original": status_path.name},
+                "outcome": "succeeded",
+                "tags": {"benchflow.finalized_at": "2025-01-01T00:00:00Z"},
+                "steps": {"finalize": "succeeded"},
+            }
+        )
+    )
+    outcome, _ = results._snapshot_manifest(tmp_path, execution("child"))
+    assert outcome == load_bundle(tmp_path).outcome == "running"
+    assert status_path.read_text() == "original evidence"
+    (observation,) = tmp_path.glob("pipelinerun-status-*.json")
+    assert read_object(observation)["status"] == "Pending"
+
+
+@pytest.mark.parametrize("receipt", ["valid", "missing", "damaged"])
+def test_legacy_finalizer_needs_evidence_it_reached_publication(tmp_path, receipt):
+    root = tmp_path / "child"
+    root.mkdir()
+    (root / "bundle.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "producer": "benchflow",
+                "tool": "guidellm",
+                "evidence": {},
+                "outcome": "succeeded",
+                "steps": {"finalize": "succeeded"},
+            }
+        )
+    )
+    if receipt == "valid":
+        # A tracking outage may leave the durable ID without a remote run ID.
+        (root / "publish.json").write_text(
+            json.dumps(
+                {
+                    "publication_id": "63c40486-5c3c-4a2d-b7f5-b620251005d3",
+                    "files": {},
+                    "start_time": 1234,
+                }
+            )
+        )
+    elif receipt == "damaged":
+        (root / "publish.json").write_text("{")
+    run = execution("child")
+    run["status"]["conditions"] = [
+        {"type": "Succeeded", "status": "False", "reason": "Timeout"}
+    ]
+    outcome, _ = results._snapshot_manifest(root, run)
+    assert outcome == ("succeeded" if receipt == "valid" else "failed")
+    assert read_object(root / "pipelinerun-status.json")["status"] == "Timeout"
+
+
 def test_duplicate_matrix_indices_and_active_snapshots_are_incomplete(
     monkeypatch, tmp_path
 ):

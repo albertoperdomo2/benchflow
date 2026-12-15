@@ -6,6 +6,7 @@ import os
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
+from uuid import UUID
 
 from ..runtime_images import is_inference_sim_image
 from ..benchmarks.registry import TOOLS
@@ -484,6 +485,20 @@ def load_bundle(root: Path) -> BundleManifest:
         if manifest.exists()
         else inspect_bundle(root)
     )
+
+
+def read_publication_receipt(path: Path) -> dict:
+    """Read an existing durable publication identity without contacting its store."""
+    if path.is_symlink() or not path.is_file():
+        raise ValidationError("A publication receipt must be a regular file")
+    state = read_object(path)
+    try:
+        UUID(state["publication_id"])
+        if not isinstance(state["files"], dict) or type(state["start_time"]) is not int:
+            raise ValueError("invalid upload state")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValidationError(f"Invalid publication receipt {path}: {exc}") from exc
+    return state
 
 
 @contextmanager

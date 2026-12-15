@@ -1,6 +1,7 @@
 """Offline recovery, graceful cancellation and publication through the shipped finalizer."""
 
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ from benchflow.matrix import resolve_experiment_matrix
 from benchflow.mlflow import publish_bundle
 from benchflow.mlflow import exchange
 from benchflow.orchestration import finalize as finalizer
+from benchflow.orchestration import results
 from benchflow.orchestration.tekton import TektonOrchestrator, _execution_timeouts
 from benchflow.toolbox import benchmark
 
@@ -175,6 +177,169 @@ def test_cleanup_failure_reaches_the_report_publisher_and_matrix(
             matrix_configmap="matrix",
         )
     assert calls == ["report", "publish", "matrix"]
+
+
+@pytest.mark.parametrize("unavailable", ["matrix", "tracking"])
+def test_republish_finalized_child_after_delivery_failure(
+    plan, tmp_path, monkeypatch, unavailable
+):
+    bundle = tmp_path / "workspace"
+    recovered = tmp_path / "recovered"
+    uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
+    client = MlflowClient(tracking_uri=uri)
+    experiment = client.create_experiment(
+        "offline", artifact_location=(tmp_path / "objects").as_uri()
+    )
+    finalizer.prepare_bundle(plan, bundle)
+    (bundle / "metadata/mlflow-metrics.json").write_text(
+        json.dumps([{"key": "throughput", "step": 2, "timestamp": 1234, "value": 7.5}])
+    )
+    finalizer.record_step(
+        plan,
+        bundle,
+        "benchmark",
+        "succeeded",
+        window={"start": "2025-01-01T00:00:00Z", "end": "2025-01-01T00:00:01Z"},
+    )
+    run = {
+        "metadata": {"name": "child", "labels": {"benchflow.io/experiment": "sweep"}},
+        "spec": {
+            "workspaces": [
+                {"name": "results", "persistentVolumeClaim": {"claimName": "evidence"}}
+            ]
+        },
+    }
+    monkeypatch.setattr(TektonOrchestrator, "get", lambda *_: run)
+    monkeypatch.setattr(finalizer, "finish_deployment", lambda *_, **__: None)
+    with monkeypatch.context() as delivery:
+
+        def fail(*_, **__):
+            raise CommandError(f"{unavailable} unavailable")
+
+        if unavailable == "matrix":
+            delivery.setattr(finalizer, "publish_matrix_result", fail)
+        else:
+            delivery.setattr(exchange, "create_mlflow_client", fail)
+        with pytest.raises(CommandError, match=f"{unavailable} unavailable"):
+            finalizer.finalize(
+                plan,
+                bundle=bundle,
+                execution_name="child",
+                tasks_status="Succeeded",
+                benchmark_status="Succeeded",
+                artifacts_status="Succeeded",
+                metrics_status="Succeeded",
+                tracking_uri=uri,
+                matrix_configmap="matrix" if unavailable == "matrix" else "",
+            )
+    receipt = json.loads((bundle / "publish.json").read_text())
+    assert load_bundle(bundle).steps["finalize"] == "succeeded"
+    run["status"] = {
+        "conditions": [
+            {
+                "type": "Succeeded",
+                "status": "False",
+                "reason": "Failed",
+                "message": f"{unavailable} unavailable",
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        results,
+        "copy_results_volume",
+        lambda _, *, remote_path, local_dir: shutil.copytree(
+            bundle, local_dir, dirs_exist_ok=True
+        ),
+    )
+    if unavailable == "matrix":
+        run["metadata"]["labels"]["benchflow.io/matrix-index"] = "1"
+        parent = {
+            "metadata": {
+                "name": "matrix",
+                "labels": {
+                    "benchflow.io/experiment": "sweep",
+                    "benchflow.io/mode": "matrix",
+                    "benchflow.io/platform": "matrix",
+                    "benchflow.io/matrix-size": "1",
+                },
+            }
+        }
+        monkeypatch.setattr(results, "get_execution", lambda *_: parent)
+        monkeypatch.setattr(results, "list_execution_payloads", lambda *_, **__: [run])
+        results.fetch_execution_results("team", "matrix", recovered)
+        index = json.loads((recovered / "matrix.json").read_text())
+        assert index["complete"]
+        (child,) = index["children"]
+        assert (child["outcome"], child["tekton_status"]) == ("succeeded", "Failed")
+        recovered = recovered / child["path"]
+    else:
+        monkeypatch.setattr(results, "get_execution", lambda *_: run)
+        results.fetch_execution_results("team", "child", recovered)
+    assert (recovered / "bundle.json").read_bytes() == (
+        bundle / "bundle.json"
+    ).read_bytes()
+    observed = json.loads((recovered / "pipelinerun-status.json").read_text())
+    assert (observed["status"], observed["message"]) == (
+        "Failed",
+        f"{unavailable} unavailable",
+    )
+    if unavailable == "matrix":
+        assert client.get_run(receipt["run_id"]).info.status == "FINISHED"
+        with patch.object(
+            exchange,
+            "create_mlflow_client",
+            side_effect=AssertionError("unexpected MLflow call"),
+        ):
+            run_id = publish_bundle(recovered, tracking_uri=uri, experiment="offline")
+        assert run_id == receipt["run_id"]
+    else:
+        assert not client.search_runs([experiment])
+        run_id = publish_bundle(recovered, tracking_uri=uri, experiment="offline")
+    (published,) = client.search_runs([experiment])
+    assert (published.info.run_id, published.info.status) == (run_id, "FINISHED")
+    assert published.data.tags[exchange.PUBLICATION_TAG] == receipt["publication_id"]
+    history = client.get_metric_history(run_id, "throughput")
+    assert [(row.step, row.timestamp, row.value) for row in history] == [(2, 1234, 7.5)]
+
+
+@pytest.mark.parametrize("interrupted", ["finish_deployment", "report_run"])
+def test_interrupted_finalizer_has_no_terminal_checkpoint(
+    plan, tmp_path, monkeypatch, interrupted
+):
+    bundle = tmp_path / "child"
+    monkeypatch.setattr(TektonOrchestrator, "get", lambda *_: {"spec": {}})
+    monkeypatch.setattr(finalizer, "finish_deployment", lambda *_, **__: None)
+
+    def interrupt(*_, **__):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(finalizer, interrupted, interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        finalizer.finalize(
+            plan,
+            bundle=bundle,
+            execution_name="child",
+            tasks_status="Succeeded",
+            benchmark_status="Succeeded",
+            artifacts_status="Succeeded",
+            metrics_status="Succeeded",
+            tracking_uri="unused",
+        )
+    assert load_bundle(bundle).steps["finalize"] == "running"
+    results._snapshot_manifest(
+        bundle,
+        {
+            "metadata": {"name": "child"},
+            "status": {
+                "conditions": [
+                    {"type": "Succeeded", "status": "False", "reason": "Timeout"}
+                ]
+            },
+        },
+    )
+    recovered = load_bundle(bundle)
+    assert recovered.outcome == "failed"
+    assert recovered.error_summary == "Timeout"
 
 
 @pytest.mark.parametrize(

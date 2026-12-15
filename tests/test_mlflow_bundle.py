@@ -281,6 +281,28 @@ def test_concurrent_publications_share_identity(store, bundle):
     assert len(run_ids) == 1
 
 
+def test_old_snapshot_cannot_reverse_a_published_finalizer_status(store, bundle):
+    uri, client, _ = store
+    path = bundle / "bundle.json"
+    original = json.loads(path.read_text())
+    original.update(outcome="succeeded", steps={"finalize": "succeeded"})
+    path.write_text(json.dumps(original))
+    run_id = publish_bundle(bundle, tracking_uri=uri, experiment="test")
+    receipt = (bundle / "publish.json").read_bytes()
+    path.write_text(
+        json.dumps({**original, "outcome": "failed", "error_summary": "TaskRun failed"})
+    )
+    with patch.object(
+        exchange,
+        "create_mlflow_client",
+        side_effect=AssertionError("unexpected MLflow call"),
+    ):
+        with pytest.raises(ValidationError, match="finalized MLflow status FINISHED"):
+            publish_bundle(bundle, tracking_uri=uri, experiment="test")
+    assert (bundle / "publish.json").read_bytes() == receipt
+    assert client.get_run(run_id).info.status == "FINISHED"
+
+
 def test_partial_results_remain_available_and_empty_evidence_round_trips(
     store, bundle, tmp_path
 ):

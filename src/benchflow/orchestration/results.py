@@ -5,9 +5,10 @@ from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from ..bundle import inspect_bundle, load_bundle, write_manifest
-from ..bundle.manifest import evidence_path
+from ..bundle.manifest import evidence_path, read_publication_receipt
 from ..cluster import CommandError
-from ..contracts import ValidationError
+from ..contracts import BundleManifest, ValidationError
+from ..contracts.bundle import FINALIZED_AT_TAG
 from ..contracts.models import resource_name
 from ..json_io import read_object, write_object
 from ..remote_jobs import (
@@ -80,6 +81,21 @@ def _copy_execution(namespace: str, run: dict, directory: Path) -> tuple[str, st
     return _snapshot_manifest(directory, run)
 
 
+def _finalized_outcome(directory: Path, manifest: BundleManifest) -> str | None:
+    final = manifest.steps.get("finalize")
+    if final not in {"succeeded", "failed", "cancelled"} or manifest.outcome != final:
+        return None
+    if FINALIZED_AT_TAG in manifest.tags:
+        return final
+    # Older finalizers marked the step terminal before cleanup. Their
+    # publication receipt is written only once reporting has completed.
+    try:
+        read_publication_receipt(directory / "publish.json")
+    except ValidationError:
+        return None
+    return final
+
+
 def _snapshot_manifest(directory: Path, run: dict) -> tuple[str, str]:
     name = run["metadata"]["name"]
     path = directory / "bundle.json"
@@ -140,7 +156,20 @@ def _snapshot_manifest(directory: Path, run: dict) -> tuple[str, str]:
                 f"No recorded evidence found in the results workspace for {name}"
             )
     state = TektonOrchestrator().summarize(run)
-    if not state.finished:
+    # Keep the PipelineRun observation outside the published evidence. A failed
+    # notification can follow a successful result that already exists in MLflow.
+    status_path = directory / "pipelinerun-status.json"
+    if status_path.exists() or status_path.is_symlink():
+        with NamedTemporaryFile(
+            prefix="pipelinerun-status-", suffix=".json", dir=directory, delete=False
+        ) as copy:
+            status_path = Path(copy.name)
+    write_object(status_path, state.to_dict())
+
+    final_result = _finalized_outcome(directory, manifest) if state.finished else None
+    if final_result is not None:
+        outcome = final_result
+    elif not state.finished:
         outcome = "running"
     elif cancellation_requested(run) or "cancel" in state.status.lower():
         outcome = "cancelled"
@@ -153,7 +182,7 @@ def _snapshot_manifest(directory: Path, run: dict) -> tuple[str, str]:
             else "succeeded"
         )
     error = manifest.error_summary
-    if outcome in {"failed", "cancelled"} and not error:
+    if final_result is None and outcome in {"failed", "cancelled"} and not error:
         error = state.message or state.status
     if damaged:
         error = "\n".join(filter(None, (error, damaged)))
@@ -198,6 +227,7 @@ def fetch_execution_results(namespace: str, name: str, destination: Path) -> Pat
                 record = {
                     "execution": child_name,
                     "index": meta.get("labels", {}).get(MATRIX_CHILD_INDEX_LABEL),
+                    "tekton_status": TektonOrchestrator().summarize(child).status,
                 }
                 with TemporaryDirectory(dir=temp) as download:
                     source = Path(download) / "child"

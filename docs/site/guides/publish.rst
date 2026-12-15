@@ -79,7 +79,19 @@ target cluster.
 
 A snapshot taken while the execution is active is marked as running. Fetch
 again into a new directory after it finishes to publish the terminal outcome.
-For a matrix, inspect ``matrix.json`` for missing child indices and use the
-directory named for each available child.
+The finalizer records the result in ``bundle.json`` after cleanup and report
+generation. The PipelineRun can still fail while publishing to MLflow or
+notifying the matrix. A recovered bundle keeps its finalized result in that
+case. Retrying publication resumes the original run using ``publish.json``.
+If finalization was interrupted, recovery uses the PipelineRun condition to
+determine the outcome. For older bundles, a valid publication receipt confirms
+the finalizer reached publication. If an earlier recovery produced a bundle
+whose outcome conflicts with its recorded finalization, fetch a new snapshot
+before retrying publication.
+
+The retrieved directory includes ``pipelinerun-status.json`` with Tekton's
+status and message. A suffixed filename preserves an existing file with the
+same name. For a matrix, ``matrix.json`` lists each child's result, Tekton
+status, directory and any missing child indices.
 Once a run is published, ``mlflow download`` works with just its run ID and
 tracking credentials, including after the PipelineRun expires.

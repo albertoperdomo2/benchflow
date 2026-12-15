@@ -8,6 +8,9 @@ from datetime import datetime, timezone
 from .models import ValidationError
 
 
+FINALIZED_AT_TAG = "benchflow.finalized_at"
+
+
 def measurement_times(start: str, end: str) -> tuple[datetime, datetime]:
     try:
         start_time = datetime.fromisoformat(start)
