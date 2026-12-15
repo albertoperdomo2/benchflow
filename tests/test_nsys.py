@@ -10,17 +10,20 @@ from pathlib import Path
 
 import pytest
 import yaml
+from click.testing import CliRunner
 
+from benchflow import captures
+from benchflow.cli import cli
 from benchflow.benchmark import runtime
-from benchflow.deploy.llmd import _patch_recipe_modelserver_overlay, _patch_values
+from benchflow.deploy.llmd import _patch_recipe_modelserver_overlay
 from benchflow.loaders import ProfileCatalog, load_experiment, load_run_plan_data
 from benchflow.matrix import resolve_experiment_matrix
-from benchflow.mlflow_upload import _benchmark_workspace_artifact_root
+from benchflow.mlflow.artifacts import _benchmark_workspace_artifact_root
 from benchflow.models import ProfilingSpec, ValidationError
 from benchflow.profiling import nsys
 from benchflow.profiling.nsys_report import analyze_capture
 from benchflow.renderers.deployment import (
-    render_rhaiis_raw_vllm_manifests,
+    render_vllm_manifests,
     render_rhoai_manifest,
 )
 from benchflow.toolbox import benchmark as toolbox
@@ -28,12 +31,61 @@ from benchflow.toolbox import benchmark as toolbox
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_smoke_cli_preserves_nsys_backend_and_capture_duration(
+    tmp_path, monkeypatch, replay_origins
+):
+    # This test exercises the profiling settings through the sealed CLI. The
+    # recipe/Helm integration tests exercise the resolution of these inputs.
+    from benchflow.replay import llmd, locking
+
+    monkeypatch.setattr(locking, "resolve_commit", lambda *args: "b" * 40)
+    chart = {
+        "path": "router-chart.tgz",
+        "size": 1,
+        "sha256": "c" * 64,
+        "source": "oci://registry.example/charts/router",
+        "version": "1.0",
+    }
+    monkeypatch.setattr(
+        llmd,
+        "prepare_llmd",
+        lambda plan, git, cache, **kw: ({**git, "chart": chart}, []),
+    )
+    experiment = yaml.safe_load(
+        (ROOT / "experiments/smoke/qwen3-06b-llm-d-nsys-smoke.yaml").read_text()
+    )
+    experiment["spec"]["execution"]["profiling"]["duration_seconds"] = 17
+    path = tmp_path / "smoke.yaml"
+    path.write_text(yaml.safe_dump(experiment))
+    result = CliRunner().invoke(
+        cli,
+        [
+            "experiment",
+            "render",
+            str(path),
+            "--benchflow-image",
+            "ghcr.io/albertoperdomo2/benchflow:test",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    manifest = yaml.safe_load(result.output)
+    payload = next(
+        p["value"] for p in manifest["spec"]["params"] if p["name"] == "RUN_PLAN"
+    )
+    plan = load_run_plan_data(json.loads(payload))
+    assert plan.execution.profiling.enabled
+    assert plan.execution.profiling.backend == "nsys"
+    assert plan.execution.profiling.duration_seconds == 17
+    assert plan.deployment.runtime.replicas == 1
+    assert plan.deployment.runtime.tensor_parallelism == 1
+    assert plan.benchmark.guidellm.pre_warmup.enabled
+    assert plan.stages.cleanup
+
+
 @pytest.fixture
 def plan():
     plan = resolve_experiment_matrix(
-        load_experiment(
-            ROOT / "experiments/rhaiis/inkling2-kv-offload-regression.yaml"
-        ),
+        load_experiment(ROOT / "experiments/vllm/inkling2-kv-offload-regression.yaml"),
         ProfileCatalog.load(ROOT / "profiles"),
     )[0]
     plan.execution.profiling = ProfilingSpec(
@@ -68,7 +120,7 @@ def test_legacy_defaults_and_round_trip(plan):
 
 def test_matrix_keeps_nsys_configuration():
     experiment = load_experiment(
-        ROOT / "experiments/rhaiis/inkling2-kv-offload-regression.yaml"
+        ROOT / "experiments/vllm/inkling2-kv-offload-regression.yaml"
     )
     experiment.spec.execution.profiling = ProfilingSpec(
         enabled=True, backend="nsys", duration_seconds=17
@@ -97,7 +149,7 @@ def _assert_instrumented(container, spec):
 
 
 def test_distributed_wrap_preserves_rank_dispatch(plan):
-    sts = render_rhaiis_raw_vllm_manifests(plan)[0]
+    sts = render_vllm_manifests(plan)[0]
     spec = sts["spec"]["template"]["spec"]
     container = spec["containers"][0]
     _assert_instrumented(container, spec)
@@ -124,35 +176,27 @@ def test_rhoai_renders_without_torch_patch(plan, mode):
     assert not any(volume["name"] == "vllm-profiler" for volume in spec["volumes"])
 
 
-@pytest.mark.parametrize("recipe", [True, False])
-def test_llmd_both_deployment_layouts(plan, tmp_path, recipe):
+def test_llmd_router_recipe_instruments_modelserver(plan, tmp_path):
     plan.deployment.platform = "llm-d"
     plan.deployment.mode = "approximate-prefix-cache"
     plan.deployment.runtime.tensor_parallelism = 4
-    if recipe:
-        (tmp_path / "kustomization.yaml").write_text("resources: []\nlabels: []\n")
-        (tmp_path / "patch-vllm.yaml").write_text(
-            yaml.safe_dump(
-                {
-                    "apiVersion": "apps/v1",
-                    "kind": "Deployment",
-                    "metadata": {"name": "decode"},
-                    "spec": {
-                        "template": {"spec": {"containers": [{"name": "modelserver"}]}}
-                    },
-                }
-            )
+    (tmp_path / "kustomization.yaml").write_text("resources: []\nlabels: []\n")
+    (tmp_path / "patch-vllm.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "decode"},
+                "spec": {
+                    "template": {"spec": {"containers": [{"name": "modelserver"}]}}
+                },
+            }
         )
-        _patch_recipe_modelserver_overlay(plan, tmp_path, router_chart=True)
-        rendered = yaml.safe_load((tmp_path / "patch-vllm.yaml").read_text())
-        spec = rendered["spec"]["template"]["spec"]
-        container = spec["containers"][0]
-    else:
-        values = tmp_path / "values.yaml"
-        values.write_text("decode:\n  containers:\n  - name: vllm\n")
-        rendered = _patch_values(plan, values)
-        spec = rendered["decode"]["template"]["spec"]
-        container = rendered["decode"]["containers"][0]
+    )
+    _patch_recipe_modelserver_overlay(plan, tmp_path)
+    rendered = yaml.safe_load((tmp_path / "patch-vllm.yaml").read_text())
+    spec = rendered["spec"]["template"]["spec"]
+    container = spec["containers"][0]
     _assert_instrumented(container, spec)
 
 
@@ -313,7 +357,7 @@ def test_post_warmup_hook_order(monkeypatch, tmp_path):
             [],
         ),
     )
-    runtime.run_benchmark_without_mlflow(
+    runtime.run_guidellm(
         target="http://example",
         model="test",
         benchmark_args={},
@@ -323,7 +367,10 @@ def test_post_warmup_hook_order(monkeypatch, tmp_path):
     assert order == ["warmup", "capture", "measurement"]
 
 
-def test_toolbox_connects_capture_lifecycle(plan, tmp_path, monkeypatch):
+def test_toolbox_connects_capture_lifecycle(
+    plan, tmp_path, monkeypatch, discovered_serving_endpoint
+):
+    monkeypatch.setenv("BENCHFLOW_TARGET_JOB", "1")
     calls = []
 
     class Capture:
@@ -339,18 +386,21 @@ def test_toolbox_connects_capture_lifecycle(plan, tmp_path, monkeypatch):
         def finish(self, _):
             calls.append("finish")
 
-    monkeypatch.setattr(toolbox, "NsysSession", Capture)
+    monkeypatch.setattr(captures, "NsysSession", Capture)
 
     def run(**kwargs):
         kwargs["on_measurement_start"]()
-        assert kwargs["extra_tags"]["profiling_diagnostic"] == "true"
         return "run-id", "start", "end"
 
     monkeypatch.setattr(toolbox, "run_benchmark", run)
-    toolbox.run_plan_benchmark(
-        plan, target_url="http://example", output_dir=tmp_path, enable_mlflow=False
-    )
+    toolbox.run_plan_benchmark(plan, bundle=tmp_path)
     assert calls == ["prepare", "start", "finish"]
+    assert (
+        json.loads((tmp_path / "bundle.json").read_text())["tags"][
+            "profiling_diagnostic"
+        ]
+        == "true"
+    )
 
 
 def _session(plan, tmp_path, monkeypatch):

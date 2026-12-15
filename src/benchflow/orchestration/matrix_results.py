@@ -55,7 +55,7 @@ def publish_matrix_result(
         "benchmark_end_time": benchmark_end_time,
     }
     patch_matrix_result(
-        namespace=plan.deployment.namespace,
+        namespace=plan.execution.namespace,
         configmap_name=configmap_name,
         child_execution_name=child_execution_name,
         record=record,

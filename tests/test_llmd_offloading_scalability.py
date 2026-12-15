@@ -34,7 +34,9 @@ class LlmdOffloadingScalabilityTest(unittest.TestCase):
                 "llm-d-optimized-baseline-scalability-cpu-offload",
             },
         )
-        self._assert_common_matrix(plans, placement_mode="")
+        self._assert_common_matrix(
+            plans, placement_mode="", concurrencies=CONCURRENCIES
+        )
         for plan in plans:
             kv_args = [
                 arg
@@ -53,7 +55,9 @@ class LlmdOffloadingScalabilityTest(unittest.TestCase):
         plans = self._plans("qwen36-35b-cephfs-offloading-scalability.yaml")
 
         self.assertEqual(len(plans), len(REPLICAS) * len(CONCURRENCIES))
-        self._assert_common_matrix(plans, placement_mode="")
+        self._assert_common_matrix(
+            plans, placement_mode="", concurrencies=CONCURRENCIES
+        )
         self.assertEqual({plan.execution.mode for plan in plans}, {"sequential"})
         for plan in plans:
             self.assertEqual(
@@ -74,8 +78,11 @@ class LlmdOffloadingScalabilityTest(unittest.TestCase):
     def test_nvme_matrix(self) -> None:
         plans = self._plans("qwen36-35b-nvme-offloading-scalability.yaml")
 
-        self.assertEqual(len(plans), len(REPLICAS) * len(CONCURRENCIES))
-        self._assert_common_matrix(plans, placement_mode="node-exclusive")
+        nvme_concurrencies = {8, 16, 32, 64, 128, 256, 512, 1024}
+        self.assertEqual(len(plans), len(REPLICAS) * len(nvme_concurrencies))
+        self._assert_common_matrix(
+            plans, placement_mode="node-exclusive", concurrencies=nvme_concurrencies
+        )
         self.assertEqual(
             {plan.deployment.runtime.placement.spread_pool for plan in plans},
             {"h100-benchflow"},
@@ -98,11 +105,13 @@ class LlmdOffloadingScalabilityTest(unittest.TestCase):
             self._assert_native_chunk_size(kv_arg)
             self.assertEqual(plan.deployment.runtime.shared_memory_size, "300Gi")
 
-    def _assert_common_matrix(self, plans, *, placement_mode: str) -> None:
+    def _assert_common_matrix(
+        self, plans, *, placement_mode: str, concurrencies: set[int]
+    ) -> None:
         self.assertEqual({plan.deployment.runtime.replicas for plan in plans}, REPLICAS)
         self.assertEqual(
             {int(plan.benchmark.aiperf.args["concurrency"]) for plan in plans},
-            CONCURRENCIES,
+            concurrencies,
         )
         for plan in plans:
             self.assertEqual(plan.model.name, "Qwen/Qwen3.6-35B-A3B")

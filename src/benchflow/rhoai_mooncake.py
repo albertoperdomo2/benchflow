@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from copy import deepcopy
-import hashlib
 import json
 from typing import Any
 
-from .models import ResolvedRunPlan, ValidationError
+from .contracts.deployment import source_labels
+from .contracts.models import ResolvedRunPlan, ValidationError, scoped_resource_name
 
 MOONCAKE_CONFIG_MOUNT_PATH = "/etc/benchflow/mooncake"
 MOONCAKE_CONFIG_FILENAME = "mooncake_config.json"
@@ -29,7 +29,6 @@ class RhoaiMooncakeSpec:
     protocol: str
     device_name: str
     store_global_segment_size: str = ""
-    host_path_name: str = ""
     volume_name: str = ""
     offload_path: str = ""
     offload_size_limit_bytes: str = ""
@@ -39,38 +38,71 @@ class RhoaiMooncakeSpec:
     eviction_high_watermark_ratio: float | None = None
 
     @property
-    def is_nvme(self) -> bool:
+    def is_standalone(self) -> bool:
         return self.mode == "standalone-store"
 
 
-def _scoped_name(release_name: str, suffix: str) -> str:
-    candidate = f"{release_name}-{suffix}"
-    if len(candidate) <= 63:
-        return candidate
-    digest = hashlib.sha1(candidate.encode("utf-8")).hexdigest()[:10]
-    prefix_length = 63 - len(suffix) - len(digest) - 2
-    return f"{release_name[:prefix_length].rstrip('-')}-{digest}-{suffix}"
-
-
 def mooncake_configmap_name(plan: ResolvedRunPlan) -> str:
-    return _scoped_name(plan.deployment.release_name, "mooncake-config")
+    return scoped_resource_name(plan.deployment.release_name, "mooncake-config")
 
 
 def mooncake_master_name(plan: ResolvedRunPlan) -> str:
-    return _scoped_name(plan.deployment.release_name, "mooncake-master")
+    return scoped_resource_name(plan.deployment.release_name, "mooncake-master")
 
 
 def mooncake_master_service_name(plan: ResolvedRunPlan) -> str:
-    return _scoped_name(plan.deployment.release_name, "mooncake-master")
+    return scoped_resource_name(plan.deployment.release_name, "mooncake-master")
 
 
 def mooncake_config_path() -> str:
     return f"{MOONCAKE_CONFIG_MOUNT_PATH}/{MOONCAKE_CONFIG_FILENAME}"
 
 
-def mooncake_nvme_release_directory(plan: ResolvedRunPlan) -> str | None:
+def kv_lease_ttl_ms(options: dict) -> int | None:
+    if "kv_lease_ttl_ms" not in options:
+        return None
+    value = options["kv_lease_ttl_ms"]
+    if type(value) is not int or not 0 < value < 2**64:
+        raise ValidationError(
+            "options.mooncake_store.kv_lease_ttl_ms must be a positive integer "
+            "in the uint64 range (milliseconds)"
+        )
+    return value
+
+
+def validate_mooncake_options(raw: dict) -> None:
+    eviction_high_watermark_ratio = raw.get("eviction_high_watermark_ratio")
+    if "eviction_high_watermark_ratio" in raw:
+        if (
+            type(eviction_high_watermark_ratio) not in (int, float)
+            or not 0 <= eviction_high_watermark_ratio <= 1
+        ):
+            raise ValidationError(
+                "options.mooncake_store.eviction_high_watermark_ratio must be "
+                "a number between 0 and 1 (inclusive)"
+            )
+    kv_lease_ttl_ms(raw)
+
+    offload_local_buffer_size_bytes = raw.get("offload_local_buffer_size_bytes")
+    if "offload_local_buffer_size_bytes" in raw:
+        if raw.get("mode") != "standalone-store":
+            raise ValidationError(
+                "options.mooncake_store.offload_local_buffer_size_bytes is supported "
+                "only for standalone-store mode"
+            )
+        if (
+            type(offload_local_buffer_size_bytes) is not int
+            or not 0 < offload_local_buffer_size_bytes < 2**63
+        ):
+            raise ValidationError(
+                "options.mooncake_store.offload_local_buffer_size_bytes must be a "
+                "positive integer in the int64 range (bytes)"
+            )
+
+
+def mooncake_store_release_directory(plan: ResolvedRunPlan) -> str | None:
     spec = rhoai_mooncake_spec(plan)
-    if spec is None or not spec.is_nvme:
+    if spec is None or not spec.is_standalone:
         return None
     return f"{spec.offload_path.rstrip('/')}/{plan.deployment.release_name}"
 
@@ -101,41 +133,11 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
     if not local_buffer_size:
         raise ValidationError("options.mooncake_store.local_buffer_size is required")
     device_name = str(raw.get("device_name") or "").strip()
-    eviction_high_watermark_ratio = raw.get("eviction_high_watermark_ratio")
-    if "eviction_high_watermark_ratio" in raw:
-        if (
-            type(eviction_high_watermark_ratio) not in (int, float)
-            or not 0 <= eviction_high_watermark_ratio <= 1
-        ):
-            raise ValidationError(
-                "options.mooncake_store.eviction_high_watermark_ratio must be "
-                "a number between 0 and 1 (inclusive)"
-            )
-        eviction_high_watermark_ratio = float(eviction_high_watermark_ratio)
-    kv_lease_ttl_ms = raw.get("kv_lease_ttl_ms")
-    if "kv_lease_ttl_ms" in raw and (
-        type(kv_lease_ttl_ms) is not int or not 0 < kv_lease_ttl_ms < 2**64
-    ):
-        raise ValidationError(
-            "options.mooncake_store.kv_lease_ttl_ms must be a positive integer "
-            "in the uint64 range (milliseconds)"
-        )
-
+    validate_mooncake_options(raw)
+    lease_ttl = raw.get("kv_lease_ttl_ms")
     offload_local_buffer_size_bytes = raw.get("offload_local_buffer_size_bytes")
-    if "offload_local_buffer_size_bytes" in raw:
-        if mode != "standalone-store":
-            raise ValidationError(
-                "options.mooncake_store.offload_local_buffer_size_bytes is supported "
-                "only for standalone-store mode"
-            )
-        if (
-            type(offload_local_buffer_size_bytes) is not int
-            or not 0 < offload_local_buffer_size_bytes < 2**63
-        ):
-            raise ValidationError(
-                "options.mooncake_store.offload_local_buffer_size_bytes must be a "
-                "positive integer in the int64 range (bytes)"
-            )
+    ratio = raw.get("eviction_high_watermark_ratio")
+    eviction_high_watermark_ratio = float(ratio) if ratio is not None else None
 
     if mode == "embedded":
         global_segment_size = str(raw.get("global_segment_size") or "").strip()
@@ -150,7 +152,7 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
             local_buffer_size=local_buffer_size,
             protocol=protocol,
             device_name=device_name,
-            kv_lease_ttl_ms=kv_lease_ttl_ms,
+            kv_lease_ttl_ms=lease_ttl,
             eviction_high_watermark_ratio=eviction_high_watermark_ratio,
         )
 
@@ -220,12 +222,11 @@ def rhoai_mooncake_spec(plan: ResolvedRunPlan) -> RhoaiMooncakeSpec | None:
         protocol=protocol,
         device_name=device_name,
         store_global_segment_size=store_global_segment_size,
-        host_path_name=host_path_name,
         volume_name=mount_name,
         offload_path=offload_path,
         offload_size_limit_bytes=offload_size_limit_bytes,
         store_resources=deepcopy(resources),
-        kv_lease_ttl_ms=kv_lease_ttl_ms,
+        kv_lease_ttl_ms=lease_ttl,
         offload_local_buffer_size_bytes=offload_local_buffer_size_bytes,
         eviction_high_watermark_ratio=eviction_high_watermark_ratio,
     )
@@ -236,7 +237,7 @@ def _labels(plan: ResolvedRunPlan, component: str) -> dict[str, str]:
         "app.kubernetes.io/name": mooncake_master_name(plan),
         "app.kubernetes.io/component": component,
         "app.kubernetes.io/managed-by": "benchflow",
-        "benchflow.io/experiment": plan.metadata.name,
+        **source_labels(plan),
         "benchflow.io/release": plan.deployment.release_name,
     }
 
@@ -262,7 +263,7 @@ def render_rhoai_mooncake_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any
         "local_buffer_size": spec.local_buffer_size,
         "protocol": spec.protocol,
         "device_name": spec.device_name,
-        "enable_offload": spec.is_nvme,
+        "enable_offload": spec.is_standalone,
     }
     configmap = {
         "apiVersion": "v1",
@@ -302,7 +303,7 @@ def render_rhoai_mooncake_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any
     if spec.kv_lease_ttl_ms is not None:
         master_flags.append(f"--default_kv_lease_ttl={spec.kv_lease_ttl_ms}")
     eviction_high_watermark_ratio = spec.eviction_high_watermark_ratio
-    if spec.is_nvme:
+    if spec.is_standalone:
         master_flags.extend(
             [
                 "--enable_offload",
@@ -316,7 +317,7 @@ def render_rhoai_mooncake_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any
         master_flags.append(
             f"--eviction_high_watermark_ratio={eviction_high_watermark_ratio}"
         )
-    if spec.is_nvme:
+    if spec.is_standalone:
         master_flags.append("--eviction_ratio=0.05")
     # The vLLM image packages Mooncake's shared libraries outside the default
     # loader path. Copying the binary to /tmp also avoids executing it from the
@@ -431,6 +432,11 @@ def render_rhoai_mooncake_manifests(plan: ResolvedRunPlan) -> list[dict[str, Any
             ],
         },
     }
+    from .platforms.rhoai_dra import exclude_helper_nodes, helper_exclusions
+
+    exclude_helper_nodes(
+        deployment["spec"]["template"]["spec"], helper_exclusions(plan)
+    )
     return [configmap, service, deployment, monitor]
 
 
@@ -458,7 +464,7 @@ def rhoai_mooncake_model_env(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
     if spec is None:
         return []
     env = [{"name": "MOONCAKE_CONFIG_PATH", "value": mooncake_config_path()}]
-    if spec.is_nvme:
+    if spec.is_standalone:
         env.append(
             {
                 "name": "MOONCAKE_STORE_HOST",
@@ -478,11 +484,13 @@ def rhoai_mooncake_model_env(plan: ResolvedRunPlan) -> list[dict[str, Any]]:
 
 def rhoai_mooncake_store_sidecar(plan: ResolvedRunPlan) -> dict[str, Any] | None:
     spec = rhoai_mooncake_spec(plan)
-    if spec is None or not spec.is_nvme:
+    if spec is None or not spec.is_standalone:
         return None
-    release_dir = mooncake_nvme_release_directory(plan)
+    release_dir = mooncake_store_release_directory(plan)
     if release_dir is None:
-        raise AssertionError("NVMe Mooncake sidecar is missing its release directory")
+        raise AssertionError(
+            "Standalone Mooncake sidecar is missing its release directory"
+        )
     pod_dir = f"{release_dir}/$POD_NAME"
     command = "\n".join(
         [

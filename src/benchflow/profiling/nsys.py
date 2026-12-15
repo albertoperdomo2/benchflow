@@ -13,7 +13,7 @@ from typing import Any
 
 from ..cluster import CommandError, require_any_command, run_json_command
 from ..gpu_resources import gpu_count_per_pod
-from ..models import ResolvedRunPlan, ValidationError
+from ..contracts.models import ResolvedRunPlan, ValidationError
 from ..runtime_images import is_inference_sim_image
 from .nsys_report import analyze_capture, write_report
 
@@ -35,8 +35,8 @@ def enabled(plan: ResolvedRunPlan) -> bool:
 def validate(plan: ResolvedRunPlan) -> None:
     if not enabled(plan):
         return
-    if plan.deployment.platform not in {"rhaiis", "llm-d", "rhoai"}:
-        raise ValidationError("nsys profiling supports rhaiis, llm-d and rhoai")
+    if plan.deployment.platform not in {"vllm", "llm-d", "rhoai"}:
+        raise ValidationError("nsys profiling supports vllm, llm-d and rhoai")
     if plan.benchmark.tool != "guidellm":
         raise ValidationError(
             "nsys currently requires GuideLLM's explicit post-warmup measurement hook; "
@@ -171,7 +171,7 @@ def _expected_workers(plan: ResolvedRunPlan) -> int:
         if token == "--data-parallel-size":
             dp = int(tokens[index + 1])
     world = runtime.tensor_parallelism * runtime.pipeline_parallelism * dp
-    if plan.deployment.platform == "rhaiis" and (
+    if plan.deployment.platform == "vllm" and (
         plan.deployment.options.get("distributed") or {}
     ).get("enabled"):
         world //= runtime.replicas

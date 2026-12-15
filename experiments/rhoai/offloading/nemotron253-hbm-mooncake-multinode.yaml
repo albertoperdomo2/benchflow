@@ -48,4 +48,3 @@ spec:
       native_reference_matrix: nemotron253-native-fs-multinode-remaining-matrix-1db642
       mooncake_version: 0.3.14
       storage_ownership: one-store-process-and-private-directory-per-model-pod
-      study_runtime_sha256: 99dbee1578434e2ebf4c5356b0f25e7fc825ae067067a48cfa6a31d74d44e9fd

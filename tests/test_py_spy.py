@@ -4,6 +4,9 @@ import json
 import os
 import signal
 from argparse import Namespace
+from contextlib import contextmanager
+from dataclasses import replace
+from types import SimpleNamespace
 import sys
 from pathlib import Path
 
@@ -11,24 +14,25 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
+from benchflow import captures
+from benchflow.bundle import load_bundle
 from benchflow.cli import cli
-from benchflow.benchmark import aiperf, runtime
+from benchflow.benchmark import aiperf, run_benchmark, runtime
 from benchflow.cluster import CommandError
+from benchflow.config.inputs import resolve_endpoint_benchmark
 from benchflow.loaders import ProfileCatalog, load_experiment, load_run_plan_data
 from benchflow.matrix import resolve_experiment_matrix
-from benchflow.mlflow_upload import _benchmark_workspace_artifact_root
 from benchflow.models import ProfilingSpec, ValidationError
-from benchflow.profiling import py_spy, py_spy_capture, reject_diagnostic_comparison
-from benchflow.profiling.py_spy_report import analyze_capture
-from benchflow.renderers.deployment import render_rhaiis_raw_vllm_manifests
+from benchflow.profiling import py_spy, py_spy_capture
+from benchflow.renderers.deployment import render_vllm_manifests
 from benchflow.toolbox import benchmark as toolbox
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_smoke_cli_preserves_complete_profiling_configuration(tmp_path):
+def test_smoke_cli_preserves_complete_profiling_configuration(tmp_path, replay_origins):
     experiment = yaml.safe_load(
-        (ROOT / "experiments/smoke/qwen3-06b-rhaiis-py-spy-smoke.yaml").read_text()
+        (ROOT / "experiments/smoke/qwen3-06b-vllm-py-spy-smoke.yaml").read_text()
     )
     expected = experiment["spec"]["execution"]["profiling"]
     expected.update(start_delay_seconds=23, duration_seconds=17, rate=53)
@@ -38,12 +42,10 @@ def test_smoke_cli_preserves_complete_profiling_configuration(tmp_path):
         cli,
         [
             "experiment",
-            "render-pipelinerun",
+            "render",
             str(path),
-            "--repo-root",
-            str(ROOT),
             "--benchflow-image",
-            "example/benchflow:py-spy",
+            "ghcr.io/example/benchflow:py-spy",
         ],
     )
     assert result.exit_code == 0, result.output
@@ -51,14 +53,23 @@ def test_smoke_cli_preserves_complete_profiling_configuration(tmp_path):
     payload = next(
         p["value"] for p in manifest["spec"]["params"] if p["name"] == "RUN_PLAN"
     )
-    actual = load_run_plan_data(json.loads(payload)).execution.profiling
-    assert actual == ProfilingSpec.from_dict(expected)
+    locked = load_run_plan_data(json.loads(payload))
+    assert locked.execution.profiling == ProfilingSpec.from_dict(expected)
+    assert locked.replay.runner_platform == "linux/amd64"
+    pod = render_vllm_manifests(locked)[0]["spec"]["template"]["spec"]
+    assert pod["initContainers"][0]["image"] == locked.replay.runner_image
+    assert locked.replay.runner_image.endswith("@" + replay_origins[2])
+    assert (
+        locked.deployment.runtime.node_selector["kubernetes.io/arch"]
+        == pod["nodeSelector"]["kubernetes.io/arch"]
+        == "amd64"
+    )
 
 
 @pytest.fixture
 def plan():
     return resolve_experiment_matrix(
-        load_experiment(ROOT / "experiments/smoke/qwen3-06b-rhaiis-py-spy-smoke.yaml"),
+        load_experiment(ROOT / "experiments/smoke/qwen3-06b-vllm-py-spy-smoke.yaml"),
         ProfileCatalog.load(ROOT / "profiles"),
     )[0]
 
@@ -69,7 +80,7 @@ def test_config_roundtrip_and_tool_image_delivery(plan, monkeypatch):
         == plan.execution.profiling
     )
     monkeypatch.setenv("BENCHFLOW_REMOTE_IMAGE", "example/benchflow:release")
-    workload = render_rhaiis_raw_vllm_manifests(plan)[0]
+    workload = render_vllm_manifests(plan)[0]
     spec = workload["spec"]["template"]["spec"]
     container = spec["containers"][0]
     assert spec["nodeSelector"]["kubernetes.io/hostname"].endswith("k6qsd")
@@ -94,7 +105,7 @@ def test_config_roundtrip_and_tool_image_delivery(plan, monkeypatch):
 
 def test_disabled_render_preserves_regular_deployment(plan):
     plan.execution.profiling.enabled = False
-    spec = render_rhaiis_raw_vllm_manifests(plan)[0]["spec"]["template"]["spec"]
+    spec = render_vllm_manifests(plan)[0]["spec"]["template"]["spec"]
     assert "benchflow-py-spy" not in str(spec)
     assert "SYS_PTRACE" not in str(spec)
 
@@ -128,7 +139,7 @@ def test_new_knobs_do_not_silently_change_existing_backends(backend):
 @pytest.mark.parametrize("platform", ["llm-d", "rhoai"])
 def test_unsupported_platform_is_explicit(plan, platform):
     plan.deployment.platform = platform
-    with pytest.raises(ValidationError, match="only rhaiis raw-vllm"):
+    with pytest.raises(ValidationError, match="only vllm raw-vllm"):
         py_spy.validate(plan)
 
 
@@ -185,63 +196,6 @@ def test_process_tree_requires_engine_and_every_worker(monkeypatch):
         py_spy_capture.inspect_tree(3)
 
 
-def _capture(directory, *, include_worker=True):
-    tree = [_process(1, "api"), _process(10, "engine"), _process(20, "worker", 10)]
-    metadata = {
-        "status": "complete",
-        "processes": tree,
-        "required_pids": [1, 10, 20],
-        "started_at": "start",
-        "stopped_at": "end",
-    }
-    (directory / "capture.json").write_text(json.dumps(metadata))
-    capture = {
-        "shared": {
-            "frames": [
-                {"name": "<module>", "file": "worker.py", "line": 1},
-                {"name": "execute_model", "file": "worker.py", "line": 30},
-            ]
-        },
-        "profiles": [
-            {
-                "name": f'Process {pid} Thread 1 "main"',
-                "type": "sampled",
-                "unit": "seconds",
-                "samples": [[0, 1], [0]],
-                "weights": [0.01, 0.01],
-            }
-            for pid in ([1, 10, 20] if include_worker else [1, 10])
-        ],
-    }
-    (directory / "capture.speedscope.json").write_text(json.dumps(capture))
-
-
-def test_report_preserves_process_identity_and_sample_semantics(tmp_path):
-    _capture(tmp_path)
-    summary = analyze_capture(tmp_path)
-    assert [p["pid"] for p in summary["processes"]] == [1, 10, 20]
-    assert summary["processes"][0]["samples"] == 2
-    assert "not CPU time" in summary["interpretation"]
-    assert (tmp_path / "functions.csv").exists()
-    assert "execute_model" in (tmp_path / "index.html").read_text()
-
-
-def test_missing_worker_samples_fail_capture(tmp_path):
-    _capture(tmp_path, include_worker=False)
-    with pytest.raises(ValueError, match="missing Python samples.*20"):
-        analyze_capture(tmp_path)
-
-
-def test_empty_samples_fail_capture(tmp_path):
-    _capture(tmp_path)
-    path = tmp_path / "capture.speedscope.json"
-    d = json.loads(path.read_text())
-    d["profiles"] = []
-    path.write_text(json.dumps(d))
-    with pytest.raises(ValueError, match="missing Python samples"):
-        analyze_capture(tmp_path)
-
-
 def test_end_before_delay_never_records_an_idle_capture(plan, tmp_path, monkeypatch):
     monkeypatch.setattr(py_spy, "require_any_command", lambda *_: "oc")
     plan.execution.profiling.start_delay_seconds = 600
@@ -280,19 +234,36 @@ def test_toolbox_uses_launch_and_exit_hooks(plan, tmp_path, monkeypatch, tool):
         def finish(self, _):
             calls.append("finish")
 
-    monkeypatch.setattr(toolbox, "PySpySession", Session)
+    monkeypatch.setattr(captures, "PySpySession", Session)
 
     def run(**kwargs):
-        assert kwargs["extra_tags"]["profiling_diagnostic"] == "true"
-        kwargs["on_load_generator_launch"]()
-        kwargs["on_load_generator_exit"]()
-        return "run", "start", "end"
+        with kwargs["native_process"]():
+            calls.append("native")
 
     monkeypatch.setattr(toolbox, "run_benchmark", run)
-    toolbox.run_plan_benchmark(
-        plan, target_url="http://example", output_dir=tmp_path, enable_mlflow=False
+    tags = {}
+    toolbox._execute_local(
+        plan,
+        target_url="http://example",
+        output_dir=tmp_path,
+        measurement_started=lambda _: None,
+        tags=tags,
     )
-    assert calls == ["prepare", "launch", "exit", "finish"]
+    assert tags["profiling_diagnostic"] == "true"
+    assert tags["profiling_backend"] == "py-spy"
+    assert calls == ["prepare", "launch", "native", "exit", "finish"]
+
+
+def native_window(calls):
+    @contextmanager
+    def capture():
+        calls.append("launch")
+        try:
+            yield
+        finally:
+            calls.append("exit")
+
+    return capture
 
 
 @pytest.mark.parametrize("exit_code", [0, 2])
@@ -302,12 +273,57 @@ def test_aiperf_hooks_bracket_actual_process(exit_code):
         aiperf._run_subprocess(
             [sys.executable, "-c", f"raise SystemExit({exit_code})"],
             env=dict(os.environ),
-            on_launch=lambda: calls.append("launch"),
-            on_exit=lambda: calls.append("exit"),
+            native_process=native_window(calls),
         )
     except CommandError:
         assert exit_code == 2
     assert calls == ["launch", "exit"]
+
+
+@pytest.mark.parametrize("profile", ["aiperf-smoke", "agentx"])
+@pytest.mark.parametrize("can_launch", [True, False])
+@pytest.mark.parametrize("with_profiler", [False, True])
+def test_load_capture_follows_successful_aiperf_or_agentx_spawn(
+    tmp_path, monkeypatch, profile, can_launch, with_profiler
+):
+    plan = resolve_endpoint_benchmark("http://unused.invalid", "test", profile)
+    binary = tmp_path / plan.benchmark.tool
+    interpreter = sys.executable if can_launch else tmp_path / "missing-interpreter"
+    binary.write_text(
+        f"#!{interpreter}\n"
+        "import json, os\nfrom pathlib import Path\n"
+        "output = Path(os.environ['AIPERF_ARTIFACT_DIR'], 'profile_export_aiperf.json')\n"
+        "output.write_text(json.dumps({'request_count': 1, 'metadata': {'submission_valid': True}}))\n"
+    )
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    calls = []
+    popen = aiperf.subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        calls.append("spawn")
+        return process
+
+    monkeypatch.setattr(aiperf.subprocess, "Popen", spawn)
+    options = dict(
+        plan=plan,
+        target=plan.endpoint,
+        output_dir=tmp_path / "result",
+        on_measurement_start=lambda: calls.append("measurement"),
+        on_load_generator_launch=lambda: calls.append("run capture"),
+        native_process=native_window(calls) if with_profiler else None,
+    )
+    if can_launch:
+        run_benchmark(**options)
+        captured = (
+            ["launch", "run capture", "exit"] if with_profiler else ["run capture"]
+        )
+        assert calls == ["measurement", "spawn", *captured]
+    else:
+        with pytest.raises(FileNotFoundError):
+            run_benchmark(**options)
+        assert calls == ["measurement"]
 
 
 def test_guidellm_hooks_bracket_actual_process(tmp_path, monkeypatch):
@@ -322,26 +338,9 @@ def test_guidellm_hooks_bracket_actual_process(tmp_path, monkeypatch):
         "model",
         {},
         str(tmp_path / "out.json"),
-        on_load_generator_launch=lambda: calls.append("launch"),
-        on_load_generator_exit=lambda: calls.append("exit"),
+        native_process=native_window(calls),
     )
     assert calls == ["launch", "exit"]
-
-
-def test_artifact_layout_and_comparison_rejection():
-    assert (
-        _benchmark_workspace_artifact_root(
-            Path("profiling/py-spy/model/capture.speedscope.json")
-        )
-        == ""
-    )
-    assert (
-        _benchmark_workspace_artifact_root(Path("profiling/nsys/model/capture.sqlite"))
-        == "benchmark"
-    )
-    with pytest.raises(ValidationError, match="diagnostic only"):
-        reject_diagnostic_comparison({"profiling_backend": "py-spy"})
-    reject_diagnostic_comparison({})
 
 
 def test_cancellation_signals_only_profiler_and_keeps_failed_metadata(
@@ -425,3 +424,379 @@ def test_restart_or_pid_reuse_invalidates_capture(tmp_path, monkeypatch):
             )
         )
     assert json.loads((tmp_path / "capture.json").read_text())["status"] == "failed"
+
+
+def test_published_smoke_and_legacy_serialization(plan):
+    assert (
+        plan.execution.profiling.start_delay_seconds,
+        plan.execution.profiling.duration_seconds,
+        plan.execution.profiling.rate,
+    ) == (30, 15, 10)
+    plan.execution.profiling = ProfilingSpec()
+    raw = plan.to_dict()
+    assert set(raw["execution"]["profiling"]) == {
+        "enabled",
+        "backend",
+        "idle_seconds",
+        "duration_seconds",
+        "call_ranges",
+    }
+    assert load_run_plan_data(raw).to_dict() == raw
+
+
+def test_sealed_profiler_fails_early_for_incompatible_node_architecture(
+    plan, replay_origins
+):
+    from benchflow.replay.locking import seal_plans
+
+    plan.deployment.runtime.node_selector["kubernetes.io/arch"] = "arm64"
+    with pytest.raises(ValidationError, match="runner platform"):
+        seal_plans([plan], benchflow_image="ghcr.io/example/benchflow:py-spy")
+
+
+def test_owned_retained_measurement_can_profile_and_external_target_cannot(plan):
+    from benchflow.contracts.endpoint import TARGET_SOURCE_TAG
+    from benchflow.plans import release_measurement_plan
+
+    cat = ProfileCatalog.load(ROOT / "profiles")
+    child = release_measurement_plan(plan, cat.require_benchmark("guidellm-smoke"))
+    assert not child.stages.deploy
+    assert child.mlflow.tags[TARGET_SOURCE_TAG] == "deployment-ref"
+    assert captures.enabled_captures(child)
+    assert toolbox.requires_configuration(child, None)
+    child.mlflow.tags[TARGET_SOURCE_TAG] = "external"
+    with pytest.raises(ValidationError, match="owned deployment"):
+        py_spy.validate(child)
+    with pytest.raises(ValidationError, match="owned deployment"):
+        toolbox.requires_configuration(child, "http://unrelated.invalid")
+    with pytest.raises(ValidationError, match="GuideLLM, AIPerf and AgentX"):
+        release_measurement_plan(
+            plan,
+            replace(
+                cat.require_benchmark("guidellm-smoke"),
+                spec=replace(plan.benchmark, tool="inference-perf"),
+            ),
+        )
+
+
+def test_failed_preflight_saves_evidence_and_tags(plan, tmp_path, monkeypatch):
+    from benchflow.kube import executors
+    from benchflow.toolbox import platform
+
+    monkeypatch.setattr(
+        executors, "select_executor", lambda *_, **kw: executors.LocalExecutor()
+    )
+    monkeypatch.setattr(
+        platform,
+        "resolve_target_url",
+        lambda *_args, **_kw: ("http://owned.invalid", "/v1/models"),
+    )
+    monkeypatch.setattr(py_spy, "require_any_command", lambda *_: "kubectl")
+    monkeypatch.setattr(py_spy.PySpySession, "_discover", lambda self: [])
+    monkeypatch.setattr(
+        toolbox, "run_benchmark", lambda **_: pytest.fail("native process launched")
+    )
+    with pytest.raises(
+        toolbox.BenchmarkRunFailed, match="every instrumented serving replica"
+    ):
+        toolbox.run_plan_benchmark(plan, bundle=tmp_path)
+    manifest = load_bundle(tmp_path)
+    assert manifest.tags["profiling_diagnostic"] == "true"
+    assert manifest.outcome == "failed"
+    summary = json.loads(
+        (tmp_path / "benchmark/profiling/py-spy/summary.json").read_text()
+    )
+    assert summary["status"] == "failed"
+    assert summary["load_generator_launched_at"] is None
+    assert "every instrumented serving replica" in summary["error"]
+
+
+def test_repeated_and_concurrent_captures_use_own_remote_directory(
+    plan, tmp_path, monkeypatch
+):
+    from benchflow.cluster import use_kubeconfig
+
+    target = {
+        "pod": "serving-1",
+        "container": "model",
+        "uid": "abc",
+        "ready": True,
+        "restart_count": 0,
+    }
+    kubeconfig = tmp_path / "target.yaml"
+    kubeconfig.touch()
+    commands = []
+
+    def run(argv, **kwargs):
+        commands.append((list(argv), kwargs["env"]["KUBECONFIG"]))
+        data = "py-spy 0.4.4" if "--version" in argv else "{}"
+        return SimpleNamespace(returncode=0, stdout=data, stderr="")
+
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(py_spy, "require_any_command", lambda *_: "kubectl")
+    monkeypatch.setattr(py_spy.PySpySession, "_discover", lambda self: [target])
+    import benchflow.profiling.py_spy_report as report
+
+    monkeypatch.setattr(
+        report,
+        "analyze_capture",
+        lambda _path: {"started_at": "a", "stopped_at": "b", "processes": [{}]},
+    )
+    plan.execution.profiling.start_delay_seconds = 0
+    sessions = []
+    with use_kubeconfig(kubeconfig):
+        for name in ("first", "second"):
+            session = py_spy.PySpySession(plan, tmp_path / name)
+            session.prepare()
+            session.start()
+            session.thread.join(5)
+            session.end()
+            session.finish("end")
+            result = json.loads((session.output / "summary.json").read_text())
+            assert result["status"] == "complete"
+            assert result["remote_directory"] == session.remote_directory
+            sessions.append(session)
+    assert sessions[0].remote_directory != sessions[1].remote_directory
+    for session in sessions:
+        directory = session.remote_directory
+        assert any("record" in argv and directory in argv for argv, _ in commands)
+        assert any(
+            "cp" in argv and f"serving-1:{directory}/." in argv for argv, _ in commands
+        )
+        assert any("clean" in argv and directory in argv for argv, _ in commands)
+    assert all(credential == str(kubeconfig.resolve()) for _, credential in commands)
+
+
+def test_profiled_release_on_remote_target_uses_target_job(plan, monkeypatch):
+    from benchflow.kube.executors import TargetJobExecutor, select_executor
+
+    plan.target_cluster.kubeconfig_secret = "registered-workload"
+    monkeypatch.delenv("BENCHFLOW_TARGET_JOB", raising=False)
+    assert isinstance(
+        select_executor(
+            plan, network=True, target_api=toolbox._requires_target_capture(plan)
+        ),
+        TargetJobExecutor,
+    )
+
+
+def test_profile_account_is_registered_for_workload_namespace(
+    plan, tmp_path, monkeypatch
+):
+    from benchflow import bootstrap_roles
+    from benchflow.platforms import VllmPlatform
+    from benchflow import platforms
+
+    workload = bootstrap_roles._ctx("serving-blue", runner="remote-job")
+    captured = []
+    monkeypatch.setattr(
+        workload, "_apply_documents", lambda docs, **_: captured.extend(docs)
+    )
+    component = next(
+        c for c in bootstrap_roles.WORKLOAD if c.label == "Python profiler security"
+    )
+    component.ensure(workload)
+    binding = next(item for item in captured if item["kind"] == "RoleBinding")
+    assert (
+        binding["metadata"]["namespace"]
+        == binding["subjects"][0]["namespace"]
+        == "serving-blue"
+    )
+    assert binding["subjects"][0]["name"] == py_spy.SERVICE_ACCOUNT
+    calls = []
+    monkeypatch.setattr(
+        platforms,
+        "run_command",
+        lambda argv, **_: calls.append(argv) or SimpleNamespace(stdout=""),
+    )
+    monkeypatch.setattr(platforms, "require_any_command", lambda *_: "oc")
+    plan.deployment.namespace = "serving-blue"
+    with pytest.raises(ValidationError, match="serving-blue"):
+        VllmPlatform().prepare_apply(plan)
+    assert calls[-1][:6] == [
+        "oc",
+        "get",
+        "serviceaccount",
+        py_spy.SERVICE_ACCOUNT,
+        "-n",
+        "serving-blue",
+    ]
+
+
+@pytest.mark.parametrize("can_launch", [True, False])
+@pytest.mark.parametrize("with_profiler", [False, True])
+def test_guidellm_capture_starts_once_after_prewarm_and_successful_spawn(
+    tmp_path, monkeypatch, can_launch, with_profiler
+):
+    events = []
+    plan = resolve_endpoint_benchmark("http://unused.invalid", "test", "guidellm-smoke")
+    spec = plan.benchmark.guidellm
+    spec.args = {
+        "profile": {"streams": [1, 2]},
+        "data": {"prompt_tokens": "2*concurrency"},
+    }
+    spec.pre_warmup.enabled = True
+    spec.pre_warmup.args = {"rate": 1}
+
+    def native(*, output_path, **_):
+        events.append(Path(output_path).name)
+        if not can_launch and Path(output_path).name != "pre_warmup_output.json":
+            return [str(tmp_path / "missing-guidellm")]
+        script = "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2])"
+        return [
+            sys.executable,
+            "-c",
+            script,
+            output_path,
+            '{"benchmarks":[{"metrics":{"request_totals":{"total":1}}}]}',
+        ]
+
+    monkeypatch.setattr(runtime, "build_guidellm_v07_command", native)
+    options = dict(
+        plan=plan,
+        target=plan.endpoint,
+        output_dir=tmp_path,
+        on_measurement_start=lambda: events.append("measurement"),
+        on_load_generator_launch=lambda: events.append("run capture"),
+        native_process=native_window(events) if with_profiler else None,
+    )
+    expected = ["pre_warmup_output.json", "measurement", "benchmark_output_rate_1.json"]
+    if can_launch:
+        run_benchmark(**options)
+        first = ["launch", "run capture", "exit"] if with_profiler else ["run capture"]
+        second = ["launch", "exit"] if with_profiler else []
+        assert events == [*expected, *first, "benchmark_output_rate_2.json", *second]
+    else:
+        with pytest.raises(
+            runtime.BenchmarkExecutionError, match="multiturn benchmark failed"
+        ):
+            run_benchmark(**options)
+        assert events == [*expected, "benchmark_output_rate_2.json"]
+
+
+def test_local_copy_failure_retains_the_exact_remote_attempt(
+    plan, tmp_path, monkeypatch
+):
+    plan.execution.profiling.start_delay_seconds = 0
+    session = py_spy.PySpySession(plan, tmp_path)
+    target = {
+        "pod": "m",
+        "container": "vllm",
+        "uid": "1",
+        "ready": True,
+        "restart_count": 0,
+    }
+    session.targets = [target]
+    (session.output / target["pod"]).mkdir(parents=True)
+    monkeypatch.setattr(session, "_discover", lambda: [target])
+    calls = []
+
+    def rpc(_target, args, **_):
+        calls.append(args)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(session, "_exec", rpc)
+    monkeypatch.setattr(
+        py_spy,
+        "run_command",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=1, stdout="", stderr="unavailable"
+        ),
+    )
+    session.start()
+    session.thread.join(5)
+    session.end()
+    with pytest.raises(CommandError, match="capture failed"):
+        session.finish("end")
+    assert all("clean" not in args for args in calls)
+    summary = json.loads((session.output / "summary.json").read_text())
+    assert summary["remote_directory"] == session.remote_directory
+    assert summary["captures"][0]["error"] == "could not collect py-spy artifacts"
+    assert (session.output / "m/copy.log").read_text() == "unavailable"
+
+
+def test_native_exit_does_not_wait_for_archive_transfer(plan, tmp_path, monkeypatch):
+    from threading import Event
+
+    plan.execution.profiling.start_delay_seconds = 0
+    session = py_spy.PySpySession(plan, tmp_path)
+    target = {
+        "pod": "m",
+        "container": "model",
+        "uid": "1",
+        "ready": True,
+        "restart_count": 0,
+    }
+    session.targets = [target]
+    copying, transfer_complete = Event(), Event()
+
+    def transfer(target):
+        copying.set()
+        assert transfer_complete.wait(3)
+        return {**target, "status": "complete"}
+
+    monkeypatch.setattr(session, "_capture", transfer)
+    monkeypatch.setattr(session, "_discover", lambda: [target])
+    monkeypatch.setattr(
+        session, "_exec", lambda *_, **kw: SimpleNamespace(returncode=0)
+    )
+    session.start()
+    assert copying.wait(3)
+    try:
+        session.end()
+        assert session.thread.is_alive()
+        assert session.load_ended_at
+    finally:
+        transfer_complete.set()
+        session.finish("end")
+    assert (
+        json.loads((session.output / "summary.json").read_text())["status"]
+        == "complete"
+    )
+
+
+def test_capture_discovery_confirms_release_marker_and_pod_readiness(
+    plan, tmp_path, monkeypatch
+):
+    session = py_spy.PySpySession(plan, tmp_path)
+    session.kubectl = "oc"
+    release = plan.deployment.release_name
+
+    def pod(name, marker, ready):
+        return {
+            "metadata": {"name": name, "uid": name},
+            "spec": {
+                "containers": [
+                    {
+                        "name": "model",
+                        "image": "server",
+                        "env": [{"name": "BENCHFLOW_PY_SPY_RELEASE", "value": marker}],
+                    }
+                ]
+            },
+            "status": {
+                "conditions": [{"type": "Ready", "status": str(ready)}],
+                "containerStatuses": [
+                    {"name": "model", "ready": True, "restartCount": 0}
+                ],
+            },
+        }
+
+    def discover(cmd):
+        assert cmd[cmd.index("-n") + 1] == plan.deployment.namespace
+        assert f"benchflow.io/release={release}" in cmd[cmd.index("-l") + 1]
+        return {
+            "items": [
+                pod("other", "other", True),
+                pod("not-ready", release, False),
+                pod("serving", release, True),
+            ]
+        }
+
+    monkeypatch.setattr(py_spy, "run_json_command", discover)
+    assert [(row["pod"], row["ready"]) for row in session._discover()] == [
+        ("not-ready", False),
+        ("serving", True),
+    ]

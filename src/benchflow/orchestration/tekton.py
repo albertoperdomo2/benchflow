@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import math
+from decimal import Decimal
 import re
 import shutil
 import subprocess
@@ -11,15 +11,29 @@ from typing import Any
 
 from ..cluster import (
     CommandError,
+    require_any_command,
     require_command,
     retry_transient_kubernetes_operation,
     run_command,
     run_json_command,
 )
+from ..contracts.replay import bind_wire_digest
 from ..contracts import ExecutionSummary, ResolvedRunPlan, ValidationError
+from ..contracts.transport import run_plan_argument
+from ..kube import MOUNTED_TARGET_KUBECONFIG
 from ..kueue import execution_labels_for_matrix, execution_labels_for_plan
 from ..platform_state import SETUP_KEY_ANNOTATION, setup_key_for_plan
-from .matrix_payloads import RUN_PLANS_ANNOTATION, RUN_PLANS_CONFIGMAP_PARAM
+from ..replay.runner_image import runner_node_selector
+from .matrix_payloads import (
+    RUN_PLANS_ANNOTATION,
+    RUN_PLANS_CONFIGMAP_PARAM,
+    matrix_payload_json,
+)
+from .templates import (
+    PIPELINE_ANNOTATION,
+    pipeline_binding,
+    packaged_pipeline_specs as packaged_pipeline_specs,
+)
 from ..ui import detail, step, success, warning
 
 _SPINNER_FRAMES = ("◐", "◓", "◑", "◒")
@@ -28,8 +42,21 @@ _ANSI_DIM = "\033[2m"
 _ANSI_GREEN = "\033[32m"
 _ANSI_RED = "\033[31m"
 _ANSI_CYAN = "\033[36m"
-_TARGET_KUBECONFIG_PATH = "/workspace/target-kubeconfig/kubeconfig"
-_DURATION_PART_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|h|m|s)")
+_DURATION_PART_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|us|µs|ns|h|m|s)")
+
+
+def pipeline_parameter(payload: dict[str, object], param_name: str) -> str:
+    params = (payload.get("spec", {}) or {}).get("params", []) or []
+    for param in params:
+        if str((param or {}).get("name") or "").strip() != param_name:
+            continue
+        return str((param or {}).get("value") or "").strip()
+    for source in ("spec", "status"):
+        pipeline = (payload.get(source) or {}).get("pipelineSpec") or {}
+        for param in pipeline.get("params", []):
+            if param.get("name") == param_name:
+                return str(param.get("default") or "").strip()
+    return ""
 
 
 def _common_labels(plan: ResolvedRunPlan, *, backend: str) -> dict[str, str]:
@@ -48,13 +75,14 @@ def _common_annotations(plan: ResolvedRunPlan) -> dict[str, str]:
     }
 
 
-def _serialized_run_plan(plan: ResolvedRunPlan) -> str:
+def _worker_plan(plan: ResolvedRunPlan) -> dict:
     payload = plan.to_dict()
     target_cluster = dict(payload.get("target_cluster") or {})
     if plan.target_cluster.kubeconfig_secret:
-        target_cluster["kubeconfig"] = _TARGET_KUBECONFIG_PATH
+        target_cluster["kubeconfig"] = MOUNTED_TARGET_KUBECONFIG
     payload["target_cluster"] = target_cluster
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    bind_wire_digest(payload)
+    return payload
 
 
 def _pod_host_aliases(host_aliases: dict[str, str]) -> list[dict[str, Any]]:
@@ -71,29 +99,40 @@ def _pod_host_aliases(host_aliases: dict[str, str]) -> list[dict[str, Any]]:
     ]
 
 
-def _parse_duration_seconds(value: str) -> int:
+def _task_run_template(plan, *, children=()):
+    template = {"serviceAccountName": plan.service_account}
+    pod = {}
+    if aliases := _pod_host_aliases(plan.target_cluster.host_aliases):
+        pod["hostAliases"] = aliases
+    if getattr(plan, "replay", None):
+        pod["nodeSelector"] = runner_node_selector(plan.replay.runner_platform)
+    if not (plan.target_cluster.kubeconfig_secret or plan.target_cluster.kubeconfig):
+        from ..platforms.rhoai_dra import exclude_helper_nodes, helper_exclusions
+
+        excluded = sorted(
+            {node for child in children or [plan] for node in helper_exclusions(child)}
+        )
+        exclude_helper_nodes(pod, excluded)
+    if pod:
+        template["podTemplate"] = pod
+    return template
+
+
+def _duration_ns(value: str) -> int:
     cleaned = str(value).strip().lower()
-    if not cleaned:
-        raise ValidationError("execution timeout must not be empty")
-    position = 0
-    total_seconds = 0.0
-    for match in _DURATION_PART_RE.finditer(cleaned):
-        if match.start() != position:
-            raise ValidationError(f"invalid duration: {value!r}")
-        magnitude = float(match.group("value"))
-        unit = match.group("unit")
-        if unit == "h":
-            total_seconds += magnitude * 3600.0
-        elif unit == "m":
-            total_seconds += magnitude * 60.0
-        elif unit == "s":
-            total_seconds += magnitude
-        elif unit == "ms":
-            total_seconds += magnitude / 1000.0
-        position = match.end()
-    if position != len(cleaned):
-        raise ValidationError(f"invalid duration: {value!r}")
-    return max(1, math.ceil(total_seconds))
+    parts = list(_DURATION_PART_RE.finditer(cleaned))
+    if not parts or "".join(part.group() for part in parts) != cleaned:
+        raise ValidationError(f"Invalid execution timeout: {value!r}")
+    scales = {
+        "h": 3_600_000_000_000,
+        "m": 60_000_000_000,
+        "s": 1_000_000_000,
+        "ms": 1_000_000,
+        "us": 1000,
+        "µs": 1000,
+        "ns": 1,
+    }
+    return int(sum(Decimal(part["value"]) * scales[part["unit"]] for part in parts))
 
 
 def _format_duration(seconds: int) -> str:
@@ -110,11 +149,46 @@ def _format_duration(seconds: int) -> str:
     return "".join(parts)
 
 
-def _matrix_timeout(plans: list[ResolvedRunPlan]) -> str:
-    total_seconds = sum(
-        _parse_duration_seconds(plan.execution.timeout) for plan in plans
+def cancellation_requested(run: dict | None) -> bool:
+    return bool(
+        run
+        and (run.get("spec") or {}).get("status")
+        in {
+            "Cancelled",
+            "CancelledRunFinally",
+            "StoppedRunFinally",
+        }
     )
-    # Leave room for the supervisor task plus any hoisted setup/teardown work.
+
+
+def _execution_timeouts(duration: str) -> dict[str, str]:
+    total = _duration_ns(duration)
+    if total == 0:
+        return {"pipeline": duration, "tasks": "0s", "finally": "0s"}
+    if total < 2:
+        raise ValidationError(
+            "Execution timeout must reserve time for tasks and finalization"
+        )
+    # Leave up to 30 minutes for collection, cleanup/handoff and publication.
+    final = min(1_800_000_000_000, max(1, total // 4))
+
+    def render(ns):
+        seconds, fraction = divmod(ns, 1_000_000_000)
+        return f"{ns}ns" if fraction else _format_duration(seconds)
+
+    return {
+        "pipeline": duration,
+        "tasks": render(total - final),
+        "finally": render(final),
+    }
+
+
+def _matrix_timeout(plans: list[ResolvedRunPlan]) -> str:
+    budgets = [_duration_ns(plan.execution.timeout) for plan in plans]
+    if 0 in budgets:
+        return "0s"
+    total_seconds = (sum(budgets) + 999_999_999) // 1_000_000_000
+    # Leave time for supervisor reconciliation and publishing matrix results.
     total_seconds += 3600
     return _format_duration(total_seconds)
 
@@ -123,33 +197,47 @@ def render_pipelinerun(
     plan: ResolvedRunPlan,
     *,
     pipeline_name: str,
-    setup_mode: str,
-    teardown: bool = False,
     skip_kueue_reservation: bool = False,
     benchflow_image: str | None = None,
 ) -> dict[str, Any]:
+    if (
+        plan.stages.benchmark
+        and plan.benchmark.guidellm.replay
+        and not plan.stages.deploy
+    ):
+        raise ValidationError(
+            "A fixed-GPU replay PipelineRun must deploy its serving release. "
+            "Use benchmark run --deployment-ref to replay on an existing release."
+        )
     if plan.target_cluster.kubeconfig and not plan.target_cluster.kubeconfig_secret:
         raise ValidationError(
-            "Tekton execution requires target_cluster.kubeconfig_secret for remote target clusters; "
-            "--target-kubeconfig only works with direct local BenchFlow commands"
+            "Tekton execution requires a registered target_cluster.kubeconfig_secret. "
+            "Register the target with bflow cluster register and onboard its execution namespace."
         )
-    run_plan_json = _serialized_run_plan(plan)
+    binding, benchflow_image = pipeline_binding(plan, pipeline_name, benchflow_image)
+    if "pipelineSpec" in binding and skip_kueue_reservation:
+        raise ValidationError("A sealed single-run execution requires Kueue admission")
+    annotations = _common_annotations(plan)
+    if "pipelineSpec" in binding:
+        annotations[PIPELINE_ANNOTATION] = pipeline_name
+    run_plan_json = run_plan_argument(_worker_plan(plan))
+    models_remote = (
+        plan.target_cluster.enabled()
+        or plan.execution.namespace != plan.deployment.namespace
+    )
     workspaces: list[dict[str, Any]] = [
         {
             "name": "results",
-            "persistentVolumeClaim": {"claimName": "benchmark-results"},
+            "persistentVolumeClaim": {"claimName": plan.resources.results_pvc},
         },
         {
             "name": "models-storage",
-            (
-                "emptyDir" if plan.target_cluster.enabled() else "persistentVolumeClaim"
-            ): (
+            ("emptyDir" if models_remote else "persistentVolumeClaim"): (
                 {}
-                if plan.target_cluster.enabled()
+                if models_remote
                 else {"claimName": plan.deployment.model_storage.pvc_name}
             ),
         },
-        {"name": "source", "emptyDir": {}},
         {"name": "target-kubeconfig", "emptyDir": {}},
     ]
     if plan.target_cluster.kubeconfig_secret:
@@ -157,14 +245,11 @@ def render_pipelinerun(
             "name": "target-kubeconfig",
             "secret": {"secretName": plan.target_cluster.kubeconfig_secret},
         }
-    task_run_template: dict[str, Any] = {"serviceAccountName": plan.service_account}
-    host_aliases = _pod_host_aliases(plan.target_cluster.host_aliases)
-    if host_aliases:
-        task_run_template["podTemplate"] = {"hostAliases": host_aliases}
     return {
         "apiVersion": "tekton.dev/v1",
         "kind": "PipelineRun",
         "metadata": {
+            "namespace": plan.execution.namespace,
             "generateName": f"{plan.metadata.name}-",
             "labels": {
                 **_common_labels(plan, backend="tekton"),
@@ -172,13 +257,13 @@ def render_pipelinerun(
                     plan, skip_reservation=skip_kueue_reservation
                 ),
             },
-            "annotations": _common_annotations(plan),
+            "annotations": annotations,
         },
         "spec": {
-            "pipelineRef": {"name": pipeline_name},
-            "taskRunTemplate": task_run_template,
+            **binding,
+            "taskRunTemplate": _task_run_template(plan),
             "ttlSecondsAfterFinished": plan.ttl_seconds_after_finished,
-            "timeouts": {"pipeline": plan.execution.timeout},
+            "timeouts": _execution_timeouts(plan.execution.timeout),
             "params": [
                 {"name": "RUN_PLAN", "value": run_plan_json},
                 *(
@@ -186,8 +271,9 @@ def render_pipelinerun(
                     if benchflow_image
                     else []
                 ),
-                {"name": "SETUP_MODE", "value": setup_mode},
-                {"name": "TEARDOWN", "value": str(teardown).lower()},
+                {"name": "HF_SECRET", "value": plan.resources.hf_secret},
+                {"name": "MLFLOW_SECRET", "value": plan.resources.mlflow_secret},
+                {"name": "MLFLOW_S3_SECRET", "value": plan.resources.mlflow_s3_secret},
             ],
             "workspaces": workspaces,
         },
@@ -204,13 +290,10 @@ def render_matrix_pipelinerun(
     if not plans:
         raise ValidationError("matrix submission requires at least one RunPlan")
 
-    namespaces = {plan.deployment.namespace for plan in plans}
+    namespaces = {plan.execution.namespace for plan in plans}
     service_accounts = {plan.service_account for plan in plans}
     ttl_values = {plan.ttl_seconds_after_finished for plan in plans}
     kubeconfig_secrets = {plan.target_cluster.kubeconfig_secret for plan in plans}
-    inline_kubeconfigs = {
-        str(plan.target_cluster.kubeconfig or "").strip() for plan in plans
-    }
     if len(namespaces) != 1:
         raise ValidationError(
             "matrix submission requires all runs to target one namespace"
@@ -225,18 +308,43 @@ def render_matrix_pipelinerun(
         raise ValidationError(
             "matrix submission requires all runs to use the same target kubeconfig secret"
         )
-    if inline_kubeconfigs - {""}:
+    if any(
+        plan.target_cluster.kubeconfig and not plan.target_cluster.kubeconfig_secret
+        for plan in plans
+    ):
         raise ValidationError(
-            "Tekton matrix submission requires target_cluster.kubeconfig_secret for remote target clusters; "
-            "--target-kubeconfig only works with direct local BenchFlow commands"
+            "Tekton matrix submission requires a registered target_cluster.kubeconfig_secret. "
+            "Register the target with bflow cluster register and onboard its execution namespace."
         )
 
     first_plan = plans[0]
-    run_plans_json = json.dumps(
-        [json.loads(_serialized_run_plan(plan)) for plan in plans],
-        separators=(",", ":"),
-        sort_keys=True,
+    binding, benchflow_image = pipeline_binding(
+        first_plan, pipeline_name, benchflow_image
     )
+    first_lock = getattr(first_plan, "replay", None)
+    for plan in plans:
+        lock = getattr(plan, "replay", None)
+        if (lock is None) != (first_lock is None) or (
+            lock is not None
+            and (
+                lock.runner_image != first_lock.runner_image
+                or lock.runner_platform != first_lock.runner_platform
+                or lock.pipelines.get(pipeline_name)
+                != first_lock.pipelines[pipeline_name]
+            )
+        ):
+            raise ValidationError(
+                "Matrix children must share one sealed runner image, platform and supervisor Pipeline"
+            )
+        if lock:
+            pipeline_binding(plan, child_pipeline_name, benchflow_image)
+    annotations = {
+        RUN_PLANS_ANNOTATION: matrix_payload_json(
+            [_worker_plan(plan) for plan in plans]
+        )
+    }
+    if first_lock:
+        annotations[PIPELINE_ANNOTATION] = pipeline_name
     workspaces: list[dict[str, Any]] = [{"name": "target-kubeconfig", "emptyDir": {}}]
     kubeconfig_secret = next(iter(kubeconfig_secrets))
     if kubeconfig_secret:
@@ -244,19 +352,14 @@ def render_matrix_pipelinerun(
             "name": "target-kubeconfig",
             "secret": {"secretName": kubeconfig_secret},
         }
-    task_run_template: dict[str, Any] = {
-        "serviceAccountName": next(iter(service_accounts))
-    }
-    host_aliases = _pod_host_aliases(first_plan.target_cluster.host_aliases)
-    if host_aliases:
-        task_run_template["podTemplate"] = {"hostAliases": host_aliases}
 
     return {
         "apiVersion": "tekton.dev/v1",
         "kind": "PipelineRun",
         "metadata": {
+            "namespace": first_plan.execution.namespace,
             "generateName": f"{first_plan.metadata.name}-matrix-",
-            "annotations": {RUN_PLANS_ANNOTATION: run_plans_json},
+            "annotations": annotations,
             "labels": {
                 "app.kubernetes.io/name": "benchflow",
                 "benchflow.io/experiment": first_plan.metadata.name,
@@ -268,10 +371,10 @@ def render_matrix_pipelinerun(
             },
         },
         "spec": {
-            "pipelineRef": {"name": pipeline_name},
-            "taskRunTemplate": task_run_template,
+            **binding,
+            "taskRunTemplate": _task_run_template(first_plan, children=plans),
             "ttlSecondsAfterFinished": next(iter(ttl_values)),
-            "timeouts": {"pipeline": _matrix_timeout(plans)},
+            "timeouts": _execution_timeouts(_matrix_timeout(plans)),
             "params": [
                 {"name": RUN_PLANS_CONFIGMAP_PARAM, "value": ""},
                 *(
@@ -400,24 +503,21 @@ def _pipeline_task_names(pipelinerun: dict[str, Any]) -> list[str]:
     spec = pipelinerun.get("spec", {}) or {}
     pipeline_ref = spec.get("pipelineRef", {}) or {}
     pipeline_name = str(pipeline_ref.get("name", "") or "").strip()
-    names: list[str] = []
-
-    if namespace and pipeline_name:
+    pipeline_spec = spec.get("pipelineSpec") or (pipelinerun.get("status") or {}).get(
+        "pipelineSpec"
+    )
+    if not pipeline_spec and namespace and pipeline_name:
         pipeline = _get_pipeline(namespace, pipeline_name)
-        if pipeline is not None:
-            pipeline_spec = pipeline.get("spec", {}) or {}
-            names.extend(
-                str(task.get("name", "") or "").strip()
-                for task in (pipeline_spec.get("tasks", []) or [])
-                if str(task.get("name", "") or "").strip()
-            )
-            names.extend(
-                str(task.get("name", "") or "").strip()
-                for task in (pipeline_spec.get("finally", []) or [])
-                if str(task.get("name", "") or "").strip()
-            )
-            if names:
-                return names
+        pipeline_spec = (pipeline or {}).get("spec")
+    if pipeline_spec:
+        names = [
+            task["name"]
+            for key in ("tasks", "finally")
+            for task in pipeline_spec.get(key, [])
+            if task.get("name")
+        ]
+        if names:
+            return names
 
     seen: list[str] = []
     child_refs = (pipelinerun.get("status", {}) or {}).get("childReferences", []) or []
@@ -604,16 +704,12 @@ class TektonOrchestrator:
         plan: ResolvedRunPlan,
         *,
         execution_name: str,
-        setup_mode: str,
-        teardown: bool,
         skip_kueue_reservation: bool = False,
         benchflow_image: str | None = None,
     ) -> dict[str, Any]:
         return render_pipelinerun(
             plan,
             pipeline_name=execution_name,
-            setup_mode=setup_mode,
-            teardown=teardown,
             skip_kueue_reservation=skip_kueue_reservation,
             benchflow_image=benchflow_image,
         )
@@ -665,23 +761,10 @@ class TektonOrchestrator:
         )
 
     def cancel(self, namespace: str, name: str) -> None:
-        require_command("oc")
-        if shutil.which("tkn") is not None:
-            result = subprocess.run(
-                ["tkn", "pipelinerun", "cancel", "-n", namespace, name],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if result.returncode == 0:
-                return
-            warning(
-                "tkn pipelinerun cancel failed; falling back to oc patch: "
-                + (result.stderr.strip() or result.stdout.strip() or "unknown error")
-            )
+        client = require_any_command("oc", "kubectl")
         run_command(
             [
-                "oc",
+                client,
                 "patch",
                 "pipelinerun",
                 name,
@@ -690,7 +773,7 @@ class TektonOrchestrator:
                 "--type",
                 "merge",
                 "-p",
-                '{"spec":{"status":"Cancelled"}}',
+                '{"spec":{"status":"CancelledRunFinally"}}',
             ]
         )
 

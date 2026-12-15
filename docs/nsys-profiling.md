@@ -20,7 +20,7 @@ RHOAI Torch profiler.
 
 ## Supported scope
 
-The serving integration covers rhaiis raw-vLLM (single node or ranked multi-node),
+The serving integration covers vLLM (single node or ranked multi-node),
 llm-d (Helm values and recipe overlays), and RHOAI (InferenceService and
 LLMInferenceService). Each serving container is instrumented separately;
 routers and EPPs are excluded. This is NVIDIA CUDA profiling.

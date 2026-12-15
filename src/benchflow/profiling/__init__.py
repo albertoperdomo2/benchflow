@@ -1,14 +1,12 @@
-"""Runtime profiling integrations owned by BenchFlow."""
-
-from .epp_pprof import EppPprofCaptureError, EppPprofSession
-from ..models import ValidationError
-
-
-def reject_diagnostic_comparison(tags: dict) -> None:
-    if tags.get("profiling_backend") == "py-spy":
-        raise ValidationError(
-            "py-spy runs are diagnostic only and cannot be used in performance comparisons"
-        )
-
+"""Profiling sessions and offline capture processing."""
 
 __all__ = ["EppPprofCaptureError", "EppPprofSession"]
+
+
+def __getattr__(name: str):
+    # Offline report readers can process captures without loading cluster clients.
+    if name in __all__:
+        from . import epp_pprof
+
+        return getattr(epp_pprof, name)
+    raise AttributeError(name)

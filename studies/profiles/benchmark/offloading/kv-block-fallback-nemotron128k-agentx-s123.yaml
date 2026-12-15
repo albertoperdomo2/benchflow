@@ -1,0 +1,8 @@
+apiVersion: benchflow.io/v1alpha1
+kind: BenchmarkProfile
+metadata:
+  name: kv-block-fallback-nemotron128k-agentx-s123
+extends: kv-block-fallback-nemotron128k-agentx-s42
+spec:
+  aiperf:
+    random_seed: 123

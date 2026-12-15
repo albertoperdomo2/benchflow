@@ -132,7 +132,7 @@ resources with the released image:
 export KUBECONFIG="$HOME/workspace/redhat/clusters/aperdomo-lab/auth/kubeconfig"
 export TARGET_CLUSTER=psap-h100-diadochos
 export BENCHFLOW_IMAGE=ghcr.io/albertoperdomo2/benchflow:vX.Y.Z # New study-capable release
-bflow bootstrap --benchflow-image "$BENCHFLOW_IMAGE"
+bflow bootstrap --image "$BENCHFLOW_IMAGE" control-plane
 ```
 
 Run all three matrices sequentially. `--follow` keeps each invocation attached
@@ -143,8 +143,8 @@ checked before proceeding:
 ```bash
 for phase in primary pprof sensitivity; do
   bflow experiment run \
-    "experiments/llm-d/epp-tracing/epp-tracing-v1-${phase}.yaml" \
-    --cluster-name "$TARGET_CLUSTER" \
+    "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-${phase}.yaml" --profiles-dir studies/profiles \
+    --cluster "$TARGET_CLUSTER" \
     --benchflow-image "$BENCHFLOW_IMAGE" --follow || break
 done
 ```

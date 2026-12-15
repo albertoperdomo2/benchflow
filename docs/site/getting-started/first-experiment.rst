@@ -1,0 +1,61 @@
+Resolve and submit an experiment
+================================
+
+An experiment selects a model and three profiles. You can resolve and render
+it on a laptop with access to the image registry and model repository. Install
+``skopeo`` to resolve the runner and serving image tags. This small example uses a
+direct vLLM deployment and a GuideLLM smoke benchmark.
+
+.. code-block:: yaml
+   :caption: smoke.yaml
+
+   apiVersion: benchflow.io/v1alpha1
+   kind: Experiment
+   metadata:
+     name: qwen-smoke
+   spec:
+     model:
+       name: Qwen/Qwen3-0.6B
+     deployment_profile: vllm
+     benchmark_profile: guidellm-smoke
+     metrics_profile: default
+     overrides:
+       scale:
+         replicas: 1
+         tensor_parallelism: 1
+
+.. code-block:: bash
+
+   bflow experiment validate smoke.yaml
+   bflow experiment resolve smoke.yaml --format json > runplan.json
+   bflow experiment render runplan.json > pipelinerun.yaml
+
+Check the namespace, runtime image and GPU requests in the rendered manifest.
+Once the target and namespace are onboarded, submit the experiment from a
+shell with access to the execution cluster. Submitting the Experiment reads
+the onboarded namespace settings. Submitting a saved RunPlan uses the
+resource names already recorded in that plan. See :ref:`saved-run-plans`
+for what replay preserves.
+
+.. code-block:: bash
+
+   bflow experiment run smoke.yaml
+   bflow experiment list --namespace benchflow
+
+Use the execution name printed by ``run`` with ``bflow experiment watch``.
+Use :doc:`../reference/troubleshooting` if admission or a step takes longer
+than expected.
+
+After the run finishes, copy its retained evidence from the execution namespace
+to a new or empty local directory. Replace ``RUN_NAME`` with the printed name.
+
+.. code-block:: bash
+
+   bflow experiment results RUN_NAME --namespace benchflow -o ./saved
+   bflow bundle validate ./saved
+   bflow report run ./saved
+
+For a matrix, the download writes one bundle per available child and a
+``matrix.json`` index. An incomplete download returns an error and identifies
+the available children and missing evidence in the index. Choose a child
+directory when running ``bundle validate`` or ``report run``.

@@ -1,0 +1,50 @@
+apiVersion: benchflow.io/v1alpha1
+kind: MetricsProfile
+metadata:
+  name: native-cpu
+spec:
+  prometheus_url: https://thanos-querier.openshift-monitoring.svc:9091
+  query_step: 15s
+  query_timeout: 30s
+  verify_tls: false
+  # Keep raw counters, matching LMCache's cadence without a five-minute rate
+  # window. Retain aliases/ranks separately; deduplicate aliases during analysis.
+  queries:
+    prompt_tokens_by_source: >-
+      {__name__=~"(vllm|kserve_vllm):prompt_tokens_by_source_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    generation_tokens_total: >-
+      {__name__=~"(vllm|kserve_vllm):generation_tokens_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    num_requests_running: >-
+      {__name__=~"(vllm|kserve_vllm):num_requests_running", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    num_requests_waiting: >-
+      {__name__=~"(vllm|kserve_vllm):num_requests_waiting", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    kv_cache_usage: >-
+      {__name__=~"(vllm|kserve_vllm):(kv_cache_usage_perc|gpu_cache_usage_perc)", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    model_cpu_seconds: >-
+      container_cpu_usage_seconds_total{namespace="$namespace", pod=~"$modelserver_pod_regex", container!="", container!="POD"}
+    model_memory_bytes: >-
+      container_memory_working_set_bytes{namespace="$namespace", pod=~"$modelserver_pod_regex", container!="", container!="POD"}
+    prefix_cache_hits_total: >-
+      {__name__=~"(vllm|kserve_vllm):prefix_cache_hits(_total)?", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    prefix_cache_queries_total: >-
+      {__name__=~"(vllm|kserve_vllm):prefix_cache_queries(_total)?", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    external_prefix_cache_hits_total: >-
+      {__name__=~"(vllm|kserve_vllm):external_prefix_cache_hits(_total)?", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    external_prefix_cache_queries_total: >-
+      {__name__=~"(vllm|kserve_vllm):external_prefix_cache_queries(_total)?", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    request_success_total: >-
+      {__name__=~"(vllm|kserve_vllm):request_success_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    num_preemptions_total: >-
+      {__name__=~"(vllm|kserve_vllm):num_preemptions_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    kv_offload_load_bytes_total: >-
+      {__name__=~"(vllm|kserve_vllm):kv_offload_load_bytes_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    kv_offload_store_bytes_total: >-
+      {__name__=~"(vllm|kserve_vllm):kv_offload_store_bytes_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    kv_offload_load_time_total: >-
+      {__name__=~"(vllm|kserve_vllm):kv_offload_load_time_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    kv_offload_store_time_total: >-
+      {__name__=~"(vllm|kserve_vllm):kv_offload_store_time_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    kv_offload_cpu_cache_usage: >-
+      {__name__=~"(vllm|kserve_vllm):kv_offload_cpu_cache_(usage|read_usage|write_usage)_perc", namespace="$namespace", pod=~"$modelserver_pod_regex"}
+    kv_offload_allocation_failure_total: >-
+      {__name__=~"(vllm|kserve_vllm):kv_offload_allocation_failure_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}

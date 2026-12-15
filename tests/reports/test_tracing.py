@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 from pathlib import Path
 
 import numpy as np
+import pytest
+from click.testing import CliRunner
 
-from benchflow.reports.tracing import (
+from benchflow.cli import cli
+from benchflow.reporting.tracing import (
     _kernel_density,
     _workload_line,
     _workload_shape,
@@ -132,6 +136,68 @@ def _write_trace_artifacts(artifacts_dir: Path) -> Path:
     return trace_path
 
 
+@pytest.mark.parametrize("manifest", [False, True])
+def test_report_cli_plots_only_the_captured_traces(tmp_path, manifest):
+    root = tmp_path / "restored"
+    root.mkdir()
+    location = "telemetry/jaeger" if manifest else "traces"
+    traces = root / location
+    traces.parent.mkdir(exist_ok=True)
+    _write_trace_artifacts(tmp_path / "source").parent.rename(traces)
+    if manifest:
+        (root / "bundle.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "producer": "external",
+                    "tool": "unknown",
+                    "evidence": {"traces": location},
+                }
+            )
+        )
+
+    runner = CliRunner()
+    validated = runner.invoke(
+        cli, ["bundle", "validate", str(root)], catch_exceptions=False
+    )
+    assert validated.exit_code == 0
+    assert json.loads(validated.output)["tool"] == "unknown"
+    output = tmp_path / "rendered" / "traces.html"
+    result = runner.invoke(
+        cli,
+        [
+            "report",
+            "run",
+            str(root),
+            "--title",
+            "Captured request latencies",
+            "-o",
+            str(output),
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    assert str(output) in result.stdout.splitlines()
+    assert {output} == set(tmp_path.rglob("*.html"))
+    page = output.read_text()
+    assert (
+        "<title>Captured request latencies</title>" in page
+        and "End-to-end latency" in page
+    )
+    assert "Qwen/Qwen3-0.6B" not in page
+
+
+def test_trace_only_report_explains_empty_capture(tmp_path):
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    (traces / "trace-summary.json").write_text('{"enabled":true,"status":"collected"}')
+    (traces / "traces.jsonl.gz").write_bytes(gzip.compress(b""))
+    result = CliRunner().invoke(cli, ["report", "run", str(tmp_path)])
+    assert result.exit_code != 0
+    assert "no collected numeric spans" in result.output
+    assert not list(tmp_path.rglob("*.html"))
+
+
 def test_collect_trace_metrics_discovers_tags_and_operation_durations(
     tmp_path: Path,
 ) -> None:
@@ -168,11 +234,16 @@ def test_generate_trace_distribution_report_is_standalone_html(
     assert "P95" in report
     assert "P99" in report
     assert "RHOAI 3.5 | H200 | TP 1 | PP 1 | R 1" in report
-    assert "Profiles:" in report
-    assert "\u2003\u2003• Deploy: rhoai-distributed-default-tracing" in report
-    assert "\u2003\u2003• Benchmark: aiperf-smoke" in report
-    assert "\u2003\u2003• Metrics: detailed-tracing" in report
-    assert "Workload: ISL 64 ± 0 tokens · OSL 16 ± 0 tokens" in report
+    # Plotly can serialize Unicode literally or as JSON escape sequences.
+    header = next(
+        json.loads(value)
+        for value in re.findall(r'"text"\s*:\s*("(?:[^"\\]|\\.)*")', report)
+        if "Profiles:" in value
+    )
+    assert "\u2003\u2003• Deploy: rhoai-distributed-default-tracing" in header
+    assert "\u2003\u2003• Benchmark: aiperf-smoke" in header
+    assert "\u2003\u2003• Metrics: detailed-tracing" in header
+    assert "Workload: ISL 64 ± 0 tokens · OSL 16 ± 0 tokens" in header
     assert "plotly.js" in report
 
 
@@ -234,3 +305,55 @@ def test_generate_trace_distribution_report_skips_missing_traces(
     tmp_path: Path,
 ) -> None:
     assert generate_trace_distribution_report(artifacts_dir=tmp_path) is None
+
+
+def test_external_trace_header_does_not_attribute_the_sources_serving_topology(
+    tmp_path,
+):
+    from benchflow.bundle import write_manifest
+    from benchflow.contracts import BundleManifest
+
+    _write_trace_artifacts(tmp_path)
+    write_manifest(
+        tmp_path,
+        BundleManifest(
+            producer="benchflow",
+            tool="aiperf",
+            evidence={"traces": "traces", "metadata": "metadata"},
+            tags={"benchflow.target_source": "external"},
+        ),
+    )
+    page = generate_trace_distribution_report(artifacts_dir=tmp_path).read_text()
+    assert "End-to-end latency" in page
+    assert (
+        "RHOAI 3.5 | H200" not in page
+        and "rhoai-distributed-default-tracing" not in page
+    )
+
+
+def test_trace_report_uses_declared_bundle_paths(tmp_path):
+    from benchflow.bundle import BundleManifest, write_manifest
+
+    _write_trace_artifacts(tmp_path)
+    for old, new in (
+        ("traces", "capture"),
+        ("metadata.json", "metadata-copy.json"),
+        ("metadata", "plan"),
+    ):
+        (tmp_path / old).rename(tmp_path / new)
+    write_manifest(
+        tmp_path,
+        BundleManifest(
+            producer="external",
+            tool="aiperf",
+            evidence={
+                "traces": "capture",
+                "metadata.json": "metadata-copy.json",
+                "metadata": "plan",
+            },
+        ),
+    )
+    page = generate_trace_distribution_report(artifacts_dir=tmp_path).read_text()
+    assert "End-to-end latency" in page and "Empirical cumulative distribution" in page
+    assert "RHOAI 3.5 | H200 | TP 1 | PP 1 | R 1" in page
+    assert "rhoai-distributed-default-tracing" in page

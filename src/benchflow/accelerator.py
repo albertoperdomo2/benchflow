@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 from .cluster import CommandError, require_any_command, run_json_command, use_kubeconfig
-from .models import ResolvedRunPlan
+from .contracts.models import ResolvedRunPlan
 from .ui import detail, warning
 
 _KNOWN_ACCELERATORS = (

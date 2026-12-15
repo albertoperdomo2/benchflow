@@ -9,6 +9,9 @@ case "$(uname -m)" in
 esac
 test "$actual_arch" = "${1:-$actual_arch}"
 
+# Exercise the installed package and its resources outside the source checkout.
+cd /
+skopeo --version
 helm version --short
 helmfile --version
 kustomize version
@@ -17,6 +20,8 @@ kubectl version --client=true
 test "$(py-spy --version)" = "py-spy 0.4.4"
 
 bflow --help >/dev/null
+bflow profiles show guidellm-smoke --kind benchmark >/dev/null
+bflow profiles show vllm-py-spy-smoke --kind deployment >/dev/null
 guidellm --help >/dev/null
 aiperf profile --help >/dev/null
 agentx profile --help >/dev/null
@@ -26,6 +31,11 @@ python3 - <<'PY'
 from importlib.metadata import version
 import benchflow.cli
 import mlflow
+from benchflow.profiling import py_spy_capture
+from benchflow.resources import builtin_profiles, tekton_assets
+
+assert (builtin_profiles() / "benchmark/smoke.yaml").is_file()
+assert (tekton_assets() / "pipelines/e2e.yaml").is_file()
 
 assert version("mlflow") == "3.12.0"
 assert hasattr(mlflow, "set_workspace")

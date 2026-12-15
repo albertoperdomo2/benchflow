@@ -9,11 +9,16 @@ import argparse
 import json
 import os
 import signal
+import re
+import shutil
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+DATA = "/var/tmp/benchflow-py-spy"
 
 
 def now() -> str:
@@ -140,6 +145,7 @@ def record(args: argparse.Namespace) -> None:
                 if time.monotonic() - started > args.duration + 30:
                     raise RuntimeError("py-spy did not exit after its capture window")
                 time.sleep(0.2)
+            metadata["elapsed_seconds"] = time.monotonic() - started
             if process.returncode:
                 raise RuntimeError(
                     f"py-spy record failed (exit {process.returncode}); see record.log"
@@ -158,7 +164,6 @@ def record(args: argparse.Namespace) -> None:
             raise RuntimeError(
                 "vLLM API, engine or worker processes changed during capture"
             )
-        metadata["elapsed_seconds"] = time.monotonic() - started
         if metadata["elapsed_seconds"] < args.duration - 0.1:
             raise RuntimeError("py-spy exited before the full capture window elapsed")
         metadata["status"] = "complete"
@@ -181,14 +186,22 @@ def record(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["inspect", "record", "stop"])
+    parser.add_argument("mode", choices=["inspect", "record", "stop", "clean"])
     parser.add_argument("--directory", required=True)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--rate", type=int, default=100)
     parser.add_argument("--duration", type=int, default=30)
     args = parser.parse_args()
-    if args.mode == "stop":
+    if args.mode == "clean":
+        directory = Path(args.directory)
+        if directory.parent != Path(DATA) or not re.fullmatch(
+            r"attempt-[0-9a-f]{32}", directory.name
+        ):
+            parser.error("clean requires the private py-spy attempt directory")
+        if directory.exists():
+            shutil.rmtree(directory)
+    elif args.mode == "stop":
         directory = Path(args.directory)
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "stop").touch()

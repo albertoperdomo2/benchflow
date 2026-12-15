@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
 import json
-import math
+import os
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -22,20 +22,24 @@ from .cluster import (
     use_kubeconfig,
 )
 from .contracts import ExecutionSummary, ResolvedRunPlan, ValidationError
-from .gpu_resources import gpu_count_per_pod
+from .gpu_resources import deployment_gpus
+from .kube.admission import (
+    GpuUsage,
+    POD_RELEASE,
+    RELEASE_NAMESPACE,
+    Reservation,
+    TargetAdmission,
+)
+from .kube.namespaces import config_data, NAMESPACES_NAME, TARGETS_NAME
 from .loaders import load_run_plan_data
-from .models import sanitize_name
+from .contracts.models import sanitize_name, scoped_resource_name
 from .node_exclusive import (
     NODE_EXCLUSIVE_RELEASE_LABEL,
     release_reservation,
     reserve_nodes,
 )
 from .platform_state import SETUP_KEY_ANNOTATION
-from .runtime_images import is_inference_sim_image
-from .orchestration.matrix_payloads import (
-    adopt_matrix_run_plans_configmap,
-    matrix_run_plans_configmap_name_from_labels,
-)
+
 from .ui import detail, step, success, warning
 
 KUEUE_NAMESPACE = "kueue-system"
@@ -57,7 +61,10 @@ TARGET_KUBECONFIG_SECRET_LABEL = "benchflow.io/target-kubeconfig-secret"
 EXECUTION_NAME_LABEL = "benchflow.io/execution-name"
 SUBMISSION_CONFIGMAP_LABEL = "benchflow.io/submission-configmap"
 SUBMISSION_MANIFEST_KEY = "manifest.json"
+_CANCEL_REQUEST = "benchflow.io/cancel-requested"
 NODE_EXCLUSIVE_FINALIZER = "benchflow.io/node-exclusive-reservation"
+OWNER_WORKLOAD_FINALIZER = "benchflow.io/deployment-reservation"
+PHYSICAL_ADMISSION_FINALIZER = "benchflow.io/target-admission"
 _RUN_PLAN_PARAM = "RUN_PLAN"
 
 
@@ -70,33 +77,6 @@ def _now_rfc3339() -> str:
     )
 
 
-def _duration_seconds(value: str) -> int:
-    cleaned = str(value).strip().lower()
-    if not cleaned:
-        raise ValidationError("duration must not be empty")
-    total = 0.0
-    current = ""
-    for char in cleaned:
-        if char.isdigit() or char == ".":
-            current += char
-            continue
-        if not current:
-            raise ValidationError(f"invalid duration: {value!r}")
-        magnitude = float(current)
-        current = ""
-        if char == "h":
-            total += magnitude * 3600.0
-        elif char == "m":
-            total += magnitude * 60.0
-        elif char == "s":
-            total += magnitude
-        else:
-            raise ValidationError(f"invalid duration: {value!r}")
-    if current:
-        total += float(current)
-    return max(1, math.ceil(total))
-
-
 def cluster_queue_name(cluster_name: str) -> str:
     normalized = str(cluster_name).strip()
     if not normalized:
@@ -105,6 +85,8 @@ def cluster_queue_name(cluster_name: str) -> str:
 
 
 def cluster_name_from_plan(plan: ResolvedRunPlan) -> str:
+    if plan.target_cluster.name:
+        return cluster_queue_name(plan.target_cluster.name)
     if plan.target_cluster.kubeconfig_secret:
         return cluster_queue_name(plan.target_cluster.kubeconfig_secret)
     return LOCAL_CLUSTER_QUEUE
@@ -135,12 +117,11 @@ def target_kubeconfig_secret_from_plans(plans: list[ResolvedRunPlan]) -> str:
 
 
 def requested_gpus(plan: ResolvedRunPlan) -> int:
-    if not (plan.stages.deploy or plan.stages.benchmark):
+    # A load generator consumes the serving release's existing allocation.
+    # Its Workload still participates in setup-key ordering and exclusive teardown.
+    if not plan.stages.deploy:
         return 0
-    if is_inference_sim_image(plan.deployment.runtime.image):
-        return 0
-    replicas = max(1, int(plan.deployment.runtime.replicas or 1))
-    return replicas * gpu_count_per_pod(plan.deployment)
+    return deployment_gpus(plan.deployment)
 
 
 def requested_gpus_for_matrix(plans: list[ResolvedRunPlan]) -> int:
@@ -311,12 +292,6 @@ def ensure_queue_registration(namespace: str, cluster_name: str) -> None:
         )
 
 
-def _workload_name(prefix: str) -> str:
-    base = sanitize_name(prefix, max_length=45)
-    suffix = sanitize_name(str(int(time.time() * 1000)), max_length=12)
-    return f"{base}-{suffix}"
-
-
 def _workload_json(
     *,
     namespace: str,
@@ -326,14 +301,13 @@ def _workload_json(
     submission_configmap_name: str,
     requested_gpu_count: int,
     priority: int,
-    max_execution_seconds: int,
     execution_labels: dict[str, str] | None = None,
     execution_annotations: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     requests = (
         {REMOTE_GPU_RESOURCE: str(requested_gpu_count)} if requested_gpu_count else {}
     )
-    name = _workload_name(f"{execution_prefix}-reservation")
+    name = scoped_resource_name(execution_name or execution_prefix, "reservation")
     labels = {
         "app.kubernetes.io/name": "benchflow",
         "benchflow.io/managed-by": "benchflow",
@@ -368,7 +342,6 @@ def _workload_json(
             "active": True,
             "queueName": cluster_name,
             "priority": priority,
-            "maximumExecutionTimeSeconds": max_execution_seconds,
             "podSets": [
                 {
                     "name": "main",
@@ -402,7 +375,6 @@ def create_reservation_workload(
     submission_configmap_name: str,
     requested_gpu_count: int,
     priority: int,
-    execution_timeout: str,
     execution_labels: dict[str, str] | None = None,
     execution_annotations: dict[str, str] | None = None,
 ) -> str:
@@ -416,7 +388,6 @@ def create_reservation_workload(
         submission_configmap_name=submission_configmap_name,
         requested_gpu_count=requested_gpu_count,
         priority=priority,
-        max_execution_seconds=_duration_seconds(execution_timeout),
         execution_labels=execution_labels,
         execution_annotations=execution_annotations,
     )
@@ -436,13 +407,20 @@ def create_reservation_workload(
 def _workload_status(namespace: str, name: str) -> dict[str, Any] | None:
     kubectl_cmd = require_any_command("oc", "kubectl")
     result = run_command(
-        [kubectl_cmd, "get", "workload", name, "-n", namespace, "-o", "json"],
+        [
+            kubectl_cmd,
+            "get",
+            "workload",
+            name,
+            "-n",
+            namespace,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
         capture_output=True,
-        check=False,
     )
-    if result.returncode != 0:
-        return None
-    return json.loads(result.stdout or "{}")
+    return json.loads(result.stdout) if result.stdout.strip() else None
 
 
 def wait_for_reservation(
@@ -457,7 +435,7 @@ def wait_for_reservation(
         if payload is None:
             raise CommandError(f"reservation workload {workload_name} disappeared")
         status = payload.get("status", {}) or {}
-        if _workload_is_admitted(payload):
+        if workload_can_start(payload):
             success(f"Kueue admitted reservation workload {workload_name}")
             return
         for check_state in status.get("admissionChecks", []) or []:
@@ -488,8 +466,68 @@ def delete_reservation_workload(namespace: str, workload_name: str) -> None:
     )
 
 
+def request_reservation_cancellation(namespace: str, workload: dict) -> None:
+    # The controller is the single writer for admission and release. A request
+    # survives an in-flight create and is still present after a controller restart.
+    run_command(
+        [
+            require_any_command("oc", "kubectl"),
+            "annotate",
+            "workload",
+            workload["metadata"]["name"],
+            "-n",
+            namespace,
+            f"{_CANCEL_REQUEST}=true",
+            "--overwrite",
+        ]
+    )
+
+
+def _cancel_started_execution(namespace: str, workload: dict) -> bool:
+    """Request a graceful stop. Return true for a cancelled child that never started."""
+    metadata = workload.get("metadata", {})
+    if metadata.get("annotations", {}).get(_CANCEL_REQUEST) != "true":
+        return False
+    execution_name = _workload_execution_name(workload)
+    if not execution_name:
+        return False
+    run = _pipeline_run_payload(namespace, execution_name)
+    if run is not None:
+        _cancel_active_run(namespace, execution_name, run)
+        return False  # The execution finalizer/controller still own its reservation.
+    return True
+
+
+def _cancel_active_run(namespace, name, run):
+    from .orchestration.tekton import TektonOrchestrator, cancellation_requested
+
+    if run is None or _pipeline_run_finished(run):
+        return False
+    if not cancellation_requested(run):
+        TektonOrchestrator().cancel(namespace, name)
+    return True
+
+
+def _remove_cancelled_submission(namespace: str, workload: dict) -> None:
+    metadata = workload["metadata"]
+    from .orchestration.matrix_payloads import (
+        delete_matrix_run_plans_configmap,
+        matrix_run_plans_configmap_name_from_labels,
+    )
+
+    delete_submission_configmap(
+        namespace, _workload_submission_configmap_name(workload)
+    )
+    delete_matrix_run_plans_configmap(
+        namespace,
+        matrix_run_plans_configmap_name_from_labels(metadata.get("labels", {})),
+    )
+    _release_and_unfinalize_workload(namespace, workload)
+    delete_reservation_workload(namespace, metadata["name"])
+
+
 def submission_configmap_name(execution_name: str) -> str:
-    return sanitize_name(f"{execution_name}-submission", max_length=63)
+    return scoped_resource_name(execution_name, "submission")
 
 
 def create_submission_configmap(
@@ -499,6 +537,11 @@ def create_submission_configmap(
     manifest: dict[str, Any],
 ) -> str:
     configmap_name = submission_configmap_name(execution_name)
+    stored = json.dumps(manifest, separators=(",", ":"), sort_keys=True)
+    if len(stored.encode()) > 1024 * 1024:
+        raise ValidationError(
+            "The execution manifest exceeds the 1 MiB Kubernetes ConfigMap limit for queued work"
+        )
     payload = {
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -512,11 +555,7 @@ def create_submission_configmap(
                 SUBMISSION_CONFIGMAP_LABEL: configmap_name,
             },
         },
-        "data": {
-            SUBMISSION_MANIFEST_KEY: json.dumps(
-                manifest, separators=(",", ":"), sort_keys=True
-            )
-        },
+        "data": {SUBMISSION_MANIFEST_KEY: stored},
     }
     create_manifest(
         json.dumps(payload, separators=(",", ":"), sort_keys=True), namespace
@@ -528,13 +567,20 @@ def create_submission_configmap(
 def _submission_configmap_payload(namespace: str, name: str) -> dict[str, Any] | None:
     kubectl_cmd = require_any_command("oc", "kubectl")
     result = run_command(
-        [kubectl_cmd, "get", "configmap", name, "-n", namespace, "-o", "json"],
+        [
+            kubectl_cmd,
+            "get",
+            "configmap",
+            name,
+            "-n",
+            namespace,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
         capture_output=True,
-        check=False,
     )
-    if result.returncode != 0:
-        return None
-    return json.loads(result.stdout or "{}")
+    return json.loads(result.stdout) if result.stdout.strip() else None
 
 
 def _manifest_from_submission_configmap(configmap: dict[str, Any]) -> dict[str, Any]:
@@ -554,29 +600,7 @@ def _manifest_from_submission_configmap(configmap: dict[str, Any]) -> dict[str, 
     return manifest
 
 
-def _migrate_legacy_queued_run_plan(payload: dict[str, Any]) -> bool:
-    deployment = payload.get("deployment")
-    if not isinstance(deployment, dict):
-        return False
-    runtime = deployment.get("runtime")
-    if not isinstance(runtime, dict):
-        return False
-    placement = runtime.get("placement")
-    if not isinstance(placement, dict) or placement.get("mode") != "sequential":
-        return False
-
-    placement["mode"] = ""
-    placement["spread_pool"] = ""
-    execution = payload.setdefault("execution", {})
-    if not isinstance(execution, dict):
-        raise CommandError("queued execution has invalid execution configuration")
-    execution["mode"] = "sequential"
-    return True
-
-
-def _run_plan_param(
-    manifest: dict[str, Any],
-) -> tuple[dict[str, Any], ResolvedRunPlan, bool]:
+def _queued_run_plan(manifest: dict[str, Any]) -> ResolvedRunPlan:
     params = (manifest.get("spec", {}) or {}).get("params", []) or []
     for param in params:
         if str((param or {}).get("name") or "") != _RUN_PLAN_PARAM:
@@ -590,29 +614,8 @@ def _run_plan_param(
             raise CommandError("queued execution has invalid RunPlan JSON") from exc
         if not isinstance(payload, dict):
             raise CommandError("queued execution RunPlan must be a JSON object")
-        migrated = _migrate_legacy_queued_run_plan(payload)
-        if migrated:
-            param["value"] = json.dumps(payload, separators=(",", ":"), sort_keys=True)
-        return param, load_run_plan_data(payload), migrated
+        return load_run_plan_data(payload)
     raise CommandError("queued execution manifest has no RunPlan")
-
-
-def _replace_submission_manifest(
-    namespace: str,
-    configmap: dict[str, Any],
-    manifest: dict[str, Any],
-) -> None:
-    payload = dict(configmap)
-    data = dict(payload.get("data", {}) or {})
-    data[SUBMISSION_MANIFEST_KEY] = json.dumps(
-        manifest, separators=(",", ":"), sort_keys=True
-    )
-    payload["data"] = data
-    kubectl_cmd = require_any_command("oc", "kubectl")
-    run_command(
-        [kubectl_cmd, "replace", "-n", namespace, "-f", "-"],
-        input_text=json.dumps(payload, separators=(",", ":"), sort_keys=True),
-    )
 
 
 def delete_submission_configmap(namespace: str, configmap_name: str) -> None:
@@ -665,8 +668,20 @@ def reservation_workload_by_execution_name(
 
 def _workload_status_summary(workload: dict[str, Any]) -> tuple[str, bool, bool, str]:
     status = workload.get("status", {}) or {}
-    if _workload_is_admitted(workload):
+    if (
+        workload.get("metadata", {}).get("annotations", {}).get(_CANCEL_REQUEST)
+        == "true"
+    ):
+        return ("Cancelling", False, False, "awaiting controller cancellation")
+    if workload_can_start(workload):
         return ("Starting", False, False, "admitted; waiting for PipelineRun start")
+    if _workload_is_admitted(workload):
+        return (
+            "Queued",
+            False,
+            False,
+            "Waiting for the BenchFlow target admission check. Refresh the target registration if the ClusterQueue predates zero-GPU checks.",
+        )
     for check_state in status.get("admissionChecks", []) or []:
         state = str(check_state.get("state") or "")
         message = str(check_state.get("message") or "")
@@ -793,49 +808,17 @@ def discover_cluster_gpu_capacity(kubeconfig: str | Path | None = None) -> int:
         return _dra_gpu_capacity(kubectl_cmd, _ready_schedulable_node_names(payload))
 
 
-def discover_live_gpu_usage(kubeconfig: str | Path | None = None) -> int:
-    kubectl_cmd = require_any_command("oc", "kubectl")
+def discover_live_gpu_usage(kubeconfig: str | Path | None = None) -> GpuUsage:
+    binary = require_any_command("oc", "kubectl")
     with use_kubeconfig(kubeconfig):
-        nodes = run_json_command([kubectl_cmd, "get", "nodes", "-o", "json"])
-        if not _legacy_gpu_capacity(nodes):
-            claims = _optional_json_command(
-                [kubectl_cmd, "get", "resourceclaim", "-A", "-o", "json"]
-            )
-            devices: set[tuple[str, str, str]] = set()
-            for claim in claims.get("items", []) or []:
-                allocation = (claim.get("status", {}) or {}).get("allocation", {}) or {}
-                allocation_devices = allocation.get("devices", {}) or {}
-                for result in allocation_devices.get("results", []) or []:
-                    if str(result.get("driver") or "") != _NVIDIA_DRA_GPU_DEVICE_CLASS:
-                        continue
-                    pool = str(result.get("pool") or "")
-                    device = str(result.get("device") or "")
-                    if pool and device:
-                        devices.add((_NVIDIA_DRA_GPU_DEVICE_CLASS, pool, device))
-            return len(devices)
-
-        payload = run_json_command([kubectl_cmd, "get", "pods", "-A", "-o", "json"])
-    total = 0
-    for item in payload.get("items", []) or []:
-        metadata = item.get("metadata", {}) or {}
-        if metadata.get("deletionTimestamp"):
-            continue
-        phase = str(item.get("status", {}).get("phase") or "")
-        if phase not in {"Pending", "Running"}:
-            continue
-        spec = item.get("spec", {}) or {}
-        for container in spec.get("containers", []) or []:
-            resources = container.get("resources", {}) or {}
-            requests = resources.get("requests", {}) or {}
-            limits = resources.get("limits", {}) or {}
-            raw_value = requests.get(
-                _NVIDIA_GPU_RESOURCE, limits.get(_NVIDIA_GPU_RESOURCE, 0)
-            )
-            try:
-                total += int(str(raw_value or "0"))
-            except ValueError:
-                continue
-    return total
+        nodes = run_json_command([binary, "get", "nodes", "-o", "json"])
+        pods = run_json_command([binary, "get", "pods", "-A", "-o", "json"]).get(
+            "items", []
+        )
+        if _legacy_gpu_capacity(nodes):
+            return GpuUsage.from_pods(pods)
+        claims = run_json_command([binary, "get", "resourceclaim", "-A", "-o", "json"])
+        return GpuUsage.from_claims(claims.get("items", []), pods)
 
 
 def ensure_cluster_queue_resources(
@@ -843,6 +826,7 @@ def ensure_cluster_queue_resources(
     namespace: str,
     cluster_name: str,
     gpu_capacity: int,
+    include_local_queue: bool = True,
 ) -> None:
     kubectl_cmd = require_any_command("oc", "kubectl")
     queue_name = cluster_queue_name(cluster_name)
@@ -882,12 +866,8 @@ def ensure_cluster_queue_resources(
                     }
                 ],
                 "admissionChecksStrategy": {
-                    "admissionChecks": [
-                        {
-                            "name": REMOTE_CAPACITY_ADMISSION_CHECK,
-                            "onFlavors": [DEFAULT_RESOURCE_FLAVOR],
-                        }
-                    ]
+                    # Platform operations request zero GPUs but share the same target.
+                    "admissionChecks": [{"name": REMOTE_CAPACITY_ADMISSION_CHECK}]
                 },
             },
         },
@@ -905,6 +885,10 @@ def ensure_cluster_queue_resources(
             "spec": {"clusterQueue": queue_name},
         },
     ]
+    if not include_local_queue:
+        documents = [
+            document for document in documents if document["kind"] != "LocalQueue"
+        ]
     manifest = yaml.safe_dump_all(documents, sort_keys=False)
     run_command([kubectl_cmd, "apply", "-f", "-"], input_text=manifest)
     success(
@@ -976,13 +960,20 @@ def _workload_setup_key(workload: dict[str, Any]) -> str:
 def _pipeline_run_payload(namespace: str, name: str) -> dict[str, Any] | None:
     kubectl_cmd = require_any_command("oc", "kubectl")
     result = run_command(
-        [kubectl_cmd, "get", "pipelinerun", name, "-n", namespace, "-o", "json"],
+        [
+            kubectl_cmd,
+            "get",
+            "pipelinerun",
+            name,
+            "-n",
+            namespace,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
         capture_output=True,
-        check=False,
     )
-    if result.returncode != 0:
-        return None
-    return json.loads(result.stdout or "{}")
+    return json.loads(result.stdout) if result.stdout.strip() else None
 
 
 def _pipeline_run_finished(payload: dict[str, Any] | None) -> bool:
@@ -1017,10 +1008,68 @@ def _workload_is_admitted(workload: dict[str, Any]) -> bool:
     )
 
 
+def remote_capacity_ready(workload: dict[str, Any]) -> bool:
+    return any(
+        item.get("name") == REMOTE_CAPACITY_ADMISSION_CHECK
+        and item.get("state") == "Ready"
+        for item in (workload.get("status", {}).get("admissionChecks") or [])
+    )
+
+
+def workload_can_start(workload: dict[str, Any]) -> bool:
+    if not _workload_is_admitted(workload):
+        return False
+    # Older ClusterQueues limited the check to GPU flavors and could admit a
+    # zero-GPU operation while an exclusive teardown held the same target.
+    labels = workload.get("metadata", {}).get("labels", {})
+    return labels.get(REQUESTED_GPUS_LABEL) != "0" or remote_capacity_ready(workload)
+
+
+def _capacity_held(workload):
+    # A Ready admission check commits quota before Kueue sets Admitted.
+    return _workload_is_admitted(workload) or remote_capacity_ready(workload)
+
+
+def exclusive_blocker(workload, cluster_workloads):
+    """Stop overtaking the first teardown, including across execution namespaces."""
+
+    def exclusive(item):
+        return (
+            item.get("metadata", {}).get("labels", {}).get("benchflow.io/action")
+            == "teardown"
+        )
+
+    if any(
+        exclusive(item) and _capacity_held(item)
+        for item in cluster_workloads
+        if item is not workload
+    ):
+        return "an exclusive platform teardown is running"
+    pending = sorted(
+        (item for item in cluster_workloads if not _capacity_held(item)),
+        key=_workload_creation_key,
+    )
+    barrier = next((item for item in pending if exclusive(item)), None)
+    if barrier is None:
+        return ""
+    if workload is barrier:
+        if pending[0] is not workload or any(
+            _capacity_held(item) for item in cluster_workloads
+        ):
+            return (
+                "exclusive platform teardown is waiting for all earlier users to drain"
+            )
+    elif _workload_creation_key(workload) >= _workload_creation_key(barrier):
+        return "an earlier exclusive platform teardown must finish"
+    return ""
+
+
 def _workload_needs_capacity_check(workload: dict[str, Any]) -> bool:
     """Return whether a quota-reserved workload is awaiting admission checks."""
-    return _workload_has_quota_reservation(workload) and not _workload_is_admitted(
-        workload
+    return (
+        not workload.get("metadata", {}).get("deletionTimestamp")
+        and _workload_has_quota_reservation(workload)
+        and not _capacity_held(workload)
     )
 
 
@@ -1061,6 +1110,22 @@ def _create_execution_from_workload(namespace: str, workload: dict[str, Any]) ->
     submitted = create_manifest(
         json.dumps(manifest, separators=(",", ":"), sort_keys=True), namespace
     )
+    # A cancellation may arrive while the API server is creating this run.
+    # Recheck the retained reservation before handing the execution to Tekton.
+    current = _workload_status(namespace, workload["metadata"]["name"])
+    if (
+        current is None
+        or current.get("metadata", {}).get("annotations", {}).get(_CANCEL_REQUEST)
+        == "true"
+    ):
+        from .orchestration.tekton import TektonOrchestrator
+
+        TektonOrchestrator().cancel(namespace, execution_name)
+    from .orchestration.matrix_payloads import (
+        adopt_matrix_run_plans_configmap,
+        matrix_run_plans_configmap_name_from_labels,
+    )
+
     adopt_matrix_run_plans_configmap(
         namespace=namespace,
         configmap_name=matrix_run_plans_configmap_name_from_labels(
@@ -1113,6 +1178,12 @@ def _patch_workload_check(
         if entry.get("name") != REMOTE_CAPACITY_ADMISSION_CHECK
     ]
     updated.append(desired)
+    # A name may be reused while a target-side claim is in flight. Never
+    # grant a replacement UID or overwrite another controller's newer status.
+    metadata = workload.get("metadata", {})
+    preconditions = {
+        key: metadata[key] for key in ("uid", "resourceVersion") if key in metadata
+    }
     run_command(
         [
             kubectl_cmd,
@@ -1125,16 +1196,21 @@ def _patch_workload_check(
             "--type",
             "merge",
             "-p",
-            json.dumps({"status": {"admissionChecks": updated}}),
-        ]
+            json.dumps(
+                {"metadata": preconditions, "status": {"admissionChecks": updated}}
+            ),
+        ],
+        capture_output=True,
     )
 
 
-def _workload_creation_key(workload: dict[str, Any]) -> tuple[str, str]:
+def _workload_creation_key(workload: dict[str, Any]) -> tuple[str, str, str, str]:
     metadata = workload.get("metadata", {}) or {}
     return (
         str(metadata.get("creationTimestamp") or ""),
         str(metadata.get("name") or ""),
+        str(metadata.get("namespace") or ""),
+        str(metadata.get("uid") or ""),
     )
 
 
@@ -1142,7 +1218,7 @@ def _cluster_active_setup_key(
     workloads: list[dict[str, Any]],
 ) -> tuple[str | None, str]:
     admitted_workloads = [
-        workload for workload in workloads if _workload_is_admitted(workload)
+        workload for workload in workloads if _capacity_held(workload)
     ]
     if not admitted_workloads:
         return None, ""
@@ -1185,13 +1261,20 @@ def _target_kubeconfig_for_workload(
     secret_name = target_secret_from_labels(labels)
     if not secret_name:
         return None
-    return _kubeconfig_path_for_secret(namespace, secret_name)
+    return _kubeconfig_path_for_secret(
+        os.environ.get("BENCHFLOW_CONTROL_NAMESPACE", namespace), secret_name
+    )
 
 
 def _reserve_node_exclusive_workload(
     namespace: str, workload: dict[str, Any]
 ) -> bool | None:
-    """Reserve and persist target affinity; None means standard placement."""
+    """Reserve whole nodes before admission. Standard placement needs no node leases."""
+    from .deployment_lifecycle import OWNER, OPERATION, reserve_owner_nodes
+
+    labels = workload["metadata"].get("labels", {})
+    if OWNER in labels or OPERATION in labels:
+        return reserve_owner_nodes(namespace, workload)
     configmap_name = _workload_submission_configmap_name(workload)
     configmap = _submission_configmap_payload(namespace, configmap_name)
     if configmap is None:
@@ -1199,35 +1282,18 @@ def _reserve_node_exclusive_workload(
             f"submission ConfigMap {configmap_name} was not found for node placement"
         )
     manifest = _manifest_from_submission_configmap(configmap)
-    param, plan, migrated = _run_plan_param(manifest)
-    if migrated:
-        _replace_submission_manifest(namespace, configmap, manifest)
-    if plan.deployment.runtime.placement.mode != "node-exclusive":
+    plan = _queued_run_plan(manifest)
+    if (
+        not plan.stages.deploy
+        or plan.deployment.runtime.placement.mode != "node-exclusive"
+    ):
         return None
+    from .kube import target_plan
 
-    kubeconfig_path = _target_kubeconfig_for_workload(namespace, workload)
-    original_target = plan.target_cluster
-    try:
-        target_plan = replace(
-            plan,
-            target_cluster=replace(
-                plan.target_cluster,
-                kubeconfig=str(kubeconfig_path or ""),
-            ),
-        )
-        allocated = reserve_nodes(target_plan)
-    finally:
-        if kubeconfig_path is not None:
-            kubeconfig_path.unlink(missing_ok=True)
-    if allocated is None:
-        return False
-
-    allocated = replace(allocated, target_cluster=original_target)
-    param["value"] = json.dumps(
-        allocated.to_dict(), separators=(",", ":"), sort_keys=True
-    )
-    _replace_submission_manifest(namespace, configmap, manifest)
-    return True
+    # The original RunPlan stays sealed. Apply reads these leases from the
+    # target's coordination namespace and binds the actual model affinity.
+    with target_plan(plan, as_runner=True) as scoped:
+        return reserve_nodes(scoped) is not None
 
 
 def _release_node_exclusive_workload(namespace: str, workload: dict[str, Any]) -> None:
@@ -1238,7 +1304,7 @@ def _release_node_exclusive_workload(namespace: str, workload: dict[str, Any]) -
     kubeconfig_path = _target_kubeconfig_for_workload(namespace, workload)
     try:
         release_reservation(
-            namespace=namespace,
+            namespace=labels.get("benchflow.io/coordination-namespace") or namespace,
             release=release,
             kubeconfig=str(kubeconfig_path or ""),
         )
@@ -1250,9 +1316,14 @@ def _release_node_exclusive_workload(namespace: str, workload: dict[str, Any]) -
 def _remove_node_exclusive_finalizer(namespace: str, workload: dict[str, Any]) -> None:
     metadata = workload.get("metadata", {}) or {}
     finalizers = list(metadata.get("finalizers", []) or [])
-    if NODE_EXCLUSIVE_FINALIZER not in finalizers:
+    managed = {
+        NODE_EXCLUSIVE_FINALIZER,
+        OWNER_WORKLOAD_FINALIZER,
+        PHYSICAL_ADMISSION_FINALIZER,
+    }
+    if not managed.intersection(finalizers):
         return
-    finalizers = [item for item in finalizers if item != NODE_EXCLUSIVE_FINALIZER]
+    finalizers = [item for item in finalizers if item not in managed]
     kubectl_cmd = require_any_command("oc", "kubectl")
     run_command(
         [
@@ -1264,7 +1335,18 @@ def _remove_node_exclusive_finalizer(namespace: str, workload: dict[str, Any]) -
             namespace,
             "--type=merge",
             "-p",
-            json.dumps({"metadata": {"finalizers": finalizers}}),
+            json.dumps(
+                {
+                    "metadata": {
+                        **{
+                            k: metadata[k]
+                            for k in ("uid", "resourceVersion")
+                            if k in metadata
+                        },
+                        "finalizers": finalizers,
+                    }
+                }
+            ),
         ]
     )
 
@@ -1274,25 +1356,273 @@ def _release_and_unfinalize_workload(namespace: str, workload: dict[str, Any]) -
     _remove_node_exclusive_finalizer(namespace, workload)
 
 
+def _controller_registry(namespace):
+    # Read a current namespace list before acknowledging readiness for a second
+    # authority. A projected volume can lag a completed namespace onboarding.
+    targets = config_data(namespace, TARGETS_NAME)
+    namespaces = config_data(namespace, NAMESPACES_NAME)
+    if targets is None or namespaces is None:
+        raise CommandError(
+            f"Missing BenchFlow registration in control namespace {namespace}"
+        )
+    try:
+        return sorted(namespaces), {
+            name: json.loads(value) for name, value in targets.items()
+        }
+    except ValueError as exc:
+        raise CommandError(f"Invalid target registration in {namespace}") from exc
+
+
+def _physical_request(authority, workload):
+    from .deployment_lifecycle import OWNER, OPERATION
+
+    metadata = workload["metadata"]
+    labels = metadata.get("labels", {})
+    return Reservation(
+        authority=authority,
+        uid=metadata["uid"],
+        name=metadata["name"],
+        namespace=metadata["namespace"],
+        created=metadata.get("creationTimestamp", ""),
+        gpus=_workload_requests_gpus(workload),
+        setup=_workload_setup_key(workload),
+        exclusive=labels.get("benchflow.io/action") == "teardown",
+        release=labels.get(POD_RELEASE, ""),
+        release_namespace=labels.get(RELEASE_NAMESPACE, ""),
+        execution=_workload_execution_name(workload),
+        owner=labels.get(OWNER, ""),
+        operation=labels.get(OPERATION, ""),
+    )
+
+
+def _sync_target(admission, workloads, retired):
+    from .deployment_lifecycle import reservation_owner_uses_target
+
+    active, held, waiting = {}, {}, {}
+    for workload in workloads:
+        reservation = _physical_request(admission.authority, workload)
+        uid = reservation.uid
+        active[uid] = reservation, _workload_has_quota_reservation(workload)
+        if _capacity_held(workload):
+            held[uid] = reservation
+        elif reservation.exclusive:
+            waiting[uid] = reservation
+    admission.sync(
+        active, held, waiting, retired, _workload_status, reservation_owner_uses_target
+    )
+
+
+def _protect_target_workload(namespace, workload):
+    # Enroll at the controller to support older submitting clients and controllers.
+    meta = workload["metadata"]
+    finalizers = meta.get("finalizers", [])
+    if PHYSICAL_ADMISSION_FINALIZER in finalizers:
+        return
+    patch = {
+        "metadata": {
+            "uid": meta["uid"],
+            "resourceVersion": meta["resourceVersion"],
+            "finalizers": [*finalizers, PHYSICAL_ADMISSION_FINALIZER],
+        }
+    }
+    result = run_json_command(
+        [
+            require_any_command("oc", "kubectl"),
+            "patch",
+            "workload",
+            meta["name"],
+            "-n",
+            namespace,
+            "--type=merge",
+            "-p",
+            json.dumps(patch),
+            "-o",
+            "json",
+        ]
+    )
+    workload["metadata"] = result["metadata"]
+
+
+def _retry_capacity(workload, message, default_namespace):
+    _patch_workload_check(
+        workload["metadata"].get("namespace") or default_namespace,
+        workload,
+        state="Retry",
+        message=message,
+        requeue_after_seconds=30,
+    )
+
+
+def _reconcile_target(control, cluster_name, registration, workloads, retired):
+    awaiting = [
+        w
+        for w in sorted(workloads, key=_workload_creation_key)
+        if _workload_needs_capacity_check(w)
+    ]
+    authority = registration.get("authority_uid")
+    if not awaiting and not authority:
+        return
+    path = None
+    try:
+        secret = registration.get("secret", "")
+        if secret:
+            path = _kubeconfig_path_for_secret(control, secret)
+        admission = None
+        if authority:
+            admission = TargetAdmission(
+                registration["coordination_namespace"], authority, path
+            )
+            _sync_target(admission, workloads, retired)
+        if awaiting:
+            _admit_wave(
+                control, cluster_name, secret, workloads, awaiting, path, admission
+            )
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
+
+
+def _admit_wave(control, cluster_name, secret, workloads, awaiting, path, admission):
+    active_key, error = _cluster_active_setup_key(workloads)
+    if error:
+        for workload in awaiting:
+            _retry_capacity(workload, error, control)
+        return
+    capacity = discover_cluster_gpu_capacity(path)
+    usage = discover_live_gpu_usage(path) if capacity else GpuUsage()
+    available = max(0, capacity - usage.total)
+    head = awaiting[0]
+    head_requested = _workload_requests_gpus(head)
+    head_fits = available >= head_requested
+    wave_key = _workload_setup_key(head) if active_key is None else active_key
+    wave_label = wave_key or "<unspecified>"
+    for workload in awaiting:
+        namespace = workload["metadata"].get("namespace") or control
+        requested = _workload_requests_gpus(workload)
+        reason = exclusive_blocker(workload, workloads)
+        if target_secret_from_labels(workload["metadata"].get("labels")) != secret:
+            reason = "reservation credentials differ from the registered target"
+        elif not reason and active_key is None and not head_fits:
+            reason = (
+                f"target cluster {cluster_name} currently has {available}/{capacity} GPU(s) free; "
+                f"head-of-line workload requires {head_requested}"
+                if workload is head
+                else f"target cluster {cluster_name} is waiting for head-of-line setup key {wave_label}"
+            )
+        elif not reason and _workload_setup_key(workload) != wave_key:
+            state = (
+                "is locked to"
+                if active_key is not None
+                else "is waiting for head-of-line setup key"
+            )
+            reason = f"target cluster {cluster_name} {state} {wave_label}"
+        elif not reason and requested > available:
+            reason = f"target cluster {cluster_name} currently has {available}/{capacity} GPU(s) free; workload requires {requested}"
+        request = None
+        if not reason and admission:
+            _protect_target_workload(namespace, workload)
+            request = _physical_request(admission.authority, workload)
+            reason = admission.reserve(request, capacity, usage)
+        if reason:
+            _retry_capacity(workload, reason, control)
+            continue
+        try:
+            if _reserve_node_exclusive_workload(namespace, workload) is False:
+                reason = "target cluster has insufficient free whole nodes in the requested BenchFlow placement pool"
+        except (CommandError, ValidationError) as exc:
+            reason = f"queued execution is invalid: {exc}"
+        if reason:
+            _retry_capacity(workload, reason, control)
+            if request:
+                admission.release(request)
+            continue
+        _patch_workload_check(
+            namespace,
+            workload,
+            state="Ready",
+            message=f"target cluster {cluster_name} has {available} GPU(s) available for a {requested}-GPU workload using setup key {wave_label}",
+        )
+        available -= requested
+
+
 def run_remote_capacity_controller(
     *,
     namespace: str,
     poll_interval_seconds: int = 10,
 ) -> None:
     step(f"Starting BenchFlow remote capacity controller for namespace {namespace}")
+    from .deployment_lifecycle import (
+        recover_platform_operations,
+        reconcile_owner_workload,
+    )
+
+    control_namespace = namespace
+    workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bflow-platform")
+    jobs = {}
+
+    def submit(key, action, owner):
+        if key in jobs and not jobs[key].done():
+            return
+        jobs[key] = workers.submit(action, owner)
+
     while True:
         try:
             _patch_admission_check_active(REMOTE_CAPACITY_ADMISSION_CHECK)
+            for key, job in list(jobs.items()):
+                if job.done():
+                    if error := job.exception():
+                        warning(f"Platform operation {key} will retry: {error}")
+                    del jobs[key]
+            namespaces, registrations = _controller_registry(control_namespace)
+            for ns in namespaces:
+                recover_platform_operations(ns, submit)
             active_workloads: list[dict[str, Any]] = []
+            retired = set()
+            failed_targets = set()
             for workload in sorted(
-                list_reservation_workloads(namespace),
+                (
+                    workload
+                    for ns in namespaces
+                    for workload in list_reservation_workloads(ns)
+                ),
                 key=_workload_creation_key,
             ):
                 metadata = workload.get("metadata", {}) or {}
+                namespace = str(metadata.get("namespace") or control_namespace)
                 workload_name = str(metadata.get("name") or "")
                 labels = metadata.get("labels", {}) or {}
+                try:
+                    cancelled_before_start = _cancel_started_execution(
+                        namespace, workload
+                    )
+                    owned = reconcile_owner_workload(namespace, workload)
+                except (CommandError, ValidationError) as exc:
+                    warning(
+                        f"Keeping reservation {workload_name} until owner reconciliation succeeds: {exc}"
+                    )
+                    failed_targets.add(queue_name_from_labels(labels))
+                    owned = True
+                if owned is True:
+                    active_workloads.append(workload)
+                    continue
+                if owned is False:
+                    retired.add(metadata.get("uid"))
+                    continue
                 if metadata.get("deletionTimestamp"):
+                    execution = _workload_execution_name(workload)
+                    if execution and _cancel_active_run(
+                        namespace,
+                        execution,
+                        _pipeline_run_payload(namespace, execution),
+                    ):
+                        active_workloads.append(workload)
+                        continue
                     _release_and_unfinalize_workload(namespace, workload)
+                    retired.add(metadata.get("uid"))
+                    continue
+                if cancelled_before_start:
+                    _remove_cancelled_submission(namespace, workload)
+                    retired.add(metadata.get("uid"))
                     continue
                 execution_name = _workload_execution_name(workload)
                 payload = None
@@ -1307,6 +1637,7 @@ def run_remote_capacity_controller(
                         )
                         _release_and_unfinalize_workload(namespace, workload)
                         delete_reservation_workload(namespace, workload_name)
+                        retired.add(metadata.get("uid"))
                         continue
 
                     if payload is None:
@@ -1323,9 +1654,10 @@ def run_remote_capacity_controller(
                             )
                             _release_and_unfinalize_workload(namespace, workload)
                             delete_reservation_workload(namespace, workload_name)
+                            retired.add(metadata.get("uid"))
                             continue
 
-                if _workload_is_admitted(workload):
+                if workload_can_start(workload):
                     if execution_name and payload is None:
                         try:
                             _create_execution_from_workload(namespace, workload)
@@ -1342,156 +1674,26 @@ def run_remote_capacity_controller(
                 cluster_name = queue_name_from_labels(labels)
                 workloads_by_cluster.setdefault(cluster_name, []).append(workload)
 
-            for cluster_name, cluster_workloads in sorted(workloads_by_cluster.items()):
-                awaiting_checks = [
-                    workload
-                    for workload in sorted(
-                        cluster_workloads, key=_workload_creation_key
-                    )
-                    if _workload_needs_capacity_check(workload)
-                ]
-                if not awaiting_checks:
+            for cluster_name in sorted(
+                registrations.keys() | workloads_by_cluster.keys()
+            ):
+                if cluster_name in failed_targets:
                     continue
-
-                active_key, active_key_error = _cluster_active_setup_key(
-                    cluster_workloads
-                )
-                if active_key_error:
-                    for workload in awaiting_checks:
-                        _patch_workload_check(
-                            namespace,
-                            workload,
-                            state="Retry",
-                            message=active_key_error,
-                            requeue_after_seconds=30,
-                        )
-                    continue
-
-                queue_head = awaiting_checks[0]
-                queue_head_key = _workload_setup_key(queue_head)
-                queue_head_requested = _workload_requests_gpus(queue_head)
-                queue_head_labels = (queue_head.get("metadata", {}) or {}).get(
-                    "labels", {}
-                ) or {}
-                kubeconfig_secret = target_secret_from_labels(queue_head_labels) or (
-                    "" if cluster_name == LOCAL_CLUSTER_QUEUE else cluster_name
-                )
-                kubeconfig_path: Path | None = None
+                workloads = workloads_by_cluster.get(cluster_name, [])
                 try:
-                    if kubeconfig_secret:
-                        kubeconfig_path = _kubeconfig_path_for_secret(
-                            namespace, kubeconfig_secret
+                    if cluster_name not in registrations:
+                        raise CommandError(
+                            f"Target {cluster_name!r} is not registered in {control_namespace}"
                         )
-                    capacity = discover_cluster_gpu_capacity(kubeconfig_path)
-                    usage = discover_live_gpu_usage(kubeconfig_path)
-                except CommandError as exc:
-                    for workload in awaiting_checks:
-                        _patch_workload_check(
-                            namespace,
-                            workload,
-                            state="Retry",
-                            message=str(exc),
-                            requeue_after_seconds=30,
-                        )
-                    continue
-                finally:
-                    if kubeconfig_path is not None and kubeconfig_path.exists():
-                        kubeconfig_path.unlink(missing_ok=True)
-
-                available = max(0, capacity - usage)
-                wave_key = active_key if active_key is not None else queue_head_key
-                wave_key_label = wave_key or "<unspecified>"
-                queue_head_fits = available >= queue_head_requested
-
-                for workload in awaiting_checks:
-                    requested = _workload_requests_gpus(workload)
-                    workload_key = _workload_setup_key(workload)
-
-                    if active_key is None and not queue_head_fits:
-                        if workload is queue_head:
-                            message = (
-                                f"target cluster {cluster_name} currently has {available}/{capacity} GPU(s) "
-                                f"free; head-of-line workload requires {queue_head_requested}"
-                            )
-                        else:
-                            message = (
-                                f"target cluster {cluster_name} is waiting for head-of-line "
-                                f"setup key {wave_key_label}"
-                            )
-                        _patch_workload_check(
-                            namespace,
-                            workload,
-                            state="Retry",
-                            message=message,
-                            requeue_after_seconds=30,
-                        )
-                        continue
-
-                    if workload_key != wave_key:
-                        reason = (
-                            "is locked to"
-                            if active_key is not None
-                            else "is waiting for head-of-line setup key"
-                        )
-                        _patch_workload_check(
-                            namespace,
-                            workload,
-                            state="Retry",
-                            message=(
-                                f"target cluster {cluster_name} {reason} {wave_key_label}"
-                            ),
-                            requeue_after_seconds=30,
-                        )
-                        continue
-
-                    if available >= requested:
-                        try:
-                            placement_reserved = _reserve_node_exclusive_workload(
-                                namespace, workload
-                            )
-                        except (CommandError, ValidationError) as exc:
-                            _patch_workload_check(
-                                namespace,
-                                workload,
-                                state="Retry",
-                                message=f"queued execution is invalid: {exc}",
-                                requeue_after_seconds=30,
-                            )
-                            continue
-                        if placement_reserved is False:
-                            _patch_workload_check(
-                                namespace,
-                                workload,
-                                state="Retry",
-                                message=(
-                                    "target cluster has insufficient free whole nodes "
-                                    "in the requested BenchFlow placement pool"
-                                ),
-                                requeue_after_seconds=30,
-                            )
-                            continue
-                        _patch_workload_check(
-                            namespace,
-                            workload,
-                            state="Ready",
-                            message=(
-                                f"target cluster {cluster_name} has {available} GPU(s) available "
-                                f"for a {requested}-GPU workload using setup key {wave_key_label}"
-                            ),
-                        )
-                        available -= requested
-                        continue
-
-                    _patch_workload_check(
-                        namespace,
-                        workload,
-                        state="Retry",
-                        message=(
-                            f"target cluster {cluster_name} currently has {available}/{capacity} GPU(s) "
-                            f"free; workload requires {requested}"
-                        ),
-                        requeue_after_seconds=30,
+                    _reconcile_target(
+                        control_namespace,
+                        cluster_name,
+                        registrations[cluster_name],
+                        workloads,
+                        retired,
                     )
+                except (CommandError, ValidationError) as exc:
+                    warning(f"Target {cluster_name} admission will retry: {exc}")
         except CommandError as exc:
             warning(f"remote capacity controller reconciliation failed: {exc}")
         time.sleep(max(1, int(poll_interval_seconds)))

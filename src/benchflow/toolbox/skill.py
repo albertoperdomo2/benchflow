@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from importlib import metadata, resources
 from pathlib import Path
 
-from ..models import ValidationError
+from ..contracts.models import ValidationError
 
 
 SKILL_NAME = "benchflow"

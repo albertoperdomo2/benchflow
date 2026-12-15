@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from benchflow.features import runtime_artifacts
 from benchflow import artifacts
 from benchflow.loaders import load_deployment_profile
 from benchflow.models import RuntimeArtifactDirectorySpec, ValidationError
@@ -84,9 +85,9 @@ def test_collect_runtime_artifact_directory(monkeypatch, tmp_path: Path) -> None
         (target_dir / "oracle-trace-engine.jsonl").write_text("{}\n")
         return SimpleNamespace(returncode=0, stdout="")
 
-    monkeypatch.setattr(artifacts, "run_command", fake_run_command)
+    monkeypatch.setattr(runtime_artifacts, "run_command", fake_run_command)
 
-    count = artifacts._collect_runtime_artifact_directory(
+    count = runtime_artifacts.collect_runtime_artifact_directory(
         "oc",
         "benchflow",
         "model-pod",
@@ -115,13 +116,13 @@ def test_collect_runtime_artifact_directory_is_optional(
     monkeypatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(
-        artifacts,
+        runtime_artifacts,
         "run_command",
         lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout=""),
     )
 
     assert (
-        artifacts._collect_runtime_artifact_directory(
+        runtime_artifacts.collect_runtime_artifact_directory(
             "oc",
             "benchflow",
             "model-pod",

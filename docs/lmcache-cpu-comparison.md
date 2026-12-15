@@ -54,21 +54,21 @@ export BENCHFLOW_IMAGE=ghcr.io/albertoperdomo2/benchflow:v0.10.0
 export VLLM_LMCACHE_IMAGE=quay.io/rh-ee-aperdomo/vllm:vllm-0.32.0-lmcache-0.5.7
 
 bflow experiment validate experiments/rhoai/offloading/lmcache-cpu-qwen36.yaml \
-  --runtime-image "$VLLM_LMCACHE_IMAGE"
+  --set overrides.images.runtime="$VLLM_LMCACHE_IMAGE"
 bflow experiment validate experiments/rhoai/offloading/lmcache-cpu-256g.yaml \
-  --runtime-image "$VLLM_LMCACHE_IMAGE"
+  --set overrides.images.runtime="$VLLM_LMCACHE_IMAGE"
 
 bflow experiment run experiments/rhoai/offloading/lmcache-cpu-qwen36.yaml \
-  --runtime-image "$VLLM_LMCACHE_IMAGE" \
+  --set overrides.images.runtime="$VLLM_LMCACHE_IMAGE" \
   --benchflow-image "$BENCHFLOW_IMAGE" \
-  --target-kubeconfig /Users/aperdomo/workspace/redhat/clusters/psap-diadochos-h100/auth/kubeconfig \
+  --cluster psap-diadochos-h100 \
   --follow
 
 # After Qwen and its cleanup complete:
 bflow experiment run experiments/rhoai/offloading/lmcache-cpu-256g.yaml \
-  --runtime-image "$VLLM_LMCACHE_IMAGE" \
+  --set overrides.images.runtime="$VLLM_LMCACHE_IMAGE" \
   --benchflow-image "$BENCHFLOW_IMAGE" \
-  --target-kubeconfig /Users/aperdomo/workspace/redhat/clusters/psap-diadochos-h100/auth/kubeconfig \
+  --cluster psap-diadochos-h100 \
   --follow
 ```
 

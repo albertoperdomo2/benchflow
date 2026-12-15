@@ -18,11 +18,14 @@ dependencies = [
   "mlflow==3.12.0",
   "certifi==2025.7.9",
   "datasets==4.8.4",
+  "huggingface-hub>=0.25.0,<2",
   "mistral-common",
   "rich>=13.9.0",
 ]
 
 [project.optional-dependencies]
+figures = ["plotly>=6.1.1", "kaleido>=1.1,<2"]
+docs = ["Sphinx>=8.1,<9", "sphinx-rtd-theme>=3,<4"]
 aiperf = [
   "aiperf==0.12.0",
 ]
@@ -37,6 +40,10 @@ dev = [
 [project.scripts]
 bflow = "benchflow.cli:main"
 
+[tool.ruff.lint]
+# Keep the same Pyflakes and pycodestyle checks across developer and CI versions.
+select = ["E4", "E7", "E9", "F"]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 
@@ -46,12 +53,16 @@ where = ["src"]
 [tool.setuptools.package-data]
 "benchflow" = [
   "assets/**/*.yaml",
+  "assets/**/*.yml",
   "assets/**/*.json",
   "assets/**/*.j2",
+  "assets/reporting/*.css",
   "assets/**/*.md",
   "assets/images/vllm-lmcache/Containerfile",
   "assets/images/vllm-lmcache/*.py",
   "assets/images/vllm-mooncake/Containerfile",
   "assets/images/vllm-mooncake/*.py",
 ]
-"benchflow.benchmark.processor" = ["config/*.yaml"]
+
+[tool.setuptools.exclude-package-data]
+"benchflow" = ["assets/**/*.experimental.yaml", "assets/**/*.experimental.yml"]

@@ -3,12 +3,17 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from .install import BootstrapContext
 from .cluster import CommandError
 from .ui import detail, emit, step, success, warning
 
 
 def print_olm_diagnostics(
-    installer: Any, *, subscription_name: str, namespace: str, catalog_source: str
+    ctx: BootstrapContext,
+    *,
+    subscription_name: str,
+    namespace: str,
+    catalog_source: str,
 ) -> None:
     warning("Operator OLM diagnostics")
     for argv in (
@@ -26,19 +31,23 @@ def print_olm_diagnostics(
         ],
         ["get", "pods", "-n", "openshift-operator-lifecycle-manager"],
     ):
-        result = installer._oc(*argv, check=False)
+        result = ctx._oc(*argv, check=False)
         output = result.stdout or result.stderr or ""
         if output:
             emit(output, end="" if output.endswith("\n") else "\n", stderr=True)
 
 
 def wait_for_subscription_current_csv(
-    installer: Any, *, subscription_name: str, namespace: str, timeout_seconds: int
+    ctx: BootstrapContext,
+    *,
+    subscription_name: str,
+    namespace: str,
+    timeout_seconds: int,
 ) -> str:
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
         try:
-            subscription = installer._oc_json(
+            subscription = ctx._oc_json(
                 "get",
                 "subscription",
                 subscription_name,
@@ -75,13 +84,13 @@ def wait_for_subscription_current_csv(
 
 
 def get_subscription(
-    installer: Any,
+    ctx: BootstrapContext,
     *,
     subscription_name: str,
     namespace: str,
     description: str | None = None,
 ) -> dict[str, Any]:
-    return installer._oc_json(
+    return ctx._oc_json(
         "get",
         "subscription",
         subscription_name,
@@ -92,8 +101,8 @@ def get_subscription(
     )
 
 
-def get_packagemanifest(installer: Any, package_name: str) -> dict[str, Any]:
-    return installer._oc_json(
+def get_packagemanifest(ctx: BootstrapContext, package_name: str) -> dict[str, Any]:
+    return ctx._oc_json(
         "get",
         "packagemanifest",
         package_name,
@@ -104,8 +113,8 @@ def get_packagemanifest(installer: Any, package_name: str) -> dict[str, Any]:
     )
 
 
-def default_channel_for_package(installer: Any, package_name: str) -> str:
-    package = get_packagemanifest(installer, package_name)
+def default_channel_for_package(ctx: BootstrapContext, package_name: str) -> str:
+    package = get_packagemanifest(ctx, package_name)
     channel = package.get("status", {}).get("defaultChannel", "")
     if not channel:
         raise CommandError(
@@ -114,8 +123,10 @@ def default_channel_for_package(installer: Any, package_name: str) -> str:
     return str(channel)
 
 
-def catalog_source_for_package(installer: Any, package_name: str) -> tuple[str, str]:
-    package = get_packagemanifest(installer, package_name)
+def catalog_source_for_package(
+    ctx: BootstrapContext, package_name: str
+) -> tuple[str, str]:
+    package = get_packagemanifest(ctx, package_name)
     status = package.get("status", {}) or {}
     catalog_source = status.get("catalogSource", "")
     catalog_namespace = status.get("catalogSourceNamespace", "")
@@ -126,8 +137,10 @@ def catalog_source_for_package(installer: Any, package_name: str) -> tuple[str, 
     return str(catalog_source), str(catalog_namespace)
 
 
-def operatorgroups_in_namespace(installer: Any, namespace: str) -> list[dict[str, Any]]:
-    operatorgroups = installer._oc_json(
+def operatorgroups_in_namespace(
+    ctx: BootstrapContext, namespace: str
+) -> list[dict[str, Any]]:
+    operatorgroups = ctx._oc_json(
         "get",
         "operatorgroup",
         "-n",
@@ -139,9 +152,9 @@ def operatorgroups_in_namespace(installer: Any, namespace: str) -> list[dict[str
 
 
 def reuse_or_create_operatorgroup(
-    installer: Any, *, namespace: str, operatorgroup_name: str
+    ctx: BootstrapContext, *, namespace: str, operatorgroup_name: str
 ) -> bool:
-    operatorgroups = operatorgroups_in_namespace(installer, namespace)
+    operatorgroups = operatorgroups_in_namespace(ctx, namespace)
     if not operatorgroups:
         return False
 
@@ -170,7 +183,7 @@ def reuse_or_create_operatorgroup(
 
 
 def install_operator_from_package(
-    installer: Any,
+    ctx: BootstrapContext,
     *,
     package_name: str,
     namespace: str,
@@ -178,15 +191,13 @@ def install_operator_from_package(
     operatorgroup_name: str,
     asset_path: str,
 ) -> str:
-    channel = default_channel_for_package(installer, package_name)
-    catalog_source, catalog_namespace = catalog_source_for_package(
-        installer, package_name
-    )
-    installer.ensure_namespace(namespace)
+    channel = default_channel_for_package(ctx, package_name)
+    catalog_source, catalog_namespace = catalog_source_for_package(ctx, package_name)
+    ctx.ensure_namespace(namespace)
     has_existing_operatorgroup = reuse_or_create_operatorgroup(
-        installer, namespace=namespace, operatorgroup_name=operatorgroup_name
+        ctx, namespace=namespace, operatorgroup_name=operatorgroup_name
     )
-    documents = installer._render_asset_documents(
+    documents = ctx._render_asset_documents(
         asset_path,
         {
             "OPERATOR_NAMESPACE": namespace,
@@ -204,21 +215,21 @@ def install_operator_from_package(
             for document in documents
             if document.get("kind") != "OperatorGroup"
         ]
-    installer._apply_documents(
+    ctx._apply_documents(
         documents,
         namespace=None,
         description=f"installing operator package {package_name}",
     )
     step(f"Waiting for the {package_name} subscription to resolve")
     csv_name = wait_for_subscription_current_csv(
-        installer,
+        ctx,
         subscription_name=subscription_name,
         namespace=namespace,
         timeout_seconds=600,
     )
     step(f"Waiting for CSV {csv_name} to succeed")
     wait_for_csv_succeeded(
-        installer,
+        ctx,
         subscription_name=subscription_name,
         namespace=namespace,
         csv_name=csv_name,
@@ -230,7 +241,7 @@ def install_operator_from_package(
 
 
 def approve_pending_installplan(
-    installer: Any,
+    ctx: BootstrapContext,
     *,
     subscription_name: str,
     namespace: str,
@@ -238,7 +249,7 @@ def approve_pending_installplan(
     catalog_source: str,
     expected_csv_name: str | None = None,
 ) -> None:
-    subscription = installer._oc_json(
+    subscription = ctx._oc_json(
         "get",
         "subscription",
         subscription_name,
@@ -269,7 +280,7 @@ def approve_pending_installplan(
     if not installplan_name:
         return
 
-    installplan = installer._oc_json(
+    installplan = ctx._oc_json(
         "get",
         "installplan",
         installplan_name,
@@ -283,7 +294,7 @@ def approve_pending_installplan(
         if expected_csv_name is not None:
             if str(csv_name) != expected_csv_name:
                 print_olm_diagnostics(
-                    installer,
+                    ctx,
                     subscription_name=subscription_name,
                     namespace=namespace,
                     catalog_source=catalog_source,
@@ -294,7 +305,7 @@ def approve_pending_installplan(
             continue
         if not str(csv_name).startswith(csv_prefix):
             print_olm_diagnostics(
-                installer,
+                ctx,
                 subscription_name=subscription_name,
                 namespace=namespace,
                 catalog_source=catalog_source,
@@ -304,7 +315,7 @@ def approve_pending_installplan(
             )
 
     step(f"Approving pending InstallPlan {installplan_name}")
-    installer._oc(
+    ctx._oc(
         "patch",
         "installplan",
         installplan_name,
@@ -321,7 +332,7 @@ def approve_pending_installplan(
 
 
 def wait_for_csv_succeeded(
-    installer: Any,
+    ctx: BootstrapContext,
     *,
     subscription_name: str,
     namespace: str,
@@ -334,7 +345,7 @@ def wait_for_csv_succeeded(
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
         approve_pending_installplan(
-            installer,
+            ctx,
             subscription_name=subscription_name,
             namespace=namespace,
             csv_prefix=csv_prefix,
@@ -342,7 +353,7 @@ def wait_for_csv_succeeded(
             expected_csv_name=expected_csv_name,
         )
         try:
-            csv = installer._oc_json(
+            csv = ctx._oc_json(
                 "get",
                 "csv",
                 csv_name,
@@ -360,7 +371,7 @@ def wait_for_csv_succeeded(
         time.sleep(5)
 
     print_olm_diagnostics(
-        installer,
+        ctx,
         subscription_name=subscription_name,
         namespace=namespace,
         catalog_source=catalog_source,
@@ -368,28 +379,28 @@ def wait_for_csv_succeeded(
     raise CommandError(f"timed out waiting for CSV {csv_name} to reach Succeeded")
 
 
-def install_accelerator_prerequisites(installer: Any) -> None:
+def install_accelerator_prerequisites(ctx: BootstrapContext) -> None:
     step("Installing accelerator prerequisites for GPU inference")
-    install_nfd_operator_and_instance(installer)
-    install_gpu_operator_and_cluster_policy(installer)
+    install_nfd_operator_and_instance(ctx)
+    install_gpu_operator_and_cluster_policy(ctx)
 
 
-def nfd_ready(installer: Any) -> bool:
-    return installer._resource_exists(
+def nfd_ready(ctx: BootstrapContext) -> bool:
+    return ctx._resource_exists(
         "get",
         "nodefeaturediscovery.nfd.openshift.io",
         "nfd-instance",
         "-n",
-        installer.nfd_namespace,
+        ctx.nfd_namespace,
     )
 
 
-def gpu_operator_ready(installer: Any) -> bool:
-    if not installer._resource_exists(
+def gpu_operator_ready(ctx: BootstrapContext) -> bool:
+    if not ctx._resource_exists(
         "get", "clusterpolicy.nvidia.com", "gpu-cluster-policy"
     ):
         return False
-    cluster_policy = installer._oc_json(
+    cluster_policy = ctx._oc_json(
         "get",
         "clusterpolicy.nvidia.com",
         "gpu-cluster-policy",
@@ -400,74 +411,74 @@ def gpu_operator_ready(installer: Any) -> bool:
     return status.lower() == "ready"
 
 
-def install_nfd_operator_and_instance(installer: Any) -> None:
-    if nfd_ready(installer):
+def install_nfd_operator_and_instance(ctx: BootstrapContext) -> None:
+    if nfd_ready(ctx):
         success("Node Feature Discovery instance already present")
         return
     install_operator_from_package(
-        installer,
-        package_name=installer.nfd_package_name,
-        namespace=installer.nfd_namespace,
+        ctx,
+        package_name=ctx.nfd_package_name,
+        namespace=ctx.nfd_namespace,
         subscription_name="nfd",
         operatorgroup_name="nfd",
         asset_path="operators/nfd/operator.yaml",
     )
-    installer._wait_for_resource(
+    ctx._wait_for_resource(
         resource="crd/nodefeaturediscoveries.nfd.openshift.io",
         namespace=None,
         timeout_seconds=600,
         label="CRD nodefeaturediscoveries.nfd.openshift.io",
     )
     step("Applying the Node Feature Discovery instance")
-    installer._apply_asset_documents(
+    ctx._apply_asset_documents(
         "operators/nfd/instance.yaml",
         namespace=None,
         description="applying NodeFeatureDiscovery instance",
-        variables=installer._base_asset_variables(),
+        variables=ctx._base_asset_variables(),
     )
     success("Node Feature Discovery operator and instance are present")
 
 
-def install_gpu_operator_and_cluster_policy(installer: Any) -> None:
-    if gpu_operator_ready(installer):
+def install_gpu_operator_and_cluster_policy(ctx: BootstrapContext) -> None:
+    if gpu_operator_ready(ctx):
         success("NVIDIA GPU ClusterPolicy already present and ready")
         return
     install_operator_from_package(
-        installer,
-        package_name=installer.gpu_operator_package_name,
-        namespace=installer.gpu_operator_namespace,
+        ctx,
+        package_name=ctx.gpu_operator_package_name,
+        namespace=ctx.gpu_operator_namespace,
         subscription_name="gpu-operator-certified",
         operatorgroup_name="gpu-operator-certified",
         asset_path="operators/gpu/operator.yaml",
     )
-    installer._wait_for_resource(
+    ctx._wait_for_resource(
         resource="crd/clusterpolicies.nvidia.com",
         namespace=None,
         timeout_seconds=600,
         label="CRD clusterpolicies.nvidia.com",
     )
     step("Applying the NVIDIA GPU ClusterPolicy")
-    installer._apply_asset_documents(
+    ctx._apply_asset_documents(
         "operators/gpu/cluster-policy.yaml",
         namespace=None,
         description="applying NVIDIA GPU ClusterPolicy",
-        variables=installer._base_asset_variables(),
+        variables=ctx._base_asset_variables(),
     )
     success("NVIDIA GPU Operator and ClusterPolicy are present")
 
 
-def install_tekton_if_needed(installer: Any) -> None:
-    if installer.tekton_ready():
+def install_tekton_if_needed(ctx: BootstrapContext) -> None:
+    if ctx.tekton_ready():
         success("Tekton CRDs already present")
         return
 
     step(
-        f"Installing OpenShift Pipelines operator in {installer.pipelines_operator_namespace}"
+        f"Installing OpenShift Pipelines operator in {ctx.pipelines_operator_namespace}"
     )
-    installer._apply_documents(
-        installer._render_asset_documents(
+    ctx._apply_documents(
+        ctx._render_asset_documents(
             "operators/tekton/subscription.yaml",
-            {"TEKTON_CHANNEL": installer.options.tekton_channel},
+            {"TEKTON_CHANNEL": ctx.options.tekton_channel},
         ),
         namespace=None,
         description="applying OpenShift Pipelines subscription",
@@ -475,16 +486,16 @@ def install_tekton_if_needed(installer: Any) -> None:
 
     step("Waiting for the Tekton subscription to resolve")
     tekton_csv = wait_for_subscription_current_csv(
-        installer,
+        ctx,
         subscription_name="openshift-pipelines-operator",
-        namespace=installer.pipelines_operator_namespace,
+        namespace=ctx.pipelines_operator_namespace,
         timeout_seconds=600,
     )
     step(f"Waiting for CSV {tekton_csv} to succeed")
     wait_for_csv_succeeded(
-        installer,
+        ctx,
         subscription_name="openshift-pipelines-operator",
-        namespace=installer.pipelines_operator_namespace,
+        namespace=ctx.pipelines_operator_namespace,
         csv_name=tekton_csv,
         timeout_seconds=600,
         csv_prefix="openshift-pipelines-operator-rh.",
@@ -497,7 +508,7 @@ def install_tekton_if_needed(installer: Any) -> None:
         "crd/pipelines.tekton.dev",
         "crd/pipelineruns.tekton.dev",
     ):
-        installer._wait_for_resource(
+        ctx._wait_for_resource(
             resource=crd_name,
             namespace=None,
             timeout_seconds=600,
@@ -510,44 +521,42 @@ def install_tekton_if_needed(installer: Any) -> None:
         "serviceaccount/tekton-events-controller",
         "serviceaccount/tekton-pipelines-webhook",
     ):
-        installer._wait_for_resource(
+        ctx._wait_for_resource(
             resource=sa_name,
-            namespace=installer.pipelines_runtime_namespace,
+            namespace=ctx.pipelines_runtime_namespace,
             timeout_seconds=600,
-            label=f"{sa_name} in namespace {installer.pipelines_runtime_namespace}",
+            label=f"{sa_name} in namespace {ctx.pipelines_runtime_namespace}",
         )
 
-    configure_tekton_scc(installer)
+    configure_tekton_scc(ctx)
 
     step("Waiting for Tekton controllers")
     for deployment in (
         "deployment/tekton-pipelines-controller",
         "deployment/tekton-pipelines-webhook",
     ):
-        installer._wait_for_resource(
+        ctx._wait_for_resource(
             resource=deployment,
-            namespace=installer.pipelines_runtime_namespace,
+            namespace=ctx.pipelines_runtime_namespace,
             timeout_seconds=600,
-            label=f"{deployment} in namespace {installer.pipelines_runtime_namespace}",
+            label=f"{deployment} in namespace {ctx.pipelines_runtime_namespace}",
         )
-        installer._oc(
+        ctx._oc(
             "wait",
             "--for=condition=available",
             "--timeout=10m",
             deployment,
             "-n",
-            installer.pipelines_runtime_namespace,
+            ctx.pipelines_runtime_namespace,
             retry=True,
-            description=f"waiting for {deployment} in {installer.pipelines_runtime_namespace}",
+            description=f"waiting for {deployment} in {ctx.pipelines_runtime_namespace}",
         )
 
 
-def configure_tekton_scc(installer: Any) -> None:
-    if not installer._resource_exists(
-        "get", "namespace", installer.pipelines_runtime_namespace
-    ):
+def configure_tekton_scc(ctx: BootstrapContext) -> None:
+    if not ctx._resource_exists("get", "namespace", ctx.pipelines_runtime_namespace):
         detail(
-            f"Skipping Tekton SCC configuration because {installer.pipelines_runtime_namespace} does not exist yet"
+            f"Skipping Tekton SCC configuration because {ctx.pipelines_runtime_namespace} does not exist yet"
         )
         return
 
@@ -557,7 +566,7 @@ def configure_tekton_scc(installer: Any) -> None:
         "tekton-events-controller",
         "tekton-pipelines-webhook",
     ):
-        result = installer._oc(
+        result = ctx._oc(
             "adm",
             "policy",
             "add-scc-to-user",
@@ -565,7 +574,7 @@ def configure_tekton_scc(installer: Any) -> None:
             "-z",
             service_account,
             "-n",
-            installer.pipelines_runtime_namespace,
+            ctx.pipelines_runtime_namespace,
             retry=True,
             description=f"granting privileged SCC to {service_account}",
             check=False,

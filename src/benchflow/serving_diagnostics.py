@@ -14,7 +14,7 @@ from urllib.parse import quote, urlencode
 from .cluster import CommandError, require_any_command, run_json_command
 from .llmd_epp import resolve_llmd_epp_identity
 from .llmd_layout import recipe_gateway_name
-from .models import ResolvedRunPlan
+from .contracts.models import ResolvedRunPlan
 
 
 def _now() -> str:

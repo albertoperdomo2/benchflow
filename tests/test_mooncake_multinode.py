@@ -7,7 +7,7 @@ import pytest
 
 from benchflow.loaders import ProfileCatalog, load_experiment, load_run_plan_data
 from benchflow.matrix import resolve_experiment_matrix
-from benchflow.models import ValidationError
+from benchflow.contracts import ValidationError
 from benchflow.renderers.deployment import render_rhoai_manifest
 from benchflow.rhoai_mooncake import (
     render_rhoai_mooncake_manifests,

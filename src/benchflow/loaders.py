@@ -1,14 +1,31 @@
 from __future__ import annotations
 
 import json
+import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
 
-from .models import (
+from .llmd_layout import validate_repo_ref
+from .platforms.options import platform_options
+from .config.schema import validate_experiment_fields
+from .config.profiles import (
+    AIPERF_REPORT_PROFILE,
+    documents,
+    file_document,
+    named_document,
+    read_mapping,
+)
+from .contracts.deployment import (
+    DeploymentRequest,
+    DeploymentSource,
+    ServingInstrumentation,
+)
+from .contracts.models import (
+    NamespaceResources,
+    resource_name,
     AiperfBenchmarkSpec,
     InferencePerfBenchmarkSpec,
     BenchmarkProfile,
@@ -23,6 +40,7 @@ from .models import (
     ExperimentTargetSpec,
     GuidellmBenchmarkSpec,
     GuidellmPreWarmupSpec,
+    GuidellmReplaySpec,
     MetricsProfile,
     MetricsProfileSpec,
     MlflowSpec,
@@ -58,7 +76,7 @@ from .models import (
 
 _AIPERF_REQUIRED_FIELDS = {"endpoint_type"}
 _AIPERF_RESERVED_FIELDS = {"dataset_url", "dataset_name", "dataset_cap", "max_seconds"}
-_GUIDELLM_RESERVED_FIELDS = {"pre_warmup"}
+_GUIDELLM_RESERVED_FIELDS = {"pre_warmup", "replay"}
 _HOST_PATH_TYPES = {
     "",
     "DirectoryOrCreate",
@@ -179,6 +197,14 @@ def _positive_int(raw: Any, field_name: str) -> int | None:
     if parsed <= 0:
         raise ValidationError(f"{field_name} must be a positive integer")
     return parsed
+
+
+def _retention_seconds(value: object) -> int:
+    if isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)):
+        raise ValidationError(
+            "ttl_seconds_after_finished must be a nonnegative integer"
+        )
+    return int(value)
 
 
 def _optional_positive_int(raw: Any, field_name: str) -> int | None:
@@ -737,6 +763,9 @@ def _target_cluster_from_dict(raw: dict[str, Any] | None) -> ClusterTargetSpec:
     if not isinstance(host_aliases_raw, dict):
         raise ValidationError("target_cluster.host_aliases must be a mapping")
     return ClusterTargetSpec(
+        grafana_url=str(raw.get("grafana_url") or ""),
+        name=str(raw.get("name") or ""),
+        coordination_namespace=str(raw.get("coordination_namespace") or "benchflow"),
         kubeconfig=str(raw.get("kubeconfig", "") or ""),
         kubeconfig_secret=str(raw.get("kubeconfig_secret", "") or ""),
         host_aliases={
@@ -778,12 +807,7 @@ def _experiment_target_from_dict(raw: dict[str, Any] | None) -> ExperimentTarget
     )
 
 
-def load_yaml_file(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    if not isinstance(data, dict):
-        raise ValidationError(f"{path} does not contain a mapping document")
-    return data
+load_yaml_file = read_mapping
 
 
 def _runtime_from_dict(raw: dict[str, Any] | None) -> RuntimeSpec:
@@ -835,32 +859,14 @@ def _runtime_from_dict(raw: dict[str, Any] | None) -> RuntimeSpec:
     )
 
 
-def _storage_from_dict(raw: dict[str, Any] | None) -> ModelStorageSpec:
-    raw = raw or {}
-    model_subpath = _optional_string(raw.get("model_subpath"))
-    if model_subpath and (
-        model_subpath.startswith("/")
-        or any(part in {"", ".", ".."} for part in model_subpath.split("/"))
-    ):
-        raise ValidationError(
-            "spec.model_storage.model_subpath must be a relative path without '.' or '..'"
-        )
-    return ModelStorageSpec(
-        pvc_name=str(raw.get("pvc_name", "models-storage")),
-        cache_dir=str(raw.get("cache_dir", "/models")),
-        mount_path=str(raw.get("mount_path", "/model-cache")),
-        model_subpath=model_subpath,
-    )
-
-
-def _rhaiis_raw_vllm_options_from_dict(raw: Any) -> dict[str, Any]:
+def _vllm_options_from_dict(raw: Any) -> dict[str, Any]:
     raw = raw or {}
     if not isinstance(raw, dict):
         raise ValidationError("spec.options must be a mapping")
     unknown = sorted(set(raw) - {"model_path", "distributed"})
     if unknown:
         raise ValidationError(
-            "unsupported rhaiis raw-vllm spec.options fields: " + ", ".join(unknown)
+            "unsupported vllm spec.options fields: " + ", ".join(unknown)
         )
 
     normalized: dict[str, Any] = {}
@@ -920,13 +926,26 @@ def _benchmark_requirements_from_dict(
 
 
 def load_experiment(path: Path) -> Experiment:
-    raw = load_yaml_file(path)
+    return load_experiment_data(load_yaml_file(path), path)
+
+
+def load_experiment_data(raw: dict, path: Path | str = "experiment") -> Experiment:
     if raw.get("kind") != "Experiment":
         raise ValidationError(f"{path} is not an Experiment")
 
     metadata = parse_metadata(raw)
     spec = raw.get("spec") or {}
 
+    validate_experiment_fields(spec)
+
+    if set(spec.get("target_cluster") or {}) & {
+        "name",
+        "coordination_namespace",
+        "grafana_url",
+    }:
+        raise ValidationError(
+            "Target registration controls the target name and coordination namespace"
+        )
     experiment_spec = ExperimentSpec(
         model=parse_model_spec(spec.get("model") or {}),
         deployment_profile=normalize_profile_refs(
@@ -938,9 +957,14 @@ def load_experiment(path: Path) -> Experiment:
         metrics_profile=normalize_profile_refs(
             spec.get("metrics_profile", "detailed"), "spec.metrics_profile"
         ),
-        namespace=str(spec.get("namespace", "benchflow")),
-        service_account=str(spec.get("service_account", "benchflow-runner")),
-        ttl_seconds_after_finished=int(spec.get("ttl_seconds_after_finished", 3600)),
+        namespace=resource_name(spec.get("namespace", "benchflow"), "spec.namespace"),
+        _namespace_explicit="namespace" in spec,
+        service_account=resource_name(
+            spec.get("service_account", "benchflow-runner"), "spec.service_account"
+        ),
+        ttl_seconds_after_finished=_retention_seconds(
+            spec.get("ttl_seconds_after_finished", 3600)
+        ),
         stages=StageSpec.from_dict(spec.get("stages")),
         mlflow=MlflowSpec.from_dict(spec.get("mlflow")),
         execution=ExecutionSpec.from_dict(spec.get("execution")),
@@ -970,7 +994,46 @@ def _guidellm_benchmark_from_dict(raw: dict[str, Any]) -> GuidellmBenchmarkSpec:
     return GuidellmBenchmarkSpec(
         args=args,
         pre_warmup=_guidellm_pre_warmup_from_dict(raw.get("pre_warmup")),
+        replay=_guidellm_replay_from_dict(raw.get("replay")),
     )
+
+
+def _guidellm_replay_from_dict(raw: Any) -> GuidellmReplaySpec | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValidationError("guidellm.replay must be a mapping")
+    allowed = {
+        "rate",
+        "duration_seconds",
+        "tokenizer_revision",
+        "drain_seconds",
+        "max_start_lag_seconds",
+    }
+    unknown = set(raw) - allowed
+    if unknown:
+        raise ValidationError(f"unknown guidellm.replay fields: {sorted(unknown)}")
+    values: dict[str, float] = {}
+    for key, default in (
+        ("rate", None),
+        ("duration_seconds", None),
+        ("drain_seconds", 120.0),
+        ("max_start_lag_seconds", 0.1),
+    ):
+        value = raw.get(key, default)
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValidationError(f"guidellm.replay.{key} must be positive") from None
+        if isinstance(value, bool) or not math.isfinite(number) or number <= 0:
+            raise ValidationError(f"guidellm.replay.{key} must be finite and positive")
+        values[key] = number
+    revision = str(raw.get("tokenizer_revision", "") or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+        raise ValidationError(
+            "guidellm.replay.tokenizer_revision must be a full commit SHA"
+        )
+    return GuidellmReplaySpec(tokenizer_revision=revision, **values)
 
 
 def _guidellm_pre_warmup_from_dict(raw: Any) -> GuidellmPreWarmupSpec:
@@ -1230,6 +1293,7 @@ def _resolved_guidellm_benchmark_from_dict(
     return GuidellmBenchmarkSpec(
         args={k: v for k, v in args.items() if v is not None},
         pre_warmup=_resolved_guidellm_pre_warmup_from_dict(raw.get("pre_warmup")),
+        replay=_guidellm_replay_from_dict(raw.get("replay")),
     )
 
 
@@ -1315,18 +1379,25 @@ def _resolved_benchmark_profile_spec_from_dict(
     )
 
 
-def load_deployment_profile(path: Path) -> DeploymentProfile:
-    raw = load_yaml_file(path)
+def _platform_id(value: object) -> str:
+    # Old saved RunPlans still identify direct vLLM deployment by its former name.
+    return "vllm" if value == "rhaiis" else str(value)
+
+
+def load_deployment_profile(
+    path: Path, *, raw: dict | None = None, profiles_dir: Path | None = None
+) -> DeploymentProfile:
+    raw = file_document(path, profiles_dir) if raw is None else raw
     if raw.get("kind") != "DeploymentProfile":
         raise ValidationError(f"{path} is not a DeploymentProfile")
 
     metadata = parse_metadata(raw)
     spec = raw.get("spec") or {}
     profile_spec = DeploymentProfileSpec(
-        platform=str(spec.get("platform", "")),
+        platform=_platform_id(spec.get("platform", "")),
         mode=str(spec.get("mode", "")),
         runtime=_runtime_from_dict(spec.get("runtime")),
-        model_storage=_storage_from_dict(spec.get("model_storage")),
+        model_storage=ModelStorageSpec.from_dict(spec.get("model_storage")),
         namespace=spec.get("namespace"),
         repo_url=str(spec.get("repo_url", "https://github.com/llm-d/llm-d.git")),
         repo_ref=str(spec.get("repo_ref", "main")),
@@ -1339,14 +1410,16 @@ def load_deployment_profile(path: Path) -> DeploymentProfile:
         ),
         scheduler_profile=str(spec.get("scheduler_profile", "")),
         scheduler_image=str(spec.get("scheduler_image", "")),
-        options=dict(spec.get("options") or {}),
+        options=platform_options(
+            _platform_id(spec.get("platform", "")), spec.get("options")
+        ),
     )
+    if profile_spec.platform == "llm-d":
+        validate_repo_ref(profile_spec.repo_ref)
     if not profile_spec.platform:
         raise ValidationError(f"{path} is missing spec.platform")
     if not profile_spec.mode:
         raise ValidationError(f"{path} is missing spec.mode")
-    if profile_spec.platform == "rhaiis" and profile_spec.mode == "raw-vllm":
-        profile_spec.options = _rhaiis_raw_vllm_options_from_dict(spec.get("options"))
 
     return DeploymentProfile(
         api_version=str(raw.get("apiVersion", "benchflow.io/v1alpha1")),
@@ -1356,8 +1429,10 @@ def load_deployment_profile(path: Path) -> DeploymentProfile:
     )
 
 
-def load_benchmark_profile(path: Path) -> BenchmarkProfile:
-    raw = load_yaml_file(path)
+def load_benchmark_profile(
+    path: Path, *, raw: dict | None = None, profiles_dir: Path | None = None
+) -> BenchmarkProfile:
+    raw = file_document(path, profiles_dir) if raw is None else raw
     if raw.get("kind") != "BenchmarkProfile":
         raise ValidationError(f"{path} is not a BenchmarkProfile")
 
@@ -1372,7 +1447,7 @@ def load_benchmark_profile(path: Path) -> BenchmarkProfile:
     )
 
 
-def _tracing_spec_from_dict(raw: object, field_name: str) -> TracingSpec:
+def load_tracing_spec(raw: object, field_name: str) -> TracingSpec:
     if raw is None:
         return TracingSpec()
     if not isinstance(raw, dict):
@@ -1441,25 +1516,41 @@ def _epp_pprof_spec_from_dict(raw: object, field_name: str) -> EppPprofSpec | No
     )
 
 
-def load_metrics_profile(path: Path) -> MetricsProfile:
-    raw = load_yaml_file(path)
-    if raw.get("kind") != "MetricsProfile":
-        raise ValidationError(f"{path} is not a MetricsProfile")
+def load_serving_instrumentation(spec: dict, field: str) -> ServingInstrumentation:
+    """Read only the fields that change the serving workload."""
+    return ServingInstrumentation(
+        tracing=load_tracing_spec(spec.get("tracing"), f"{field}.tracing"),
+        epp_pprof=_epp_pprof_spec_from_dict(
+            spec.get("epp_pprof"), f"{field}.epp_pprof"
+        ),
+    )
 
-    metadata = parse_metadata(raw)
-    spec = raw.get("spec") or {}
-    tracing = _tracing_spec_from_dict(spec.get("tracing"), "spec.tracing")
-    profile_spec = MetricsProfileSpec(
-        prometheus_url=str(spec.get("prometheus_url", "")),
+
+def _metrics_spec(spec: dict, field: str, prometheus_url: str) -> MetricsProfileSpec:
+    instrumentation = load_serving_instrumentation(spec, field)
+    return MetricsProfileSpec(
+        prometheus_url=prometheus_url,
         query_step=str(spec.get("query_step", "15s")),
         query_timeout=str(spec.get("query_timeout", "30s")),
         verify_tls=_as_bool(spec.get("verify_tls"), False),
         queries={
             str(key): str(value) for key, value in (spec.get("queries") or {}).items()
         },
-        tracing=tracing,
-        epp_pprof=_epp_pprof_spec_from_dict(spec.get("epp_pprof"), "spec.epp_pprof"),
+        tracing=instrumentation.tracing,
+        epp_pprof=instrumentation.epp_pprof,
     )
+
+
+def load_metrics_profile(
+    path: Path, *, raw: dict | None = None, profiles_dir: Path | None = None
+) -> MetricsProfile:
+    raw = file_document(path, profiles_dir) if raw is None else raw
+    if raw.get("kind") != "MetricsProfile":
+        raise ValidationError(f"{path} is not a MetricsProfile")
+
+    metadata = parse_metadata(raw)
+    spec = raw.get("spec") or {}
+    profile_spec = _metrics_spec(spec, "spec", str(spec.get("prometheus_url") or ""))
     if not profile_spec.prometheus_url:
         raise ValidationError(f"{path} is missing spec.prometheus_url")
 
@@ -1471,28 +1562,14 @@ def load_metrics_profile(path: Path) -> MetricsProfile:
     )
 
 
-def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
-    if raw.get("kind") != "RunPlan":
-        raise ValidationError("document is not a RunPlan")
-
-    metadata = parse_metadata(raw)
-    model = parse_model_spec(raw.get("model") or {})
-    model_names = normalize_model_names(model.name, "model.name")
-    if len(model_names) != 1:
-        raise ValidationError("RunPlan model.name must contain exactly one value")
-    model = model.__class__(name=model_names[0])
-
-    profiles_raw = raw.get("profiles") or {}
-    profiles = ProfileRefs(
-        deployment=str(_require(profiles_raw.get("deployment"), "profiles.deployment")),
-        benchmark=str(_require(profiles_raw.get("benchmark"), "profiles.benchmark")),
-        metrics=str(_require(profiles_raw.get("metrics"), "profiles.metrics")),
-    )
-
-    deployment_raw = raw.get("deployment") or {}
+def load_resolved_deployment(
+    deployment_raw: dict, *, model_name: str, coordination_namespace: str
+) -> ResolvedDeployment:
     target_raw = deployment_raw.get("target") or {}
     deployment = ResolvedDeployment(
-        platform=str(_require(deployment_raw.get("platform"), "deployment.platform")),
+        platform=_platform_id(
+            _require(deployment_raw.get("platform"), "deployment.platform")
+        ),
         mode=str(_require(deployment_raw.get("mode"), "deployment.mode")),
         namespace=str(
             _require(deployment_raw.get("namespace"), "deployment.namespace")
@@ -1501,7 +1578,7 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
             _require(deployment_raw.get("release_name"), "deployment.release_name")
         ),
         runtime=_runtime_from_dict(deployment_raw.get("runtime")),
-        model_storage=_storage_from_dict(deployment_raw.get("model_storage")),
+        model_storage=ModelStorageSpec.from_dict(deployment_raw.get("model_storage")),
         repo_url=str(
             deployment_raw.get("repo_url", "https://github.com/llm-d/llm-d.git")
         ),
@@ -1511,7 +1588,10 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
         gateway=str(deployment_raw.get("gateway", "istio")),
         scheduler_profile=str(deployment_raw.get("scheduler_profile", "")),
         scheduler_image=str(deployment_raw.get("scheduler_image", "")),
-        options=dict(deployment_raw.get("options") or {}),
+        options=platform_options(
+            _platform_id(deployment_raw.get("platform", "")),
+            deployment_raw.get("options"),
+        ),
         target=TargetSpec(
             discovery=str(
                 _require(target_raw.get("discovery"), "deployment.target.discovery")
@@ -1529,44 +1609,181 @@ def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
 
     from .lmcache import configure_lmcache
 
-    deployment = configure_lmcache(deployment, model_name=model.name)
+    return configure_lmcache(
+        deployment,
+        model_name=model_name,
+        namespace=coordination_namespace or deployment.namespace,
+    )
+
+
+def load_deployment_source(raw: dict[str, Any]) -> DeploymentSource:
+    """Recover a sealed deployment owner or target probe, including older RunPlans."""
+    if raw.get("kind") == "RunPlan":
+        return load_run_plan_data(raw)
+    if raw.get("kind") != "DeploymentRequest":
+        raise ValidationError("Expected a DeploymentRequest or RunPlan")
+    model = parse_model_spec(raw.get("model") or {})
+    model.name = model.resolved_name()
+    target = _target_cluster_from_dict(raw.get("target_cluster"))
+    deployment = load_resolved_deployment(
+        raw.get("deployment") or {},
+        model_name=model.name,
+        coordination_namespace=target.coordination_namespace,
+    )
+    if deployment.platform == "llm-d":
+        validate_repo_ref(deployment.repo_ref)
+    instrumentation = raw.get("instrumentation") or {}
+    request = DeploymentRequest(
+        metadata=parse_metadata(raw),
+        deployment_profile=str(
+            _require(raw.get("deployment_profile"), "deployment_profile")
+        ),
+        metrics_profile=raw.get("metrics_profile") or None,
+        model=model,
+        deployment=deployment,
+        execution=ExecutionSpec.from_dict(raw.get("execution")),
+        target_cluster=target,
+        instrumentation=load_serving_instrumentation(
+            instrumentation, "instrumentation"
+        ),
+        service_account=resource_name(
+            raw.get("service_account", "benchflow-runner"), "service_account"
+        ),
+        ttl_seconds_after_finished=_retention_seconds(
+            raw.get("ttl_seconds_after_finished", 3600)
+        ),
+        resources=NamespaceResources.from_dict(raw.get("resources")),
+    )
+    from .plans import validate_serving_instrumentation
+    from .platforms.options import validate_features
+
+    validate_serving_instrumentation(deployment, request.instrumentation)
+    return validate_features(request)
+
+
+def _run_plan_metrics(
+    raw: dict, stages: StageSpec, profile_name: str | None
+) -> tuple[str | None, MetricsProfileSpec | ServingInstrumentation]:
+    measurement_only = stages.benchmark and not any(
+        (stages.download, stages.deploy, stages.collect, stages.cleanup)
+    )
+    if "instrumentation" in raw:
+        if not measurement_only or "metrics" in raw:
+            raise ValidationError(
+                "A RunPlan with instrumentation alone must enable only the benchmark stage "
+                "and omit the metrics block."
+            )
+        instrumentation = raw["instrumentation"]
+        if not isinstance(instrumentation, dict) or instrumentation.keys() - {
+            "tracing",
+            "epp_pprof",
+        }:
+            raise ValidationError(
+                "instrumentation must be a mapping of serving instrumentation fields"
+            )
+        if profile_name is not None:
+            profile_name = str(_require(profile_name, "profiles.metrics"))
+        return profile_name, load_serving_instrumentation(
+            instrumentation, "instrumentation"
+        )
+
+    # Older release benchmarks explicitly recorded an empty profile or URL.
+    # Preserve the archived representation so bundle and owner digests still match.
+    if not (measurement_only and profile_name == ""):
+        profile_name = str(_require(profile_name, "profiles.metrics"))
+    metrics = raw.get("metrics") or {}
+    url = metrics.get("prometheus_url")
+    if not (measurement_only and url == ""):
+        url = _require(url, "metrics.prometheus_url")
+    return profile_name, _metrics_spec(metrics, "metrics", str(url))
+
+
+def load_run_plan_data(raw: dict[str, Any]) -> ResolvedRunPlan:
+    from .contracts.replay import ReplayLock
+    from .contracts.transport import unpack_run_plan
+
+    raw = unpack_run_plan(raw)
+    if raw.get("kind") != "RunPlan":
+        raise ValidationError("document is not a RunPlan")
+
+    lock = ReplayLock.from_plan(raw)
+    metadata = parse_metadata(raw)
+    model = parse_model_spec(raw.get("model") or {})
+    model_names = normalize_model_names(model.name, "model.name")
+    if len(model_names) != 1:
+        raise ValidationError("RunPlan model.name must contain exactly one value")
+    model = model.__class__(name=model_names[0])
+
+    profiles_raw = raw.get("profiles") or {}
+    stages = StageSpec.from_dict(raw.get("stages"))
+    metrics_name, metrics = _run_plan_metrics(raw, stages, profiles_raw.get("metrics"))
+    profiles = ProfileRefs(
+        deployment=str(_require(profiles_raw.get("deployment"), "profiles.deployment")),
+        benchmark=str(_require(profiles_raw.get("benchmark"), "profiles.benchmark")),
+        metrics=metrics_name,
+    )
+
+    deployment = load_resolved_deployment(
+        raw.get("deployment") or {},
+        model_name=model.name,
+        coordination_namespace=(raw.get("target_cluster") or {}).get(
+            "coordination_namespace", ""
+        ),
+    )
     benchmark_raw = raw.get("benchmark") or {}
     benchmark = _resolved_benchmark_profile_spec_from_dict(benchmark_raw)
 
-    metrics_raw = raw.get("metrics") or {}
-    metrics = MetricsProfileSpec(
-        prometheus_url=str(
-            _require(metrics_raw.get("prometheus_url"), "metrics.prometheus_url")
-        ),
-        query_step=str(metrics_raw.get("query_step", "15s")),
-        query_timeout=str(metrics_raw.get("query_timeout", "30s")),
-        verify_tls=_as_bool(metrics_raw.get("verify_tls"), False),
-        queries={
-            str(key): str(value)
-            for key, value in (metrics_raw.get("queries") or {}).items()
-        },
-        tracing=_tracing_spec_from_dict(metrics_raw.get("tracing"), "metrics.tracing"),
-        epp_pprof=_epp_pprof_spec_from_dict(
-            metrics_raw.get("epp_pprof"), "metrics.epp_pprof"
-        ),
-    )
+    report_metrics = raw.get("report_metrics")
+    if report_metrics is not None:
+        from .reporting.metric_profiles import parse_report_metrics_spec
 
-    return ResolvedRunPlan(
-        api_version=str(raw.get("apiVersion", "benchflow.io/v1alpha1")),
+        parse_report_metrics_spec(report_metrics)
+    plan = ResolvedRunPlan(
+        report_metrics=report_metrics,
+        resources=NamespaceResources.from_dict(raw.get("resources")),
+        api_version=str(
+            raw.get("api_version", raw.get("apiVersion", "benchflow.io/v1alpha1"))
+        ),
+        replay=lock,
         kind="RunPlan",
         metadata=metadata,
         profiles=profiles,
-        execution=ExecutionSpec.from_dict(raw.get("execution")),
-        target_cluster=_target_cluster_from_dict(raw.get("target_cluster")),
+        execution=ExecutionSpec.from_dict(
+            {"namespace": deployment.namespace, **(raw.get("execution") or {})}
+        ),
+        target_cluster=_target_cluster_from_dict(
+            {
+                "coordination_namespace": deployment.namespace,
+                **(raw.get("target_cluster") or {}),
+            }
+        ),
         model=model,
         deployment=deployment,
         benchmark=benchmark,
         metrics=metrics,
-        stages=StageSpec.from_dict(raw.get("stages")),
+        stages=stages,
         mlflow=MlflowSpec.from_dict(raw.get("mlflow")),
-        service_account=str(raw.get("service_account", "benchflow-runner")),
-        ttl_seconds_after_finished=int(raw.get("ttl_seconds_after_finished", 3600)),
+        service_account=resource_name(
+            raw.get("service_account", "benchflow-runner"), "service_account"
+        ),
+        ttl_seconds_after_finished=_retention_seconds(
+            raw.get("ttl_seconds_after_finished", 3600)
+        ),
     )
+
+    if plan.deployment.platform == "llm-d":
+        validate_repo_ref(plan.deployment.repo_ref)
+
+    from .plans import validate_replay_target
+    from .platforms.options import validate_features
+
+    if plan.stages.benchmark:
+        validate_replay_target(plan)
+    if lock is not None:
+        from .replay.locking import validate_locked_plan
+
+        validate_locked_plan(plan)
+    return validate_features(plan)
 
 
 def load_run_plan_file(path: Path) -> ResolvedRunPlan:
@@ -1584,20 +1801,31 @@ class ProfileIndexEntry:
         return asdict(self)
 
 
-def list_profile_entries(profiles_dir: Path) -> list[ProfileIndexEntry]:
+def list_profile_entries(
+    profiles_dir: Path | None = None, *, kind: str | None = None
+) -> list[ProfileIndexEntry]:
+    from .resources import builtin_profiles
+
+    shipped = builtin_profiles().resolve()
     entries: list[ProfileIndexEntry] = []
 
-    for path in sorted(profiles_dir.rglob("*.yaml")):
-        raw = load_yaml_file(path)
-        kind = raw.get("kind")
-        metadata = raw.get("metadata") or {}
-        name = metadata.get("name")
-        if not isinstance(name, str) or not name:
-            continue
-
-        spec = raw.get("spec") or {}
-        relative_path = str(path.relative_to(profiles_dir))
-
+    selected = documents(profiles_dir, kinds=(kind,) if kind else ())
+    for (kind, name), document in selected.items():
+        spec = document.data["spec"]
+        display_path = str(
+            document.path.relative_to(shipped)
+            if document.root == shipped
+            else document.path
+        )
+        if kind == "ReportMetricsProfile":
+            entries.append(
+                ProfileIndexEntry(
+                    name,
+                    "report-metrics",
+                    display_path,
+                    {"metric_count": len(spec.get("metrics", []))},
+                )
+            )
         if kind == "DeploymentProfile":
             details = {
                 "platform": str(spec.get("platform", "")),
@@ -1605,7 +1833,7 @@ def list_profile_entries(profiles_dir: Path) -> list[ProfileIndexEntry]:
             }
             entries.append(
                 ProfileIndexEntry(
-                    name=name, kind="deployment", path=relative_path, details=details
+                    name=name, kind="deployment", path=display_path, details=details
                 )
             )
         elif kind == "BenchmarkProfile":
@@ -1638,7 +1866,7 @@ def list_profile_entries(profiles_dir: Path) -> list[ProfileIndexEntry]:
                     details["profile"] = str(profile or "")
             entries.append(
                 ProfileIndexEntry(
-                    name=name, kind="benchmark", path=relative_path, details=details
+                    name=name, kind="benchmark", path=display_path, details=details
                 )
             )
         elif kind == "MetricsProfile":
@@ -1648,11 +1876,20 @@ def list_profile_entries(profiles_dir: Path) -> list[ProfileIndexEntry]:
             }
             entries.append(
                 ProfileIndexEntry(
-                    name=name, kind="metrics", path=relative_path, details=details
+                    name=name, kind="metrics", path=display_path, details=details
                 )
             )
 
     return entries
+
+
+# Resolve Experiment sources written before the direct-serving platform was renamed.
+_RENAMED_DEPLOYMENT_PROFILES = {
+    "rhaiis-raw-vllm": "vllm",
+    "rhaiis-py-spy-smoke": "vllm-py-spy-smoke",
+    "rhaiis-glm-5-2-fp8-h200-node2": "vllm-glm-5-2-fp8-h200-node2",
+    "rhaiis-kimi-k3-tp8-dp4-ep32": "vllm-kimi-k3-tp8-dp4-ep32",
+}
 
 
 @dataclass(slots=True)
@@ -1660,29 +1897,73 @@ class ProfileCatalog:
     deployments: dict[str, DeploymentProfile]
     benchmarks: dict[str, BenchmarkProfile]
     metrics: dict[str, MetricsProfile]
+    profiles_dir: Path | None = None
+    _report_profiles: dict[str, dict] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def aiperf_report_profile(self) -> dict:
+        if AIPERF_REPORT_PROFILE not in self._report_profiles:
+            from .reporting.metric_profiles import parse_report_metrics_spec
+
+            document = named_document(
+                AIPERF_REPORT_PROFILE, "report-metrics", self.profiles_dir
+            )
+            spec = document.data["spec"]
+            parse_report_metrics_spec(spec)
+            self._report_profiles[AIPERF_REPORT_PROFILE] = spec
+        return self._report_profiles[AIPERF_REPORT_PROFILE]
 
     @classmethod
-    def load(cls, profiles_dir: Path) -> "ProfileCatalog":
+    def load(
+        cls,
+        profiles_dir: Path | None = None,
+        *,
+        kinds: tuple[str, ...] = (),
+        experiment: Experiment | None = None,
+    ) -> "ProfileCatalog":
         deployments: dict[str, DeploymentProfile] = {}
         benchmarks: dict[str, BenchmarkProfile] = {}
         metrics: dict[str, MetricsProfile] = {}
 
-        for path in sorted(profiles_dir.rglob("*.yaml")):
-            raw = load_yaml_file(path)
-            kind = raw.get("kind")
+        selected = None
+        if experiment is not None:
+            spec = experiment.spec
+            selected = {("DeploymentProfile", name) for name in spec.deployment_profile}
+            selected.update(
+                ("BenchmarkProfile", name) for name in spec.benchmark_profile
+            )
+            selected.update(("MetricsProfile", name) for name in spec.metrics_profile)
+            for name in spec.deployment_profile:
+                if name in _RENAMED_DEPLOYMENT_PROFILES:
+                    selected.add(
+                        ("DeploymentProfile", _RENAMED_DEPLOYMENT_PROFILES[name])
+                    )
+
+        for (kind, _), document in documents(
+            profiles_dir, kinds=kinds, selected=selected
+        ).items():
+            path, raw = document.path, document.data
             if kind == "DeploymentProfile":
-                profile = load_deployment_profile(path)
+                profile = load_deployment_profile(path, raw=raw)
                 deployments[profile.metadata.name] = profile
             elif kind == "BenchmarkProfile":
-                profile = load_benchmark_profile(path)
+                profile = load_benchmark_profile(path, raw=raw)
                 benchmarks[profile.metadata.name] = profile
             elif kind == "MetricsProfile":
-                profile = load_metrics_profile(path)
+                profile = load_metrics_profile(path, raw=raw)
                 metrics[profile.metadata.name] = profile
 
-        return cls(deployments=deployments, benchmarks=benchmarks, metrics=metrics)
+        return cls(
+            deployments=deployments,
+            benchmarks=benchmarks,
+            metrics=metrics,
+            profiles_dir=profiles_dir,
+        )
 
     def require_deployment(self, name: str) -> DeploymentProfile:
+        if name not in self.deployments:
+            name = _RENAMED_DEPLOYMENT_PROFILES.get(name, name)
         try:
             return self.deployments[name]
         except KeyError as exc:

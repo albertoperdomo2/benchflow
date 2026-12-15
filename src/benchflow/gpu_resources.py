@@ -4,9 +4,36 @@ from __future__ import annotations
 
 import re
 
-from .models import ResolvedDeployment, RuntimeSpec, ValidationError
+from .contracts.models import ResolvedDeployment, RuntimeSpec, ValidationError
+from .runtime_images import is_inference_sim_image
 
 NVIDIA_GPU_RESOURCE = "nvidia.com/gpu"
+
+
+def deployment_gpus(deployment: ResolvedDeployment) -> int:
+    """Physical GPU capacity reserved for the complete serving deployment."""
+    if is_inference_sim_image(deployment.runtime.image):
+        return 0
+    replicas = max(1, int(deployment.runtime.replicas or 1))
+    return replicas * gpu_count_per_pod(deployment)
+
+
+def reported_gpu_count(recorded: object, tp: object, replicas: object) -> int | None:
+    """Preserve an explicit physical count, using TP × replicas only for older results."""
+
+    def count(value: object, minimum: int) -> int | None:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return int(number) if number.is_integer() and number >= minimum else None
+
+    physical = count(recorded, 0)
+    if physical is not None:
+        return physical
+    tensor_parallelism = count(tp, 1)
+    copies = count(replicas, 1)
+    return tensor_parallelism * copies if tensor_parallelism and copies else None
 
 
 def gpu_count_per_replica(
@@ -52,7 +79,7 @@ def gpu_count_per_pod(deployment: ResolvedDeployment) -> int:
     runtime = deployment.runtime
     distributed = deployment.options.get("distributed") or {}
     if not (
-        deployment.platform == "rhaiis"
+        deployment.platform == "vllm"
         and deployment.mode == "raw-vllm"
         and distributed.get("enabled") is True
     ):

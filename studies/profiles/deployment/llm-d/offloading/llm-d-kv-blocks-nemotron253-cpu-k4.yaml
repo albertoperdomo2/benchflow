@@ -1,0 +1,48 @@
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: llm-d-kv-blocks-nemotron253-cpu-k4
+spec:
+  platform: llm-d
+  mode: inference-scheduling
+  repo_url: https://github.com/llm-d/llm-d.git
+  repo_ref: v0.9.0
+  gateway: istio
+  endpoint_path: /v1/models
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+    mount_path: /model-cache
+  runtime:
+    image: docker.io/vllm/vllm-openai:v0.32.0@sha256:6ee133356d49ed24cee03dd0cda3d3980279a11c107ce3e752c89e76540f41c9
+    replicas: 1
+    tensor_parallelism: 8
+    node_selector:
+      kubernetes.io/arch: amd64
+      benchflow.io/placement-pool: h200-benchflow
+    env:
+      USER: benchflow
+      PYTHONHASHSEED: "0"
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
+      HF_HOME: /tmp/.cache/huggingface
+      VLLM_CACHE_ROOT: /tmp/.cache/vllm
+      TRITON_CACHE_DIR: /tmp/.cache/triton
+    # Keep the pod resource envelope identical across HBM and CPU arms.
+    shared_memory_size: 300Gi
+    resources:
+      requests:
+        memory: 300Gi
+      limits:
+        memory: 400Gi
+    vllm_args:
+      - --gpu-memory-utilization=0.80
+      - --max-model-len=131072
+      - --max-num-seqs=256
+      - --block-size=64
+      - --seed=0
+      - --trust-remote-code
+      - --no-enable-log-requests
+      - --enable-prefix-caching
+      - --enable-prompt-tokens-details
+      - --kv-transfer-config={"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec","cpu_bytes_to_use":274877906944,"blocks_per_chunk":4,"secondary_tiers":[]}}

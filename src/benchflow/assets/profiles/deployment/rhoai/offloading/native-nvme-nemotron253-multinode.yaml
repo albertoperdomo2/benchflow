@@ -1,0 +1,27 @@
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhoai-native-nvme-nemotron253-multinode
+extends: rhoai-hbm-nemotron253-multinode
+spec:
+  runtime:
+    replicas: 1
+    vllm_args:
+    - --max-model-len=131072
+    - --max-num-seqs=256
+    - --gpu-memory-utilization=0.8
+    - --kv-cache-dtype=auto
+    - --seed=0
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-prompt-tokens-details
+    - --kv-transfer-config={"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec","cpu_bytes_to_use":274877906944,"blocks_per_chunk":1,"secondary_tiers":[{"type":"fs","root_dir":"/mnt/nvme-kv-cache","n_read_threads":16,"n_write_threads":16}]}}
+    service_account_name: benchflow-hostpath-runtime
+    host_paths:
+    - name: nvme-kv-cache
+      host_path: /var/mnt/benchflow-nvme/benchflow-kv-cache/nemotron-multinode
+      mount_path: /mnt/nvme-kv-cache
+      type: Directory
+      read_only: false
+      cleanup: true

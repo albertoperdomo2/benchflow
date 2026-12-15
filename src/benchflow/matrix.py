@@ -4,12 +4,9 @@ from copy import deepcopy
 from itertools import product
 
 from .loaders import ProfileCatalog
-from .models import (
-    ClusterTargetSpec,
-    ExecutionSpec,
+from .contracts.models import (
     Experiment,
     ExperimentSpec,
-    ExperimentTargetSpec,
     Metadata,
     MlflowSpec,
     ModelSpec,
@@ -191,6 +188,7 @@ def expand_experiment_matrix(experiment: Experiment) -> list[Experiment]:
                     benchmark_profile=[benchmark_profile],
                     metrics_profile=[metrics_profile],
                     namespace=experiment.spec.namespace,
+                    _namespace_explicit=experiment.spec._namespace_explicit,
                     service_account=experiment.spec.service_account,
                     ttl_seconds_after_finished=experiment.spec.ttl_seconds_after_finished,
                     stages=StageSpec(
@@ -205,24 +203,9 @@ def expand_experiment_matrix(experiment: Experiment) -> list[Experiment]:
                         version=experiment.spec.mlflow.version,
                         tags=dict(experiment.spec.mlflow.tags),
                     ),
-                    execution=ExecutionSpec(
-                        mode=experiment.spec.execution.mode,
-                        timeout=experiment.spec.execution.timeout,
-                        priority=experiment.spec.execution.priority,
-                        verify_completions=experiment.spec.execution.verify_completions,
-                        profiling=deepcopy(experiment.spec.execution.profiling),
-                    ),
-                    target=ExperimentTargetSpec(
-                        base_url=experiment.spec.target.base_url,
-                        path=experiment.spec.target.path,
-                        metrics_release_name=experiment.spec.target.metrics_release_name,
-                        endpoint_scope=experiment.spec.target.endpoint_scope,
-                    ),
-                    target_cluster=ClusterTargetSpec(
-                        kubeconfig=experiment.spec.target_cluster.kubeconfig,
-                        kubeconfig_secret=experiment.spec.target_cluster.kubeconfig_secret,
-                        host_aliases=dict(experiment.spec.target_cluster.host_aliases),
-                    ),
+                    execution=deepcopy(experiment.spec.execution),
+                    target=deepcopy(experiment.spec.target),
+                    target_cluster=deepcopy(experiment.spec.target_cluster),
                     overrides=OverrideSpec(
                         images=OverrideImagesSpec(
                             runtime=runtime_image,

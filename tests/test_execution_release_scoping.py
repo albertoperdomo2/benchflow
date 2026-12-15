@@ -111,7 +111,6 @@ class ExecutionReleaseScopingTest(unittest.TestCase):
         manifest = render_pipelinerun(
             plan,
             pipeline_name="benchflow-e2e",
-            setup_mode="auto",
         )
         manifest["metadata"]["name"] = "qwen3-06b-a1b2c3"
         manifest["metadata"].pop("generateName", None)

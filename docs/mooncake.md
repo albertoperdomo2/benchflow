@@ -77,15 +77,17 @@ For fresh native-vLLM versus Mooncake runs on Qwen and Nemotron, use the
 [matched CPU comparison matrices](native-mooncake-cpu-comparison.md).
 For native-versus-Mooncake CPU + NVMe spill, use the
 [NVMe comparison matrices](native-mooncake-nvme-comparison.md).
+The [two-node Nemotron guide](site/guides/nemotron-multinode.rst) covers native
+and Mooncake NVMe and CephFS storage, HBM-only controls and the GPU claim template.
 
-Use the record's `image` digest as `--runtime-image` or in a deployment profile:
+Use the record's `image` digest as `--set overrides.images.runtime=IMAGE` or in a deployment profile:
 
 ```bash
 bflow experiment run experiments/rhoai/offloading/mooncake-offloading.yaml \
-  --runtime-image quay.io/your-org/vllm-mooncake@sha256:<published-digest>
+  --set overrides.images.runtime=quay.io/your-org/vllm-mooncake@sha256:<published-digest>
 ```
 
-For a remote target managed by another cluster, also pass `--cluster-name`.
+For a remote target managed by another cluster, also pass `--cluster`.
 The existing experiment uses Gemma 4 31B, TP2, detailed metrics, and the
 `mooncake-embedded-cpu` deployment profile; it is not a minimal smoke test.
 Review its node affinity and the profile's RHOAI version, host-memory sizing,
@@ -98,9 +100,15 @@ the release resources, including the master's metrics PodMonitor. The master
 inherits model node selectors/affinity/tolerations. RHOAI discovers the installed package and CUDA library
 paths at runtime instead of assuming a Python version. Prepared NVMe mounts and
 working RDMA remain infrastructure prerequisites for the corresponding profiles.
-There is no managed Mooncake deployment path for `rhaiis` or llm-d yet.
+There is no managed Mooncake deployment path for `vllm` or llm-d yet.
 
-## NVIDIA runtime for the NVMe store
+For a standalone store, set `options.mooncake_store.volume_name` to one writable
+volume from `runtime.host_paths` or `runtime.pvc_mounts` and set `offload_path`
+to its mount path. Existing hostPath profiles can use `host_path_name`. Each
+sidecar advertises its pod IP, applies the configured disk quota to the bucket
+backend and writes to its own release-and-pod directory on the selected volume.
+
+## NVIDIA runtime for the standalone store
 
 Standalone NVMe deployments reuse the CUDA-enabled serving image for the
 `mooncake-store` sidecar. Even in TCP mode its native client links to

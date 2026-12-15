@@ -1,0 +1,586 @@
+{
+  "experiments/llm-d/kv-cache-wins.yaml": {
+    "children_sha256": "338617b0be1f666aa905b1319062d481a7507ac6645747ac71eae651f1c8cf4d",
+    "matrix_sha256": "1ff87f71c7c2393cdc3b6354140a28266af9f865e09c61de284ca546e2ba6285",
+    "plans": 2
+  },
+  "experiments/llm-d/offloading/fs-tier-job-split.yaml": {
+    "children_sha256": "650bd32c310cde0c1cc4f4159f02acfb029836f83bc0a8026f7ee7275aa51219",
+    "matrix_sha256": "1df2909e0c6baa9741384c2558d73711cdd59eed53d138d9af0a4c1d6ccfe71a",
+    "plans": 3
+  },
+  "experiments/llm-d/offloading/qwen3-32b-storage-offloading.experimental.yaml": {
+    "children_sha256": "0c74c20c6cc5d9e66a04e7a177e6df176a88014f617aa8029d542025b74eb59f",
+    "plans": 1
+  },
+  "experiments/llm-d/offloading/qwen36-35b-cephfs-offloading-scalability.yaml": {
+    "children_sha256": "f12eff6261e1e0babb983ebcc04f098cba4bceda6f8a3e7fd5e760a48f6f3885",
+    "matrix_sha256": "5d8607fa8af0f086024ff74b8b8fbd937109a7f808e1fd153f7077353cb7b1ec",
+    "plans": 36
+  },
+  "experiments/llm-d/offloading/qwen36-35b-nvme-offloading-scalability.yaml": {
+    "children_sha256": "a7935399be024d2c7b48db06ecd0931be3bde709ff128d5876de4bf3e7894087",
+    "matrix_sha256": "5714c4696b5ce053ff74a8302a1059faf4f057edf7d9786fe2fddbaa3e5e41d8",
+    "plans": 32
+  },
+  "experiments/llm-d/offloading/qwen36-35b-offloading-scalability.yaml": {
+    "children_sha256": "08a61bd03f571c9b126ce5e2fc168275dc3c50b9810c7adeeb1c9dec574071b0",
+    "matrix_sha256": "065b73957f07937312cd2c953a3a0b30e348657f088c7c3b1f90968ade4613df",
+    "plans": 72
+  },
+  "experiments/llm-d/qwen3-32b-dev-benchmark.yaml": {
+    "children_sha256": "fc40a2bcc51c293d59d2a194071bf9110cd290bb509f79a8b0d31abe0fb01236",
+    "plans": 1
+  },
+  "experiments/llm-d/release/gpt-oss-120b-release.yaml": {
+    "children_sha256": "3c67f0e6b06f521cbb5a096f5d571d8beb70f057f3ad97549c0afa571d5929e4",
+    "matrix_sha256": "e3f663528dde24b84f0eb0733a43d2ca5f587a3e10d1347e64c418b4fd4da33d",
+    "plans": 6
+  },
+  "experiments/llm-d/release/llama-33-70b-release.yaml": {
+    "children_sha256": "41fbd3b01573d0ce623e7980a3bbced09501396224cd34e9444da71eb731fdb4",
+    "matrix_sha256": "b76b8f0768dd79ef265313f7a1b288e0616032723c450bdb059ad785bb21e736",
+    "plans": 6
+  },
+  "experiments/llm-d/speculative-placement.yaml": {
+    "children_sha256": "a4e10b32e620152fb353c4e8d3443e8ba8e7c0d22d3920b06fd3f220665fb2bb",
+    "plans": 1
+  },
+  "experiments/rhoai/hisparse/deepseek-v4-flash-hisparse-offload-matrix.yaml": {
+    "children_sha256": "c4cf10bf80c6d950f9190afcebe1077a35f2f1e90962c16047466acb2576a51c",
+    "matrix_sha256": "d19d96425fbafcba8f62dd1425adbc8c389ac1eb01861cd138e9f5706b011a7e",
+    "plans": 6
+  },
+  "experiments/rhoai/hisparse/glm-53-hisparse-offload-matrix.yaml": {
+    "children_sha256": "cd9efee211fcb736b1616ac62e77c059fe95be5e4049d37860d195062b6c01e3",
+    "matrix_sha256": "58eeef2a72e4603d4b6c98e9615282bbf9e00f5d18105f7ae9a8f9aff1138f54",
+    "plans": 2
+  },
+  "experiments/rhoai/offloading/abc.yaml": {
+    "children_sha256": "fb76b6b28615989b9a7b5fd3a5a821740ab8ba744949535ffdfbdd5e7e9b562c",
+    "matrix_sha256": "6b7884da322acd9e63a042e0fa6880620509d19446177dbe2885517bc609c189",
+    "plans": 2
+  },
+  "experiments/rhoai/offloading/cpu-offloading-gpt-oss-120b.yaml": {
+    "children_sha256": "106c14370879a0c2bff326a0dc4589e328275f4e922ac262e703bf1066329eeb",
+    "matrix_sha256": "42a7beb0839ed0bc41a2459e986652fd1b95181e9965b2b6c98668ad81f869fa",
+    "plans": 6
+  },
+  "experiments/rhoai/offloading/cpu-offloading-qwen3-32b.yaml": {
+    "children_sha256": "88f8cd7611911c173ff8cb98599f60f24683d74d0dbfdf9d1e1bbc5598fc8b8a",
+    "matrix_sha256": "d376a391e5357d0b5c93c86165d3308631c2cb93e8ed30d744b157db6c5432f3",
+    "plans": 6
+  },
+  "experiments/rhoai/offloading/cpu-offloading.yaml": {
+    "children_sha256": "6ea81a380e87d7141f03d0a1cc1cc7eb00bcdf4fc7f5360daa67a54c7760e285",
+    "matrix_sha256": "68fea11d12a7aab661ea8234d2bb52dc96a31f00c3c925d56255b175a5a3ad53",
+    "plans": 4
+  },
+  "experiments/rhoai/offloading/fs-tier-job-split-rhoai.yaml": {
+    "children_sha256": "faca221ef0f8e612fefd100b6d015402294ab161e9ecf0703c00f82d803e75f0",
+    "matrix_sha256": "93d952b7e5b7f069b6186a062e3eca307ff981bb636cba4db53594595d96b29d",
+    "plans": 3
+  },
+  "experiments/rhoai/offloading/fs-tier-job-split.yaml": {
+    "children_sha256": "30fd6284e4f7c20ed881b29e0b009ae44e116ed28693d849e01137e22dbe3f2e",
+    "matrix_sha256": "62fc1120696cf26a16d963c676030300257cd08550ef262321d16e12e99aeb9f",
+    "plans": 3
+  },
+  "experiments/rhoai/offloading/lmcache-cpu-256g.yaml": {
+    "error": "LMCache requires a supplied runtime.image in the deployment profile or --set overrides.images.runtime=IMAGE"
+  },
+  "experiments/rhoai/offloading/lmcache-cpu-qwen36.yaml": {
+    "error": "LMCache requires a supplied runtime.image in the deployment profile or --set overrides.images.runtime=IMAGE"
+  },
+  "experiments/rhoai/offloading/lookahead.yaml": {
+    "children_sha256": "ae2a451321aca4a8657490aaad6fb530c54d245e685ce4e07f858a8a555badf7",
+    "matrix_sha256": "231544e6aa106634dca263b27050fed340dd6edf013340933ee1b59f9f82c8f5",
+    "plans": 2
+  },
+  "experiments/rhoai/offloading/mooncake-offloading.yaml": {
+    "children_sha256": "f0024c8f224f7d1e2d9ce790f0cad4865534c069f21878214b0c30d121203e30",
+    "plans": 1
+  },
+  "experiments/rhoai/offloading/native-cpu-256g-vllm032.yaml": {
+    "children_sha256": "996c094a7d97e66bd232495dd4320507ab7d1fec50c0bc5ffe1c7852d8d19e51",
+    "matrix_sha256": "21a839f55459fd72db8dfe3b3ed1d9920527b6eae73f4b53a7b36bd6e7710dfe",
+    "plans": 2
+  },
+  "experiments/rhoai/offloading/native-cpu-qwen36-vllm032.yaml": {
+    "children_sha256": "aeb55fa22ac220f2d4bf2ac0dfe72acb6dac8ff04666e2abda639b4f5e349ee3",
+    "plans": 1
+  },
+  "experiments/rhoai/offloading/nemotron253-hbm-mooncake-multinode.yaml": {
+    "children_sha256": "aab4193dbb393c59b497c04999ac503d3ecbff1a2a59f10f6912bb1a26ec3025",
+    "matrix_sha256": "a63832be9f57a53a610a39761b77303c7752bbe3a79e4e45d477e555d88c9ef5",
+    "plans": 6
+  },
+  "experiments/rhoai/offloading/nemotron253-native-fs-multinode.yaml": {
+    "children_sha256": "0de29decb271af62e3be154c0ce17c8714311879b5d594e81262b19809450e27",
+    "matrix_sha256": "55e4c1a9d40ff662fb162bb41f08cc8a914b96d2731dd29c539f1b49c4ed28c3",
+    "plans": 8
+  },
+  "experiments/rhoai/offloading/nemotron253-native-mooncake-cpu.yaml": {
+    "children_sha256": "13edfaa05592c83d2226d3a1467f1f76b8cc48f766acdfc1030f34e2733fc1ce",
+    "matrix_sha256": "c4ef6337264139d933d4ad37bdbafb78187df89f73aa109f72f5ac7f1a748aee",
+    "plans": 3
+  },
+  "experiments/rhoai/offloading/nemotron253-native-mooncake-nvme.yaml": {
+    "children_sha256": "47d49887b91356e8b2e54e04102d53a0c44366973e81e83f6adbbac15cf04410",
+    "matrix_sha256": "bbe25e35b57d213577c90d896e614962b0a3ce7b2189fb481856aa5b1641cf32",
+    "plans": 2
+  },
+  "experiments/rhoai/offloading/qwen36-mooncake-nvme-rerun.yaml": {
+    "children_sha256": "b06a8ef101c7722002589858a6f375a748bb804ed6d7b6b206dc0449750800b8",
+    "plans": 1
+  },
+  "experiments/rhoai/offloading/qwen36-native-mooncake-cpu.yaml": {
+    "children_sha256": "db6cfc70ae744f3c22f394f5a166da82f749065ad0d9db92bae9097ffdaf62e8",
+    "matrix_sha256": "c8dee50be78c575293193ddb0f40b8bb8234a36c7b3304bd63f42c7c3b677967",
+    "plans": 3
+  },
+  "experiments/rhoai/offloading/qwen36-native-mooncake-nvme.yaml": {
+    "children_sha256": "5a9b3acc7e9c3bdb2f5bd4ea9cda57cf53ffe1ad3f1a4fe47166e6127f13ca21",
+    "matrix_sha256": "b846502549d87ef932ef25aa88eea2b73bc09460de7ac41994c74b52fcf83594",
+    "plans": 2
+  },
+  "experiments/rhoai/offloading/retrieval-parallelism.yaml": {
+    "children_sha256": "9b26217e16188befd1df83bdb889a9d453a31fad18318d1f1dae7ef6e287c9e2",
+    "matrix_sha256": "55ea99116e35893b91f4616dd05ded77c65fdad74c1b51ccc8023a2081ae2bd3",
+    "plans": 2
+  },
+  "experiments/rhoai/profiling/rhoai-multiturn-profile.yaml": {
+    "children_sha256": "5f8c2083a98cb261ddcd4d8aad5e0f4fdd2c31a17f284d7b002ce127b44da15e",
+    "matrix_sha256": "9d958d672ad7364b2840c91744bcc53c8a032f1ebed798a9bf6a0b524129cb92",
+    "plans": 2
+  },
+  "experiments/rhoai/release/gpt-oss-120b-aiperf-release.yaml": {
+    "children_sha256": "137d24edf2947747483dfe85f2ee846a07d40b609bb145192fcf24089f54b107",
+    "matrix_sha256": "a3e75607a36091baf1a3e884fef30eca9104e2becb074b4137658f3be8a19208",
+    "plans": 4
+  },
+  "experiments/rhoai/release/gpt-oss-120b-release.yaml": {
+    "children_sha256": "8e4421bb26be00c679540642c7c154afb41ccc03f344e709d7d04385dda302b6",
+    "matrix_sha256": "e39c26bd3d319fc63e93d59587a1d766a60be8d161b8559d384e217fe362e75a",
+    "plans": 12
+  },
+  "experiments/rhoai/release/llama-33-70b-aiperf-release.yaml": {
+    "children_sha256": "b957a88613a75c986776b2b51f2e54059c9dce06b71d204e2b46ba2c47c93374",
+    "matrix_sha256": "49c34c1ba69234c31f7e3b6d7fdbb75679cda0b6c060e4f9e666ddde74468af1",
+    "plans": 8
+  },
+  "experiments/rhoai/release/llama-33-70b-release.yaml": {
+    "children_sha256": "bfdf2a23ce9951c9e0c6278951bc580c9dcc95fdf824183696b26d6d8c022f43",
+    "matrix_sha256": "fca01abc0191580c39d1a2aa6e0657e2cb87a181d1a5e07d2c0c765559fc100a",
+    "plans": 12
+  },
+  "experiments/rhoai/selective-loading/selective-loading-combined-policy-validation.yaml": {
+    "children_sha256": "b18e177a40ae182744c81ae656a8da969381e10eb584985fd24bbc4f7a116286",
+    "matrix_sha256": "e34ed0385eff3f23029a26b65faa28b17cac631cf3c03cb9d3f377a178f9284b",
+    "plans": 20
+  },
+  "experiments/rhoai/selective-loading/selective-loading-focused-crossover.yaml": {
+    "children_sha256": "a8607570b714a313c7c986e45114e821779fb26e8428e4c06bec378a1f277146",
+    "matrix_sha256": "abb0b996eccfc766fc128f600a74429c716cd3097858561b7b3c087ce05419ad",
+    "plans": 24
+  },
+  "experiments/rhoai/selective-loading/selective-loading-pr-regression-validation.yaml": {
+    "children_sha256": "947d22e42b969642875fdac7d5605fe46755ba6636f46376475d77022a24b98f",
+    "matrix_sha256": "0014ab9d9b5a9390131cfa4ecf9a10b478b86130c3b12638c590a652b0ab553f",
+    "plans": 4
+  },
+  "experiments/rhoai/selective-loading/selective-loading-queue-gate-validation.yaml": {
+    "children_sha256": "fb82836afbf7c10d5e4cba692ea070aa7335fa989b96bbd1d669335f87064439",
+    "matrix_sha256": "4851064d9b4b7ca6ddd0ee19daf9ccebf915ee28df031d4d9052830b1b09ff61",
+    "plans": 15
+  },
+  "experiments/smoke/llm-d-inference-sim-smoke.yaml": {
+    "children_sha256": "53ff7e16361436e0f6aaf25ee95419769317be8fbc19994fb238afd52f952172",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-existing-endpoint-metrics-smoke.yaml": {
+    "children_sha256": "80f8334a11ced7daab43bcc145ab99b4695bdaab9ec67185640759556af03919",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-llm-d-inference-perf-smoke.yaml": {
+    "children_sha256": "0763b923647318c4c4620684b2b73cb97711a7a99455a0cd9a13bd04b8890bcf",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-llm-d-matrix-smoke.yaml": {
+    "children_sha256": "699f5093e892f2db495282dccbdd1166bd40c3a84b47ae05d96706f6cb4d14ec",
+    "matrix_sha256": "2dce56380c05e38cee495925e1c6c4ddb7acb3268f2fff2186b3d0dcce0d3ca9",
+    "plans": 2
+  },
+  "experiments/smoke/qwen3-06b-llm-d-nsys-smoke.yaml": {
+    "children_sha256": "00eb4c4be579fd0812b6751e010fe7a8bb82a84230537f7ef9a3907f435b9890",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-llm-d-smoke.yaml": {
+    "children_sha256": "151b08dad3e26a8f154a8a970d1cdb398e80ec9957d462ca2fc6bc762e6afd94",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-llm-d-tracing-smoke.yaml": {
+    "children_sha256": "97b19eadbd6472f293cd759f527b34ac818170be6fda9244179be2d62235c893",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-rhoai-distributed-default-aiperf-smoke.yaml": {
+    "children_sha256": "2484f52e6cd2827c8508f63bb1e7b45132650da7dac0d5568d7b8b78ef1920ee",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-rhoai-distributed-default-smoke.yaml": {
+    "children_sha256": "b643975088f7cc5a0528139e085b3ffaac2621bed7459b79aa66fa00c5821b3f",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-rhoai-distributed-default-tracing-smoke.yaml": {
+    "children_sha256": "7f50365c3aee9e662097d362369c354f675625a1db2d9d5de31f60e7ef8b0197",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-rhoai-isvc-smoke.yaml": {
+    "children_sha256": "36e7737d30a715e0916236b4ef7830da2233f2371f65ad6264d19bb3832ce62f",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-rhoai-lmcache-smoke.yaml": {
+    "error": "LMCache requires a supplied runtime.image in the deployment profile or --set overrides.images.runtime=IMAGE"
+  },
+  "experiments/smoke/qwen3-06b-rhoai-matrix-smoke.yaml": {
+    "children_sha256": "92c21ca0dc5af7dcf4f5fbb0f873a96eee692d404c9098283317bcd65372b786",
+    "matrix_sha256": "f019bd77be44518ab6ad9aba31ad1aadf116085305ae66a3a8613b15cb2c0e0e",
+    "plans": 3
+  },
+  "experiments/smoke/qwen3-06b-vllm-py-spy-smoke.yaml": {
+    "children_sha256": "77623cfbc26251f3aa094ade98dedc51307d2b0b6a3169ddc0335d528f8c60ec",
+    "plans": 1
+  },
+  "experiments/smoke/qwen3-06b-vllm-smoke.yaml": {
+    "children_sha256": "33819bec8ead40780e03da8c2e09bb980a6a40081e5568607f1d159978b834a5",
+    "plans": 1
+  },
+  "experiments/vllm/glm-5-2-fp8-janus-h200-node2.yaml": {
+    "children_sha256": "17b1e2611d559409ecb3a005e8d3519f7205fdc55826bc8d4f854fd128cace0d",
+    "plans": 1
+  },
+  "experiments/vllm/glm-5-2-fp8.experimental.yaml": {
+    "children_sha256": "ff68c41b0ec3a0f0d86c8ebb16a32307c607dd2086c8b7b6c30782fe50aa701e",
+    "plans": 1
+  },
+  "experiments/vllm/inkling.yaml": {
+    "children_sha256": "21a93b95e8f315e80cccd2dc4de8eb61bb503fc69692e96cf7a6e9698e6977e4",
+    "plans": 1
+  },
+  "experiments/vllm/inkling2-kv-offload-regression.yaml": {
+    "children_sha256": "ea36f38c8623601630d8ae39ddf6462b19a59b3e4bc75490794e5482014dec73",
+    "matrix_sha256": "d9bf47e7f645c6c5a5c9b488d51e49dddf31d44407f95d7e84c30baaaf0cecb4",
+    "plans": 2
+  },
+  "experiments/vllm/kimi-k3-tp8-dp4-ep32.yaml": {
+    "children_sha256": "f06dce26c44fd488afc955ab320b8c77f40373c9dcc7d215ce6cc1d2ec89d82e",
+    "plans": 1
+  },
+  "experiments/vllm/llama-33-70b-release.yaml": {
+    "children_sha256": "2ceec527e5e3ec9c62be17adc6b60bdfaa5399aa102d8d7af2085237e0dc7f60",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-overhead-live.yaml": {
+    "children_sha256": "f28b052d9dbcd3967a92622c44e844bb5c5e018fe8dd60609613480ddb4fd247",
+    "matrix_sha256": "3cf97aa9f8b9ebeb1542ce2da60bfd09683ee8d5f8200f2456a54c77c1b4252d",
+    "plans": 5
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-overhead-request-errors-rerun.yaml": {
+    "children_sha256": "ed6b222fa655c02516d8b861965baec3b3d1adb3b1ac665d6ec58276bcb707de",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-overhead-streaming.yaml": {
+    "children_sha256": "4f40ddbe066544bd256a8540c84a4d3221a0f64758257a79d043ffe1551312f7",
+    "matrix_sha256": "1de25a3e941e3b73dce893de73a4fd8ee244e6e877bed9372ba7dfb8b69d900e",
+    "plans": 30
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-overhead.yaml": {
+    "children_sha256": "1f6d040266387e33f7cbc516bc77eeae4329463855821dd07fe61c3ff6a2f62a",
+    "matrix_sha256": "14d549692274c650d23b74147d0af7a0a54ee95ed3fa3f5bc1d78135193546c8",
+    "plans": 5
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-errors-live.yaml": {
+    "children_sha256": "baa910ba565fa927ccf7763d4efc3d54893714c71eeb301f21ae138b088c186c",
+    "matrix_sha256": "86f0d612d2cbecdae8efc9b4f2f6cc57408fcc3eafa3a945b6df9d8a303a0d37",
+    "plans": 4
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-errors-pprof.yaml": {
+    "children_sha256": "9421e624c577fbfb440934964d9fc3c04be015fc42865fae71d746ed4f922544",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-errors-sim.yaml": {
+    "children_sha256": "137a707573ff4302418793399015d85fadc36dc74f87a02cc93d04ec56b24cd6",
+    "matrix_sha256": "43bbe85568bdc3d345e08906d6f2d0edeebf02ffa31dfb1d3c17e82b8589be6e",
+    "plans": 12
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-final-three.yaml": {
+    "children_sha256": "a9d7331b99f933bdc2cb1c5def8ee278606e157051f4b16b7ccda78675a1940b",
+    "matrix_sha256": "e87196a0dee7a07ffdd161e2eb795ebf2bd4eec2cfb4f1cdde2785f863cb4a6d",
+    "plans": 3
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-full-retry.yaml": {
+    "children_sha256": "601800c2d16f65d4c297be113c5ebdc6dc2289a70b3d0678cfcc218b60ae0949",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-live-pinned-cohort.yaml": {
+    "children_sha256": "70fd16b18d09fe846a2051a2a61177cd96cf110b796bcd5ee38c18c98da2346e",
+    "matrix_sha256": "050b461cae93ce35fdc25434fd935c6f55bc3a856868695f74059f444370b5fc",
+    "plans": 12
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-pprof.yaml": {
+    "children_sha256": "64f6d57fbf27d89787212ec00762410123f8b9ba95e24173649595c8cf209464",
+    "matrix_sha256": "c8b77cd51aaea723001946b6cb3e23dd7bfe3adebbcda1afef851e9135d9a95d",
+    "plans": 2
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-primary.yaml": {
+    "children_sha256": "7afc83fd4bde414223246727304f68d47a148cd554dc4af654905106695adff3",
+    "matrix_sha256": "35f93d97203fefbefe590ddcd260a64838cebd4bf00c93162983b03bf1802478",
+    "plans": 24
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-remaining.yaml": {
+    "children_sha256": "87a9015502761e32ef406b54a5c9653652be1c83e914f338b03462862f642d29",
+    "matrix_sha256": "1d8046bd2f5c6481f4c80067b29c7a9e38d198731757767660c3bff2d9221789",
+    "plans": 5
+  },
+  "studies/experiments/llm-d/epp-tracing/epp-tracing-v1-sensitivity.yaml": {
+    "children_sha256": "9b56ee4635fcf28a9595321eda458e6d39f5646db2cf94e91c485b10578232ac",
+    "matrix_sha256": "458185364171e6a5638ff956cadf36420c6178c84718a0577c6ef6e32afb487d",
+    "plans": 60
+  },
+  "studies/experiments/llm-d/offloading/nemotron253-kv-block-fallback-baseline.yaml": {
+    "children_sha256": "bc597d6853a07ca6769204b1984f7166e123c75b5596507a201dec6096653d79",
+    "matrix_sha256": "cd0fc9686c911d8999b35e96bf16cbeb6aff082f45fc7dfc5f0878f42a4a2e6c",
+    "plans": 18
+  },
+  "studies/experiments/llm-d/offloading/nemotron253-kv-block-fallback-candidate-pilot.yaml": {
+    "children_sha256": "8edfcc46f4a31fc01d9f43090b263fa5b4fa6c6b240ed523621eda95e6636ffc",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/offloading/nemotron253-kv-block-fallback-candidate.yaml": {
+    "children_sha256": "6b02894ef6fee04e518a9a7dccfece0d77756572ac16f6f329038236ab19e244",
+    "matrix_sha256": "5e2368773790da3ffe966b1d620e7f4951fb3dd58b7d0df9d76ab2d242ba6db6",
+    "plans": 15
+  },
+  "studies/experiments/llm-d/offloading/nemotron253-kv-block-fallback-control.yaml": {
+    "children_sha256": "da94443d88e042e2124624dc3d1507008f4c2c3229b53e47d4b813cfc5bda656",
+    "matrix_sha256": "ca6b3c871f553e878d8c5c08a34d428e50abfefc7fb9a84ea9ee9b129ad02bde",
+    "plans": 3
+  },
+  "studies/experiments/llm-d/offloading/nemotron253-kv-block-fallback-pilot.yaml": {
+    "children_sha256": "b7829a0819857ded7ddc176812e6f69c1796746c36113717642047f93bc4d398",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-block-fallback-baseline.yaml": {
+    "children_sha256": "08a8d0cd2103692cddf8926a01de6b54f3b053def0218d042d264466676aa1bc",
+    "matrix_sha256": "2a7511bbc5e27ac88839a9fce0d816a0dc6d4f4a5113be616436085db829de6c",
+    "plans": 18
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-block-fallback-candidate-k32-pilot.yaml": {
+    "children_sha256": "eb5d6aca389f2d92a9beeca8a39d67c6d937af254f958c9b295ce415808bad75",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-block-fallback-candidate-pilot.yaml": {
+    "children_sha256": "d1606356b4688be60b9ecc9134097e659cda3628749d4e196b94a5885a416c9e",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-block-fallback-candidate.yaml": {
+    "children_sha256": "7fe9a195ec230d9723ab1a67b749a3bdbb15889e7d74bec98d5dea2beb57b93b",
+    "matrix_sha256": "91e5c72e844271bdad7792d1db9b6f151860a50886578d25650e64d9db2dbc69",
+    "plans": 15
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-block-fallback-control.yaml": {
+    "children_sha256": "cc3a124e3020343cbb240af7ce41d4c8f8838ea98d2b05ec16fd49220febf0a1",
+    "matrix_sha256": "dec2cdf8e93e55a494bf22f7a6d337b24b27b92e3e5262902d9724da0a1d7603",
+    "plans": 3
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-block-fallback-index.yaml": {
+    "children_sha256": "fd07af67d48e1b4d7067553857c1ad6bf6e9926b0de0dae0c40c3ffb9c8fc2cd",
+    "matrix_sha256": "179d323c823642a077bbc5d2f5386495e1ee1a28cff418316dacd8d48f091a0a",
+    "plans": 3
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-block-fallback-k32-pilot.yaml": {
+    "children_sha256": "46f525ed5fb78a1354a628d71d0cd45ab137ab9e5bcaa0a736d9ba71e5fb077c",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-block-fallback-pilot.yaml": {
+    "children_sha256": "dd6e926eb12cff2a4f4af7f56d5f2ec94358ec3c80cb8503b7636d3b0a7ac7ad",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-block-fallback-shadow.yaml": {
+    "children_sha256": "a00eedb918ff7096d7b7d1e69d16d0cd4f2e424f30750f5ab0641628c10e21cc",
+    "matrix_sha256": "16b0d1efdd54249cb935d173c78420eb78d58377d24e8bf280ab28f03c480a85",
+    "plans": 3
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v2-boundary-released.yaml": {
+    "children_sha256": "c1cc2c8535c58dc46c548b4bdf74b3b681dc60345b27db929e1908eb91d36484",
+    "matrix_sha256": "79e9bea72c9d2bd359bcca2c94d89d709c0997472b55fe37f71a7f37f10b5a15",
+    "plans": 12
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v2-boundary.yaml": {
+    "children_sha256": "1a712105df388395da1378669f7b8b78ba247c672cb3100e8a55e91462478470",
+    "matrix_sha256": "3749247a8e3249cbde2437560b6f1bea439790b3722758bcd7d08a31c01aeae8",
+    "plans": 24
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v2-control-released.yaml": {
+    "children_sha256": "30f8de08d0688deb8da1792cd66d7f1af80eb249dd612155cf59ef6fea791370",
+    "matrix_sha256": "1040b659e811dc22e3e14953dddc6baf041d2ed00ae25a0d3ac30fa63311c917",
+    "plans": 6
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v2-control.yaml": {
+    "children_sha256": "03df8ca7f52c7ad473fc544c1555357575a609147b30fcd1b1d5ef703231dfa0",
+    "matrix_sha256": "74da5c561a2de38a5fb65ac93f521466bbd6c32deef81d36807fd4e5be1c6d01",
+    "plans": 12
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v2-latency-released.yaml": {
+    "children_sha256": "0b28358ee21c2571cb66719de6a27f5a838b40d8d55adbf327ae330190caff25",
+    "matrix_sha256": "0b00c7ea7d528699d357500d2abd26d39dab222eee44582d3e8b0d61977a2694",
+    "plans": 6
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v2-latency.yaml": {
+    "children_sha256": "882aa551f45d2fa4ef08599e1a8ea948e925ce9501febd12a684331d121c35a1",
+    "matrix_sha256": "bee18d63df2cf18475de40a1ed2825d27b362c775c07d5f425aaf656a0a64588",
+    "plans": 12
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v2-shadow.yaml": {
+    "children_sha256": "c5a6eb9f1f6a9c221db64297de2ece974b8818a6a864f312c588f73c4caa5d05",
+    "matrix_sha256": "42e353b7fda67dceb58de83340d67e742ff8fd453e8ea6e116876eacd1fcbb76",
+    "plans": 6
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v2-short-released.yaml": {
+    "children_sha256": "375b0252beb16b223f763707dddf2651be55413b336d1693655ecb7c0afeaaf8",
+    "matrix_sha256": "aaf70180acf3786364d398f541e2636f927383133468db1218cce25416dce20b",
+    "plans": 6
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v2-short.yaml": {
+    "children_sha256": "2200c4365ca26325b0621d5a5bd6cfb3de7e28af60fc6904e6154bbccfa930f3",
+    "matrix_sha256": "eba468e724df606a195d7eb92ce818a6713012dddf071da2415d408a1f7b3705",
+    "plans": 12
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v3-boundary64.yaml": {
+    "children_sha256": "0ed1fcc8da67bfa786fe2e00e47feaf46c3342987657341a4b119c1166a6cb97",
+    "matrix_sha256": "64b472d776cef9f0fee4a3473a7e226c70c4d54349c82052e939752338e3bf02",
+    "plans": 3
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v3-control.yaml": {
+    "children_sha256": "c1384eab082217fff6c11b86eee2b956591ac0bf6cb8ca70396d0dba77c090a4",
+    "matrix_sha256": "95ef3756ca87f897ba07712a32f254d66952477c72f448688bc6c7ea42db1eb6",
+    "plans": 3
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v3-short.yaml": {
+    "children_sha256": "8ba5801b67b820374c27269c9007790312b2f4eca63e95c14af28188e2443f9c",
+    "matrix_sha256": "68938898ca59acc750d0c6023d3915f26104e127de7e150478cbabf360c0b7a0",
+    "plans": 3
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v4-boundary64.yaml": {
+    "children_sha256": "b1743e9495bf8c9528f047ea94305739f36da85ffafe88155ce73d0c823d96a2",
+    "matrix_sha256": "4cd96a596404129e82449079296faa88800532f2eaddc6db893f975d0a11f3a9",
+    "plans": 6
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v4-control.yaml": {
+    "children_sha256": "8727867f4b3acd46f39e6cb578896fcc979fc1e18846b9853f6e519841166d86",
+    "matrix_sha256": "26fcad7032cca87e2a0aca188ed0c4450e4f1135ab6521ab9480459c20f15374",
+    "plans": 6
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v4-short.yaml": {
+    "children_sha256": "ec19d85df4952df1c6880baf4aa2efbe31e037c5d0684f63be859174ca10d0a3",
+    "matrix_sha256": "c341fe9985e05d69f0995af98dd6559af8c2fc7eb48e2fdc419d53feef3374c3",
+    "plans": 6
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-agentx128k-c4.yaml": {
+    "children_sha256": "64b92301c184c02863ac6c63647707a6c2dcf36c420afc465e0b9451fcef3d6d",
+    "matrix_sha256": "0659cb3bb9465198b2d7266405dd22cc8e213bee355aafca95fc9bb11db834c5",
+    "plans": 2
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-agentx128k.yaml": {
+    "children_sha256": "784298be607d2c32c8d893ecf61a1c23d2d538b70d406c58e77343affd1e555a",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-agentx32k.yaml": {
+    "children_sha256": "01130d4d5fb0195d741868cdeaa8f8eb82ce190d1979a0fe07811ddc47f78fc3",
+    "matrix_sha256": "27f0f8f9b8d113e0e10398adc1732e160c27fa6319759cb70fedaf6d9b6e2770",
+    "plans": 2
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-boundary64-s42.yaml": {
+    "children_sha256": "000b97a3d2a7f29fb228ecf8b33771506777f31cee57c520bb1457dd6d614487",
+    "matrix_sha256": "3fb2427edb5d6063309c850100efa95b03aaeaa76954e3005466143eff00595c",
+    "plans": 4
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-boundary64-s456.yaml": {
+    "children_sha256": "d435c8054c3cca70b316b04754f33eb9da2959270309953417daff7020fda061",
+    "matrix_sha256": "0635f5b780df1b7f81c418c14e0f798e1fb478f214602d23bf3990df950198d6",
+    "plans": 4
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-boundary64.yaml": {
+    "children_sha256": "c8aa11b3b6a8137736c4eb342345070946b2b686867445bd318f3f4548ff230c",
+    "matrix_sha256": "177499e02c1d31d8ee3a3a4ee711b1594761e9742ea9e21f47bf6a1a2b7ef344",
+    "plans": 7
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-control.yaml": {
+    "children_sha256": "e0da441977abe55999207a6f79c05922276a1704f87f51557b5923f84d576d06",
+    "matrix_sha256": "946e1f6a61638690fa753593af47362017bac4281798a43dc5b877e8c6f64433",
+    "plans": 7
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-short-rate4-s42.yaml": {
+    "children_sha256": "b43b79ab6c9ac3e88fa68a64a948b5da823a44e67f288a38162ca295f1b41c64",
+    "matrix_sha256": "0e85bb1499ff07bf5f7e2b8a023445c1b73a6e8279f6976ce390dd7a042fb0db",
+    "plans": 2
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-short-rate4-s456.yaml": {
+    "children_sha256": "e9e559bed9e787c55cdfb6ac64d0a6fbb2faff9fb848f8280e5e011d04f52cc0",
+    "matrix_sha256": "91f5ed0490717849b4b2be04584022aab042711d29b336f1409706ce862d1ea6",
+    "plans": 2
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-short-rate5p5-s42.yaml": {
+    "children_sha256": "f1fa435f7c821f5a01adb444fe0228de8eea91c6785bcb3dd62541ebfb995f9d",
+    "matrix_sha256": "43982e171269215af0e67848c41ec15a22976eebdf3460ab08c89a9c471934b9",
+    "plans": 2
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-short-rate5p5-s456.yaml": {
+    "children_sha256": "518f86df01fd91e2b02b603ebc06143a94c72442ad31f18198ffecd134869632",
+    "matrix_sha256": "cfcf7d68b85f07bdf1aafbb24f430fbff968cd79815e59b44202bdd1c147e45b",
+    "plans": 2
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-short-replay2-s42.yaml": {
+    "children_sha256": "0cdb598ccabe9f7c0a0587489684df380acd3135c86ef1752a370c0810115370",
+    "matrix_sha256": "81d84bb03f8702a2105603a4dbf1d0857fdb459940a69253fa322c9339515111",
+    "plans": 3
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-short-replay2-s456.yaml": {
+    "children_sha256": "c57fba926c2001d70282c536da0d9681a3a6de10b6f057f06d7293f437b8e29c",
+    "matrix_sha256": "40f5c934f1e5f823d5ad7da1002c1932a7b89afc39660f36da686a7580229d7f",
+    "plans": 3
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-short-s42.yaml": {
+    "children_sha256": "74521f16a7ef08ee7fc84e6a95ff406050efc72f62782b262bcb4c62d684960c",
+    "matrix_sha256": "88fd13c6301c6a184b6772fe6b4b644b11c573a2b9d035166c9e1107ad48ecad",
+    "plans": 4
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-short-s456.yaml": {
+    "children_sha256": "9a801cdda9b02bed390d48f8ae1af56f1cbf09d31f2859a90eec0bfcfc320bf4",
+    "matrix_sha256": "4c4a0a3c5ae0fd17b7cdc438ac922f207fa712541f61881b5e146c96c2ae808b",
+    "plans": 4
+  },
+  "studies/experiments/llm-d/offloading/qwen32-kv-fallback-v5-short.yaml": {
+    "children_sha256": "b64941647741fd44582f72e3487c414bfa5aa69f52590044a998096a97961198",
+    "matrix_sha256": "ea2ca39f18b77f0b7661b2ab256fdf12694731269428beaec4269327d55fd726",
+    "plans": 7
+  },
+  "studies/experiments/llm-d/offloading/tmp-qwen32-kv-block-fallback-baseline-rerun-k16.yaml": {
+    "children_sha256": "46bde255a4feb7f94563ecd680ebcbcbd1074e064da578a3d36f9ba14257a1e2",
+    "plans": 1
+  },
+  "studies/experiments/llm-d/offloading/tmp-qwen32-kv-block-fallback-baseline-rerun-k4.yaml": {
+    "children_sha256": "676a158e1aeb0c4b99a59d5d6c9f782e1f767653c15ed367e621eec5b6b2fb12",
+    "matrix_sha256": "b8a71e065548ec062f6ca876b40fd331c5ed8c909798a80ab8e86ee2fc428558",
+    "plans": 2
+  },
+  "studies/experiments/llm-d/offloading/tmp-qwen32-kv-block-fallback-baseline-rerun-k8.yaml": {
+    "children_sha256": "f79edcede289b2d1bdf12e3a65ff72e8feee830839b0fdb0cc95d3783906f447",
+    "matrix_sha256": "8dd3aab0021c89ff70e1bcaaac4c5518338303354f8b8776c885f5fb33acc01c",
+    "plans": 2
+  },
+  "studies/experiments/rhoai/tracing/qwen36-35b-vllm-027-traces-70pct.yaml": {
+    "children_sha256": "1e993746bdc24a8fc3b2cb396c39a21e7524dbdc738d4c977c0fe189221d7984",
+    "plans": 1
+  }
+}

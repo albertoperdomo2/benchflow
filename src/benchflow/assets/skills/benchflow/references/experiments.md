@@ -21,10 +21,11 @@ Use the CLI stages in increasing order of commitment:
 ```bash
 bflow experiment validate <experiment.yaml>
 bflow experiment resolve <experiment.yaml> --format yaml
-bflow experiment render-deployment <experiment.yaml> --output-dir <directory>
+bflow experiment render <experiment.yaml>
+bflow deploy render <experiment.yaml> --output <directory>
 ```
 
-Consult each command's `--help` for repository-root and profile-directory
+Consult each command's `--help` for additional catalog
 options. Inspect resolved replica counts, GPU requirements, placement,
 benchmark load, target cluster, and cleanup behavior before submission.
 
@@ -35,7 +36,7 @@ target cluster and image:
 
 ```bash
 bflow experiment run <experiment.yaml> \
-  --cluster-name <target-cluster> \
+  --cluster <target-cluster> \
   --benchflow-image <image>
 ```
 

@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from benchflow.assets import render_yaml_documents
+from benchflow.kube.admission import GpuUsage
 
 # Initialize the orchestration package before importing kueue, which is also
 # imported by orchestration.service.
@@ -12,7 +13,6 @@ from benchflow.kueue import (
     NODE_EXCLUSIVE_FINALIZER,
     SETUP_KEY_ANNOTATION,
     _cluster_active_setup_key,
-    _migrate_legacy_queued_run_plan,
     _release_and_unfinalize_workload,
     _workload_json,
     _workload_has_quota_reservation,
@@ -53,22 +53,17 @@ class StopController(RuntimeError):
 
 
 class KueueRemoteCapacityTest(unittest.TestCase):
-    def test_legacy_sequential_placement_is_migrated_for_queued_run(self) -> None:
-        payload = {
-            "deployment": {
-                "runtime": {"placement": {"mode": "sequential", "spread_pool": ""}}
-            },
-            "execution": {"timeout": "3h"},
-        }
-
-        migrated = _migrate_legacy_queued_run_plan(payload)
-
-        self.assertTrue(migrated)
-        self.assertEqual(
-            payload["deployment"]["runtime"]["placement"],
-            {"mode": "", "spread_pool": ""},
+    def setUp(self):
+        # These fixtures contain only ordinary PipelineRun Workloads.
+        self.enterContext(
+            patch("benchflow.deployment_lifecycle.recover_platform_operations")
         )
-        self.assertEqual(payload["execution"]["mode"], "sequential")
+        self.enterContext(
+            patch(
+                "benchflow.kueue._controller_registry",
+                return_value=(["benchflow"], {"local": {"secret": ""}}),
+            )
+        )
 
     def test_quota_reservation_is_not_admission(self) -> None:
         reserved = _workload(admitted=False)
@@ -110,7 +105,7 @@ class KueueRemoteCapacityTest(unittest.TestCase):
                 return_value={"data": {"manifest.json": "{}"}},
             ),
             patch("benchflow.kueue.discover_cluster_gpu_capacity", return_value=8),
-            patch("benchflow.kueue.discover_live_gpu_usage", return_value=0),
+            patch("benchflow.kueue.discover_live_gpu_usage", return_value=GpuUsage()),
             patch(
                 "benchflow.kueue._reserve_node_exclusive_workload",
                 return_value=None,
@@ -141,7 +136,7 @@ class KueueRemoteCapacityTest(unittest.TestCase):
                 return_value={"data": {"manifest.json": "{}"}},
             ),
             patch("benchflow.kueue.discover_cluster_gpu_capacity", return_value=8),
-            patch("benchflow.kueue.discover_live_gpu_usage", return_value=0),
+            patch("benchflow.kueue.discover_live_gpu_usage", return_value=GpuUsage()),
             patch(
                 "benchflow.kueue._reserve_node_exclusive_workload",
                 return_value=False,
@@ -171,7 +166,7 @@ class KueueRemoteCapacityTest(unittest.TestCase):
                 return_value={"data": {"manifest.json": "{}"}},
             ),
             patch("benchflow.kueue.discover_cluster_gpu_capacity", return_value=8),
-            patch("benchflow.kueue.discover_live_gpu_usage", return_value=0),
+            patch("benchflow.kueue.discover_live_gpu_usage", return_value=GpuUsage()),
             patch(
                 "benchflow.kueue._reserve_node_exclusive_workload",
                 side_effect=ValidationError("bad placement"),
@@ -194,7 +189,6 @@ class KueueRemoteCapacityTest(unittest.TestCase):
             submission_configmap_name="exclusive-smoke-a1b2c3-submission",
             requested_gpu_count=8,
             priority=100,
-            max_execution_seconds=3600,
             execution_labels={NODE_EXCLUSIVE_RELEASE_LABEL: "exclusive-smoke-a1b2c3"},
         )
 
@@ -251,10 +245,12 @@ class KueueRemoteCapacityTest(unittest.TestCase):
                 "BENCHFLOW_CONTROLLER_HOST_ALIASES": [],
             },
         )
-        role = next(
-            document for document in documents if document["kind"] == "ClusterRole"
-        )
-        rules = role["rules"]
+        roles = {
+            doc["metadata"]["name"]: doc["rules"]
+            for doc in documents
+            if doc["kind"] == "ClusterRole"
+        }
+        rules = roles["benchflow-controller-target-inventory"]
 
         def verbs_for(api_group: str, resource: str) -> set[str]:
             return {
@@ -267,7 +263,6 @@ class KueueRemoteCapacityTest(unittest.TestCase):
         expected = {"get", "list", "watch"}
         self.assertGreaterEqual(verbs_for("", "nodes"), expected)
         self.assertGreaterEqual(verbs_for("", "pods"), expected)
-        self.assertIn("update", verbs_for("", "configmaps"))
         self.assertGreaterEqual(verbs_for("resource.k8s.io", "deviceclasses"), expected)
         self.assertGreaterEqual(
             verbs_for("resource.k8s.io", "resourceclaims"), expected
@@ -275,6 +270,17 @@ class KueueRemoteCapacityTest(unittest.TestCase):
         self.assertGreaterEqual(
             verbs_for("resource.k8s.io", "resourceslices"), expected
         )
+        rules = roles["benchflow-controller-execution"]
+        self.assertIn("update", verbs_for("", "configmaps"))
+        self.assertIn("list", verbs_for("kueue.x-k8s.io", "workloads"))
+        bound = {
+            d["roleRef"]["name"] for d in documents if d["kind"] == "ClusterRoleBinding"
+        }
+        self.assertNotIn("benchflow-controller-execution", bound)
+        for role in bound:
+            rules = roles[role]
+            self.assertFalse(verbs_for("kueue.x-k8s.io", "workloads"))
+            self.assertFalse(verbs_for("", "secrets"))
 
 
 if __name__ == "__main__":

@@ -10,12 +10,22 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from ..json_io import read_object
 
-def analyze_capture(directory: Path) -> dict:
-    metadata = json.loads((directory / "capture.json").read_text())
+
+def _local_file(directory: Path, name: str) -> Path:
+    path = directory / name
+    if not path.resolve().is_relative_to(directory.resolve()):
+        raise ValueError(f"py-spy evidence points outside its directory: {name}")
+    return path
+
+
+def summarize_capture(directory: Path) -> dict:
+    """Read native samples without changing source evidence."""
+    metadata = read_object(_local_file(directory, "capture.json"))
     if metadata.get("status") != "complete":
         raise ValueError(metadata.get("error") or "py-spy capture did not complete")
-    capture = json.loads((directory / "capture.speedscope.json").read_text())
+    capture = read_object(_local_file(directory, "capture.speedscope.json"))
     frames = capture.get("shared", {}).get("frames", [])
     weights_by_pid = Counter()
     samples_by_pid = Counter()
@@ -38,7 +48,7 @@ def analyze_capture(directory: Path) -> dict:
             if not stack:
                 continue
             if (
-                not isinstance(weight, (int, float))
+                type(weight) not in (int, float)
                 or not math.isfinite(weight)
                 or weight <= 0
             ):
@@ -63,7 +73,6 @@ def analyze_capture(directory: Path) -> dict:
         )
     process_info = {p["pid"]: p for p in metadata.get("processes", [])}
     processes = []
-    rows = []
     for pid in sorted(samples_by_pid):
         functions = []
         for index, value in inclusive[pid].most_common():
@@ -78,13 +87,6 @@ def analyze_capture(directory: Path) -> dict:
                 "self_percent": 100 * own[pid][index] / weights_by_pid[pid],
             }
             functions.append(function)
-            rows.append(
-                {
-                    "pid": pid,
-                    "role": process_info.get(pid, {}).get("role", "python"),
-                    **function,
-                }
-            )
         processes.append(
             {
                 **process_info.get(pid, {"pid": pid, "role": "python"}),
@@ -104,48 +106,161 @@ def analyze_capture(directory: Path) -> dict:
         "interpretation": "Python stack residency across all threads, including idle threads; sample weights are not CPU time or milliseconds per request.",
         "processes": processes,
     }
-    log_path = directory / "record.log"
+    log_path = _local_file(directory, "record.log")
     if log_path.exists():
         match = re.search(r"Samples:\s*(\d+)\s+Errors:\s*(\d+)", log_path.read_text())
         if match:
             summary["reported_samples"] = int(match.group(1))
             summary["sampling_errors"] = int(match.group(2))
-    (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    with (directory / "functions.csv").open("w", newline="") as output:
-        writer = csv.DictWriter(output, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    sections = []
-    for process in processes:
-        body = "".join(
-            "<tr>"
-            + "".join(
-                f"<td>{html.escape(str(value))}</td>"
-                for value in (
-                    function["function"],
-                    f"{function['file']}:{function['line']}",
-                    f"{function['self_percent']:.2f}",
-                    f"{function['inclusive_percent']:.2f}",
-                )
-            )
-            + "</tr>"
-            for function in sorted(
-                process["functions"], key=lambda f: f["self_percent"], reverse=True
-            )[:25]
-        )
-        sections.append(
-            f"<h2>PID {process['pid']} — {html.escape(process.get('role', 'python'))}</h2>"
-            f"<p>{process['samples']} thread samples.</p>"
-            "<table><thead><tr><th>Python function</th><th>Location</th><th>Self (%)</th><th>Inclusive (%)</th></tr></thead>"
-            f"<tbody>{body}</tbody></table>"
-        )
-    (directory / "index.html").write_text(
-        "<!doctype html><html><meta charset='utf-8'><title>Python process profiles</title>"
-        "<style>body{font:16px sans-serif;max-width:1200px;margin:2em auto}td,th{padding:.5em;border:1px solid #ddd;text-align:left}table{border-collapse:collapse}</style>"
-        "<h1>Python process profiles</h1><p>Diagnostic capture; do not use this run as a performance comparison.</p>"
-        f"<p>{html.escape(summary['interpretation'])}</p>"
-        "<p>Open capture.speedscope.json in Speedscope for full stacks. functions.csv includes all functions.</p>"
-        + "".join(sections)
-        + "</html>"
-    )
     return summary
+
+
+def _process_tables(summary: dict) -> str:
+    sections = []
+    details = [
+        f"{label} {html.escape(str(summary[field]))}"
+        for field, label in (
+            ("python_version", "Python"),
+            ("started_at", "Started"),
+            ("stopped_at", "Stopped"),
+            ("reported_samples", "Reported samples"),
+            ("sampling_errors", "Sampling errors"),
+        )
+        if summary.get(field) is not None
+    ]
+    if details:
+        sections.append(f"<p>{' · '.join(details)}</p>")
+    for process in summary["processes"]:
+        rows = []
+        for fn in sorted(
+            process["functions"], key=lambda f: f["self_percent"], reverse=True
+        )[:25]:
+            cells = (
+                fn["function"],
+                f"{fn['file']}:{fn['line']}",
+                f"{fn['self_percent']:.2f}",
+                f"{fn['inclusive_percent']:.2f}",
+            )
+            rows.append(
+                "<tr>"
+                + "".join(f"<td>{html.escape(str(v))}</td>" for v in cells)
+                + "</tr>"
+            )
+        role = html.escape(str(process.get("role", "python")))
+        pid = html.escape(str(process["pid"]))
+        samples = html.escape(str(process["samples"]))
+        sections.append(
+            f"<h3>PID {pid} — {role}</h3><p>{samples} thread samples.</p>"
+            "<table class='benchflow-report-table'><thead><tr>"
+            "<th>Python function</th><th>Location</th><th>Self (%)</th><th>Inclusive (%)</th>"
+            f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        )
+    return "".join(sections)
+
+
+def _document(title: str, sections: list[str], *, native: bool = False) -> str:
+    from ..reporting.html import html_document
+
+    introduction = (
+        "<p>This diagnostic capture measures Python stack residency across threads, including idle threads. "
+        "Sample weights are not CPU time or milliseconds per request.</p>"
+    )
+    if native:
+        introduction += (
+            "<p>Open <a href='capture.speedscope.json'>capture.speedscope.json</a> in Speedscope for the full stacks. "
+            "<a href='functions.csv'>functions.csv</a> contains all functions.</p>"
+        )
+    return html_document(
+        title,
+        f"<main><h1>{html.escape(title)}</h1>{introduction}{''.join(sections)}</main>",
+        include_plotlyjs=False,
+    )
+
+
+def analyze_capture(directory: Path) -> dict:
+    """Validate a finished capture and write the per-pod products beside its raw files."""
+    summary = summarize_capture(directory)
+    (directory / "summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    rows = (
+        {"pid": process["pid"], "role": process.get("role", "python"), **function}
+        for process in summary["processes"]
+        for function in process["functions"]
+    )
+    first = next(rows)
+    with (directory / "functions.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as output:
+        writer = csv.DictWriter(output, fieldnames=list(first))
+        writer.writeheader()
+        writer.writerow(first)
+        writer.writerows(rows)
+    page = _document("Python process profiles", [_process_tables(summary)], native=True)
+    (directory / "index.html").write_text(page, encoding="utf-8")
+    return summary
+
+
+def write_run_report(
+    directory: Path, output: Path, *, title: str | None = None
+) -> Path:
+    """Regenerate the HTML for every recorded pod using only archived evidence."""
+    from ..reporting.output import check_html_output
+
+    check_html_output(output)
+    aggregate = _local_file(directory, "summary.json")
+    run = read_object(aggregate) if aggregate.is_file() else {}
+    records = {
+        record["pod"]: record for record in run.get("captures", []) if record.get("pod")
+    }
+    sections = []
+    timing = [
+        f"{label} {html.escape(str(run[key]))}{unit}"
+        for key, label, unit in (
+            ("rate", "Rate", " Hz"),
+            ("duration_seconds", "Duration", " s"),
+            ("start_delay_seconds", "Start delay", " s"),
+        )
+        if run.get(key) is not None
+    ]
+    if timing:
+        sections.append(f"<p>{' · '.join(timing)}</p>")
+    if run.get("status"):
+        status = html.escape(str(run["status"]))
+        reason = html.escape(str(run.get("error") or ""))
+        sections.append(f"<p>Capture status: {status}. {reason}</p>")
+    pods = {p.name: p for p in directory.iterdir() if p.is_dir()}
+    for name in sorted(pods.keys() | records.keys()):
+        sections.append(f"<h2>{html.escape(name)}</h2>")
+        record = records.get(name, {})
+        if record.get("error"):
+            sections.append(f"<p>{html.escape(str(record['error']))}</p>")
+        pod = pods.get(name)
+        if pod is None:
+            sections.append("<p>No per-pod evidence was recovered.</p>")
+            continue
+        if not pod.resolve().is_relative_to(directory.resolve()):
+            raise ValueError(
+                f"py-spy pod evidence points outside the capture directory: {name}"
+            )
+        try:
+            if (
+                _local_file(pod, "capture.speedscope.json").is_file()
+                and _local_file(pod, "capture.json").is_file()
+            ):
+                summary = summarize_capture(pod)
+            elif _local_file(pod, "summary.json").is_file():
+                summary = read_object(pod / "summary.json")
+            else:
+                sections.append("<p>No Python samples were recovered for this pod.</p>")
+                continue
+            sections.append(_process_tables(summary))
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            sections.append(f"<p>Incomplete capture: {html.escape(str(exc))}</p>")
+    if not sections:
+        raise ValueError("No py-spy capture or session summary in the bundle")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        _document(title or "Python process profiles", sections), encoding="utf-8"
+    )
+    return output

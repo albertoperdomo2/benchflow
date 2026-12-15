@@ -1,0 +1,38 @@
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhoai-native-cpu-256g-vllm032
+spec:
+  platform: rhoai
+  mode: distributed-default
+  platform_version: RHOAI-3.5.0
+  platform_channel: stable-3.5
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+  runtime:
+    image: quay.io/rh-ee-aperdomo/vllm@sha256:2e68924e9666b4816ba0c43e820992af1aec0382cf16c2f991fab901f01ed3d6
+    replicas: 1
+    tensor_parallelism: 2
+    shared_memory_size: 300Gi
+    node_selector:
+      kubernetes.io/hostname: diadochos-hqxzk-gpu-h100-mt46x
+    resources:
+      # Combined LMCache model (64/512Gi) and server (264/264Gi) envelopes.
+      requests:
+        memory: 328Gi
+      limits:
+        memory: 776Gi
+    env:
+      USER: benchflow
+      PYTHONHASHSEED: "0"
+      HOME: /tmp
+    vllm_args:
+    - --max-model-len=131072
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-prompt-tokens-details
+    - --kv-transfer-config={"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec","cpu_bytes_to_use":274877906944,"blocks_per_chunk":1,"secondary_tiers":[]}}
+  options:
+    enable_auth: false

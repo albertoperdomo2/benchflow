@@ -1,0 +1,71 @@
+# Native AgentX at 128K with YaRN: fallback off then enabled, sequential cleanup, TP2.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: qwen32-kv-fallback-v5-agentx128k
+spec:
+  model:
+    name: Qwen/Qwen3-32B
+  deployment_profile:
+#   - llm-d-kv-blocks-qwen32-cpu-k16-off-v5-128k
+  - llm-d-kv-blocks-qwen32-cpu-k16-enabled-v5-128k
+  benchmark_profile:
+  - aiperf-agentx-inference
+  overrides:
+    runtime:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchFields:
+              - key: metadata.name
+                operator: In
+                values:
+                - psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+    images:
+      runtime: quay.io/rh-ee-aperdomo/vllm@sha256:b17bd213d0dedb3c530bfddbc29eebd12aacfb21810f3bb15e07aed1bb2c2894
+  metrics_profile: kv-block-fallback-v4
+  namespace: benchflow
+  target:
+    endpoint_scope: external
+  stages:
+    download: true
+    deploy: true
+    benchmark: true
+    collect: true
+    cleanup: true
+  mlflow:
+    experiment: kv-block-fallback-qwen32
+    tags:
+      study: kv-block-fallback
+      stage: v5-agentx128k
+      workload_family: weka-agentx-mvp
+      benchmark_tool: aiperf
+      dataset: semianalysisai/cc-traces-weka-062126
+      trace_context_filter: '128000'
+      trace_filter_policy: whole-trace-peak-recorded-input-plus-output-parent-and-subagents
+      max_model_len: '131072'
+      context_extension: yarn
+      rope_scaling_factor: '4.0'
+      original_max_position_embeddings: '32768'
+      agentic_concurrency: '32'
+      measurement_seconds: '1800'
+      random_seed: '20260707'
+      vllm_release: v0.32.0
+      llm_d_release: v0.9.0
+      runtime_image: quay.io/rh-ee-aperdomo/vllm@sha256:b17bd213d0dedb3c530bfddbc29eebd12aacfb21810f3bb15e07aed1bb2c2894
+      comparison_baseline: same-image-v5-off-cpu-offload-retained
+      arm_order: v5-off,v5-enabled
+      logical_block_tokens: '64'
+      blocks_per_chunk: '16'
+      warmup_policy: fresh-deployment-native-agentx-snapshot-warmup
+      placement_policy: sequential-pinned-h200-node
+      target_node: psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+      gpu_pair_policy: node-affinity-only-record-actual-physical-UUIDs
+      comparison_scope: agentic-workload-value-not-identical-arrival-attribution
+      primary_metrics: session-progress-completions-ttft-itl-e2e-errors-completed-fallback-loaded-tokens
+      performance_target: retain-under-5-percent-per-metric-gate
+  execution:
+    mode: sequential
+    timeout: 3h
+    verify_completions: true

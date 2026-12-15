@@ -14,7 +14,7 @@ import yaml
 
 from ..assets import asset_text
 from ..cluster import CommandError, require_command, run_command
-from ..models import ValidationError
+from ..contracts.models import ValidationError
 from ..ui import detail, emit
 
 

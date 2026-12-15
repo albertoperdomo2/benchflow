@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .cluster import CommandError, run_command, run_json_command
-from .models import ResolvedRunPlan
+from .contracts.models import ResolvedRunPlan
 
 
 RHOAI_GATEWAY_CLASS_NAME = "openshift-ai-inference"

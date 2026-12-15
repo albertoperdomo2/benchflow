@@ -1,0 +1,66 @@
+# Two ranked pods, four GPUs each: global TP8 / PP1 / DP1.
+# Official nightly 2026-12-02, commit 1b7ddf0ef7cf16fe6fd4e6adc7c2a7f596518e84.
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: inkling2-h100-tp8-cpu
+spec:
+  platform: vllm
+  mode: raw-vllm
+  endpoint_path: /v1/models
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+    mount_path: /mnt
+  runtime:
+    image: docker.io/vllm/vllm-openai@sha256:206f242402932fa9b6d1a9f8887a52f0ff591c9764ed6f06177ff211d8b5f02a
+    replicas: 2
+    tensor_parallelism: 8
+    pipeline_parallelism: 1
+    shared_memory_size: 40Gi
+    resources:
+      requests:
+        cpu: '16'
+        memory: 256Gi
+        nvidia.com/gpu: '4'
+      limits:
+        memory: 384Gi
+        nvidia.com/gpu: '4'
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+          - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+              - diadochos-hqxzk-gpu-h100-gjfjh
+              - diadochos-hqxzk-gpu-h100-lljhv
+    env:
+      USER: benchflow
+      VLLM_LOGGING_LEVEL: INFO
+      NCCL_DEBUG: INFO
+      NCCL_DEBUG_SUBSYS: INIT,NET,GRAPH
+      TORCH_DISTRIBUTED_DEBUG: INFO
+    vllm_args:
+    - --distributed-executor-backend=mp
+    - --data-parallel-size=1
+    - --gpu-memory-utilization=0.90
+    - --max-model-len=12288
+    - --max-num-seqs=4
+    - --max-num-batched-tokens=4096
+    - --kv-cache-memory-bytes=536870912
+    - --block-size=64
+    - --enable-prefix-caching
+    - --enable-prompt-tokens-details
+    - --kv-cache-metrics
+    - --kv-cache-metrics-sample=0.01
+    - --reasoning-parser=inkling
+    - --language-model-only
+    - --disable-custom-all-reduce
+    - --enable-log-requests
+    - --kv-transfer-config={"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"CPUOffloadingSpec","cpu_bytes_to_use":68719476736,"blocks_per_chunk":1}}
+  options:
+    distributed:
+      enabled: true
+      master_port: 29500

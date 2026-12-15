@@ -1,0 +1,153 @@
+body { background: white; margin: 12px; color: #222; font-family: Arial, Helvetica, sans-serif; }
+.report-shell { overflow-x: auto; }
+.report-table { border-collapse: separate; border-spacing: 12px; }
+.report-table td { vertical-align: top; }
+.benchflow-report-table-group th { background: #eef2f5; font-weight: 700; }
+.benchflow-report-delta-good { color: #166534; }
+.benchflow-report-delta-bad { color: #b42318; }
+.benchflow-report-table-section {
+  width: 100%;
+  margin: 24px 0 48px;
+}
+.benchflow-report-table-details {
+  background: white;
+}
+.benchflow-report-table-details summary {
+  padding: 10px 12px;
+  font-size: 20px;
+  font-weight: 700;
+  cursor: pointer;
+  list-style-position: inside;
+}
+.benchflow-report-table-details[open] summary {
+  border-bottom: none;
+}
+.benchflow-report-table-section p {
+  margin: 12px 0 14px;
+  font-size: 12px;
+  text-align: center;
+}
+.benchflow-report-table-shell {
+  overflow-x: auto;
+  padding: 0 10px 10px;
+}
+.benchflow-report-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 11px;
+  background: white;
+}
+.benchflow-report-table th,
+.benchflow-report-table td {
+  border: 1px solid #1f2a44;
+  padding: 6px 7px;
+  vertical-align: top;
+}
+.benchflow-report-table thead th {
+  background: #f4f6f8;
+  font-weight: 700;
+  text-align: left;
+}
+.benchflow-report-table th:first-child,
+.benchflow-report-table td:first-child {
+  word-break: break-word;
+  white-space: normal;
+}
+.benchflow-report-table tbody td {
+  text-align: right;
+}
+.benchflow-report-table tbody td:first-child,
+.benchflow-report-table tbody th {
+  text-align: left;
+}
+.benchflow-report-table tbody tr:nth-child(even) td {
+  background: #fafbfc;
+}
+.benchflow-report-unit {
+  color: #6f6f6f;
+  font-size: 10px;
+  font-weight: 500;
+}
+.benchflow-report-value {
+  display: block;
+  font-weight: 600;
+}
+.benchflow-report-delta {
+  display: block;
+  margin-top: 2px;
+  font-size: 10px;
+  font-weight: 700;
+}
+.benchflow-report-delta-positive {
+  color: #0f7b43;
+}
+.benchflow-report-delta-negative {
+  color: #b42318;
+}
+.benchflow-report-delta-neutral,
+.benchflow-report-delta-baseline {
+  color: #6f6f6f;
+}
+.metric-panel {
+  width: 1440px;
+  margin: 28px 0 42px;
+  background: white;
+}
+.metric-panel h2 {
+  margin: 0 0 4px;
+  color: #222222;
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+.metric-description {
+  margin: 0 0 12px;
+  color: #222222;
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 15px;
+  line-height: 1.35;
+}
+.metric-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 18px;
+  margin: 8px 0 14px;
+  padding: 0;
+  color: #222222;
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 12px;
+  line-height: 1.25;
+}
+.metric-legend-item {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 460px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.metric-legend-item.is-muted {
+  opacity: 0.38;
+}
+.metric-legend-item:focus-visible {
+  outline: 2px solid #1f77b4;
+  outline-offset: 3px;
+}
+.metric-legend-line {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 42px;
+  height: 3px;
+  margin-right: 8px;
+  border-radius: 999px;
+}
