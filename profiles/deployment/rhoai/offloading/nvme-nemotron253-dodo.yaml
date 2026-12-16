@@ -13,9 +13,6 @@ spec:
   model_storage:
     pvc_name: models-storage
     cache_dir: /models
-    # dodo's models-storage PVC stores snapshots one level deeper than the
-    # BenchFlow default (/models/models/<org-model> instead of /models/<org-model>)
-    model_subpath: models/nvidia-Llama-3_1-Nemotron-Ultra-253B-v1-FP8
   runtime:
     image: vllm/vllm-openai:v0.35.0
     replicas: 1
