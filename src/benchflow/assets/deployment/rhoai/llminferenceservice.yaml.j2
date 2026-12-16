@@ -186,6 +186,10 @@ spec:
 {% if runtime_privileged %}
         securityContext:
           privileged: true
+          # The RHOAI preset merge injects allowPrivilegeEscalation: false for
+          # restricted profiles; combined with privileged: true that is an
+          # invalid container spec and Deployment creation is rejected.
+          allowPrivilegeEscalation: true
 {% endif %}
 {% if precise_prefix_cache_routing %}
         ports:
