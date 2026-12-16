@@ -635,6 +635,7 @@ spec:
       VLLM_LOGGING_LEVEL: INFO # merged with spec.overrides.runtime.env or --env
     shared_memory_size: 200Gi # optional /dev/shm memory-backed emptyDir size for llm-d/rhoai/rhaiis
     service_account_name: custom-runtime-sa # optional runtime pod service account for rhoai/rhaiis or llm-d without hostPaths
+    privileged: false # optional; run the runtime container privileged (rhoai LLMInferenceService only). Required for GPUDirect Storage: the service account must be bound to an SCC that allows privileged containers
     host_paths: # llm-d/rhoai/rhaiis only
       - name: nvme-kv-cache # Kubernetes volume name; must not conflict with BenchFlow-owned volumes
         host_path: /mnt/local-nvme/kv-cache # node-local path

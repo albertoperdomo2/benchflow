@@ -616,6 +616,11 @@ def _overrides_from_dict(
                 if "service_account_name" in runtime
                 else None
             ),
+            privileged=(
+                _as_bool(runtime.get("privileged"), None)
+                if "privileged" in runtime
+                else None
+            ),
             node_selector=(
                 _string_mapping(
                     runtime.get("node_selector"),
@@ -818,6 +823,7 @@ def _runtime_from_dict(raw: dict[str, Any] | None) -> RuntimeSpec:
             "spec.runtime.artifact_directories",
         ),
         service_account_name=str(raw.get("service_account_name", "") or "").strip(),
+        privileged=_as_bool(raw.get("privileged"), False),
         node_selector=_string_mapping(
             raw.get("node_selector"), "spec.runtime.node_selector"
         ),

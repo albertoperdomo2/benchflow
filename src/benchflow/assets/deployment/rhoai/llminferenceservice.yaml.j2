@@ -183,6 +183,10 @@ spec:
 {% if runtime_image %}
         image: {{ runtime_image | tojson }}
 {% endif %}
+{% if runtime_privileged %}
+        securityContext:
+          privileged: true
+{% endif %}
 {% if precise_prefix_cache_routing %}
         ports:
           - containerPort: 5556
