@@ -19,7 +19,7 @@ def _require(value: Any, field_name: str) -> Any:
     return value
 
 
-def _as_bool(value: Any, default: bool) -> bool:
+def _as_bool(value: Any, default: bool | None) -> bool | None:
     if value is None:
         return default
     if isinstance(value, bool):
@@ -369,6 +369,7 @@ class OverrideRuntimeSpec:
     vllm_extra_args: list[str] = field(default_factory=list)
     host_paths: list["RuntimeHostPathSpec"] | None = None
     service_account_name: str | None = None
+    privileged: bool | None = None
     node_selector: dict[str, str] | None = None
     affinity: dict[str, Any] | None = None
     placement: "RuntimePlacementSpec | None" = None
@@ -489,6 +490,11 @@ class RuntimeSpec:
         default_factory=list
     )
     service_account_name: str = ""
+    # Run the runtime container privileged. Required for GPUDirect Storage:
+    # the /dev/nvidia-fs char device only passes the devices cgroup in
+    # privileged containers, and unprivileged opens fail with EPERM (cuFile
+    # then falls back to compat mode or rejects GDS outright).
+    privileged: bool = False
     node_selector: dict[str, str] = field(default_factory=dict)
     affinity: dict[str, Any] = field(default_factory=dict)
     placement: RuntimePlacementSpec = field(default_factory=RuntimePlacementSpec)

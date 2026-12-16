@@ -705,6 +705,10 @@ def _merge_model_override(
                 model_override.runtime.service_account_name,
                 base.runtime.service_account_name,
             ),
+            privileged=_scalar_model_override(
+                model_override.runtime.privileged,
+                base.runtime.privileged,
+            ),
             node_selector=_scalar_model_override(
                 model_override.runtime.node_selector,
                 base.runtime.node_selector,
@@ -934,6 +938,11 @@ def resolve_run_plan(
             overrides.runtime.service_account_name
             or deployment_profile.spec.runtime.service_account_name
         ).strip(),
+        privileged=bool(
+            overrides.runtime.privileged
+            if overrides.runtime.privileged is not None
+            else deployment_profile.spec.runtime.privileged
+        ),
         node_selector=(
             dict(overrides.runtime.node_selector)
             if overrides.runtime.node_selector is not None
