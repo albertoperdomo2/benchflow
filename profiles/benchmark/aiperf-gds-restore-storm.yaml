@@ -1,0 +1,54 @@
+# KV restore-storm workload — designed to make the NVMe restore path the
+# bottleneck, i.e. the regime where GPUDirect Storage can differentiate
+# from POSIX-staged offloading (see reports/gds-kv-cache-offload-report.html
+# §11-§12 for the analysis motivating this design).
+#
+# Workload: replay of a generated Mooncake-FAST25-format trace
+# (gds-infra/gen-restore-storm-trace.py) with:
+#   - 480 unique 32k-token documents, corpus KV ≈ 1.83 TiB
+#     (>> GPU ≈ 0.23 TiB, >> CPU tier ≈ 0.25 TiB, < NVMe tier 3.5 TiB)
+#   - 6 replays/document, spaced ≈ 300 s so both DRAM tiers evict the doc
+#     between replays → every replay is an external (NVMe-tier) cache hit
+#   - short decode (OSL 128) → run is restore-dominated, not decode-bound
+#   - 2,880 requests, ≈ 9.2 TiB of restores over 30 min ≈ 5.6 GB/s
+#     aggregate read demand — at/above the local NVMe read ceiling
+#
+# Expected discriminating signals (metrics profile `detailed`):
+#   - vllm:kv_offload_load_bytes rate  (GB/s restore bandwidth achieved)
+#   - TTFT p50/p95                      (restore-bound ⇒ path speed visible)
+#   - vllm:external_prefix_cache_hits / queries  (should be ≈ 83%+)
+#   - host CPU / memory pressure delta between POSIX and GDS arms
+#
+# Hosted in the benchflow repo (branch gds-privileged-runtime):
+# https://raw.githubusercontent.com/albertoperdomo2/benchflow/gds-privileged-runtime/datasets/gds-restore-storm-trace.jsonl
+# Generator: datasets/gen-restore-storm-trace.py (seed 20260707).
+apiVersion: benchflow.io/v1alpha1
+kind: BenchmarkProfile
+metadata:
+  name: aiperf-gds-restore-storm
+spec:
+  tool: aiperf
+  env:
+    AIPERF_HTTP_SSL_VERIFY: "false"
+  requirements:
+    min_max_model_len: 131072
+  aiperf:
+    dataset_url: https://raw.githubusercontent.com/albertoperdomo2/benchflow/gds-privileged-runtime/datasets/gds-restore-storm-trace.jsonl
+    dataset_type: mooncake_trace
+    endpoint_type: chat
+    endpoint_path: /v1/chat/completions
+    streaming: true
+    fixed_schedule: true
+    fixed_schedule_auto_offset: true
+    synthesis_max_isl: 131072
+    # 2,880 records in the generated trace; do not trim
+    dataset_cap: 3000
+    random_seed: 20260707
+    tokenizer_trust_remote_code: true
+    # NOTE: no max_context_length here — aiperf only supports
+    # --max-context-length for weka_trace datasets and hard-errors on
+    # mooncake_trace. Trace prompts are 32k tokens, well under the 131072
+    # model context, so the filter is unnecessary.
+    concurrency: 64
+    ui: simple
+    max_seconds: 7200
