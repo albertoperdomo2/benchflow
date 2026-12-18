@@ -1,0 +1,32 @@
+# GDS vs POSIX NVMe offload on the original AgentX workload at C=64 —
+# the first divergence operating point from the Red Hat offloading blog,
+# where the CPU tier begins to overflow and secondary-tier restore
+# bandwidth starts to govern TTFT. Directly comparable to the 4-arm C=32
+# benchmark in reports/gds-kv-cache-offload-report.html.
+#
+# Two arms run sequentially (mode: sequential): POSIX-staged NVMe first,
+# then GDS. Same trace, seed, and 30-minute duration as the C=32 arms.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: gds-dodo-nemotron253-agentx-c64
+spec:
+  model:
+    name:
+      - nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+    - rhoai-nvme-nemotron253-dodo
+    - rhoai-gds-nemotron253-dodo
+  benchmark_profile:
+    - aiperf-agentx-inference-c64
+  metrics_profile: detailed
+  mlflow:
+    tags:
+      accelerator: H100
+      cluster: psap-h100-diadochos
+      vllm: v0.35.0
+      scenario: gds-offloading-hi-concurrency
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 8h

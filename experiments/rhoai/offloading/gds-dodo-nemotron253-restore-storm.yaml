@@ -1,0 +1,37 @@
+# GDS head-to-head under the KV restore-storm workload: POSIX-staged
+# NVMe offload (CPU tier + fs tier) vs direct GDS/cuFile NVMe offload.
+#
+# The 4-arm AgentX C=32 benchmark (report §2-§5) showed all offloading arms
+# within a few percent because the workload was compute-bound: the tier moved
+# < 250 MB/s on average while the NVMe device can sustain ~6 GB/s. This
+# experiment removes that ceiling effect with a trace engineered for bulk
+# restores (§12): 480 unique 32k-token docs, 6 spaced replays each, ~9 TiB
+# of restores in 30 min — restore demand ≈ 5.6 GB/s, i.e. at the drive's
+# read ceiling, so the I/O path is the bottleneck.
+#
+# Only the two arms that share the NVMe secondary tier are compared; the
+# HBM baseline and CPU-only arms cannot serve this working set at all.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: gds-dodo-nemotron253-restore-storm
+spec:
+  model:
+    name:
+      - nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+    - rhoai-nvme-nemotron253-dodo
+    - rhoai-gds-nemotron253-dodo
+  benchmark_profile:
+    - aiperf-gds-restore-storm
+  metrics_profile: detailed
+  mlflow:
+    tags:
+      accelerator: H100
+      cluster: psap-h100-diadochos
+      vllm: v0.35.0
+      scenario: gds-restore-storm
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 8h

@@ -1,0 +1,39 @@
+# AIPerf AgentX MVP at concurrency 64 — the regime where the Red Hat blog
+# (Benchmarking tiered KV cache offloading on H100 GPUs, 2026-11-02) first
+# observed tier divergence: at C=32 all offload configurations delivered
+# similar throughput (which is exactly what our 4-arm C=32 runs reproduced),
+# while at C=64+ the CPU tier began to overflow and secondary-tier restore
+# bandwidth started to matter (CephFS p95 TTFT 27.7 s vs 52.4 s CPU-only).
+#
+# Identical to aiperf-agentx-inference.yaml except concurrency: 64.
+# Pair with the C=128 variant to sweep the divergence region.
+apiVersion: benchflow.io/v1alpha1
+kind: BenchmarkProfile
+metadata:
+  name: aiperf-agentx-inference-c64
+spec:
+  tool: aiperf
+  env:
+    AIPERF_HTTP_SSL_VERIFY: "false"
+  requirements:
+    min_max_model_len: 131072
+  aiperf:
+    scenario: inferencex-agentx-mvp
+    public_dataset: weka_hf
+    hf_weka_dataset: semianalysisai/cc-traces-weka-062126
+    endpoint_type: chat
+    endpoint_path: /v1/chat/completions
+    streaming: true
+    use_server_token_count: true
+    extra_inputs: ignore_eos:true
+    cache_bust: first_turn_prefix
+    system_idle_gap_cap_seconds: 10
+    ui: simple
+    trajectory_start_min_ratio: 0.0
+    trajectory_start_max_ratio: 1.0
+    benchmark_duration: 1800
+    random_seed: 20260707
+    tokenizer_trust_remote_code: true
+    max_context_length: 128000
+    concurrency: 64
+    max_seconds: 7200

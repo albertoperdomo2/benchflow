@@ -1,0 +1,36 @@
+# AIPerf AgentX MVP at concurrency 128 — the blog's maximum-divergence point:
+# at C=128 the 2-replica tests showed the CPU tier external hit rate collapse
+# to 1.5% while the shared tier held 59%, with Nemotron restore reads ramping
+# to 2.7 GB/s. Single-replica C=128 will be heavily saturated (expect large
+# absolute TTFTs); the comparison of interest is the relative restore
+# throughput and tail TTFT between the POSIX-staged and GDS paths.
+apiVersion: benchflow.io/v1alpha1
+kind: BenchmarkProfile
+metadata:
+  name: aiperf-agentx-inference-c128
+spec:
+  tool: aiperf
+  env:
+    AIPERF_HTTP_SSL_VERIFY: "false"
+  requirements:
+    min_max_model_len: 131072
+  aiperf:
+    scenario: inferencex-agentx-mvp
+    public_dataset: weka_hf
+    hf_weka_dataset: semianalysisai/cc-traces-weka-062126
+    endpoint_type: chat
+    endpoint_path: /v1/chat/completions
+    streaming: true
+    use_server_token_count: true
+    extra_inputs: ignore_eos:true
+    cache_bust: first_turn_prefix
+    system_idle_gap_cap_seconds: 10
+    ui: simple
+    trajectory_start_min_ratio: 0.0
+    trajectory_start_max_ratio: 1.0
+    benchmark_duration: 1800
+    random_seed: 20260707
+    tokenizer_trust_remote_code: true
+    max_context_length: 128000
+    concurrency: 128
+    max_seconds: 7200
