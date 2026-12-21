@@ -1,0 +1,167 @@
+# LMCache GDS benchmark arm: local NVMe as a direct KV offload tier through
+# LMCache's GDS L1 (cuFile) tier, on dodo mt46x (8x H100).
+#
+# Version-identical to the native GDS arm (rhoai-gds-nemotron253-dodo) by
+# construction: the image is built FROM the same vllm/vllm-openai:v0.35.0
+# base with only the lmcache package added (see config/images/
+# lmcache-image-gds.yaml), so vLLM, PyTorch, CUDA, the bundled libcufile,
+# the node's nvidia-fs 2.31.5 / GDS 1.20 stack, and the driver are all the
+# same. The offload engine is the only variable.
+#
+# Architecture (LMCache 0.6.0rc2 — MP mode):
+#   LMCache 0.6.0rc2 removed the legacy in-process vLLM adapter
+#   (lmcache.integration.vllm.vllm_v1_adapter) that the
+#   "LMCacheConnectorV1" wiring in this profile relied on; the supported
+#   integration is the Multi-Process (MP) architecture: a standalone
+#   `lmcache server` owns the storage tiers and vLLM attaches through the
+#   LMCache-shipped LMCacheMPConnector (loaded explicitly via
+#   kv_connector_module_path, per docs.lmcache.ai quickstart; vLLM >= 0.20.0).
+#   The original c32 validation run (966a49) crashed at engine init with
+#   "No module named 'lmcache.integration.vllm.vllm_v1_adapter'" — fixed
+#   here by switching to the MP connector.
+#
+#   The server is auto-started in-pod by TP worker rank 0
+#   (lmcache.mp.autostart; other workers wait for its health PING) as
+#   `python -m lmcache.v1.multiprocess.http_server`, so it inherits the
+#   privileged container's device mounts, LD_LIBRARY_PATH, and
+#   PYTHONHASHSEED. No DaemonSet or sidecar is needed for this arm.
+#
+# GDS L1 tier (docs.lmcache.ai/mp/deployment + `lmcache server --help`):
+#   - --gds-l1-path + --gds-l1-backend cufile: NVMe slab reached through
+#     GPUDirect Storage (cuFile DMA), on the same hostPath NVMe as the
+#     native arms. Setting the GDS L1 disables the CPU pinned-DRAM L1
+#     (GdsL1Manager log line), matching the native NVMe-only tier
+#     structure.
+#   - --l1-size-gb 5000: slab capacity; LRU eviction triggers at 80%
+#     (4 TB). The native arms are unbounded; 5 TB approximates that
+#     closely (native GDS live-store peak at C=512 was ~72% of the 7 TB
+#     disk). LMCache arms only run C=32..512.
+#   - --chunk-size 256: same as the legacy LMCACHE_CHUNK_SIZE.
+#   - --max-gpu-workers 8: one server GPU worker thread per TP rank.
+#   - The `lmcache server` process holds its own CUDA contexts on the
+#     GPUs, so vLLM keeps --gpu-memory-utilization 0.85 (docs:
+#     "lower vLLM's --gpu-memory-utilization to leave headroom for the
+#     LMCache server process"); the native arms use 0.80 without a server.
+#
+# Env kept from the legacy profile: PYTHONHASHSEED=0 (chunk hashing needs a
+# stable hash() on both client and server sides), LD_LIBRARY_PATH (libcufile
+# discovery; inherited by the autostarted server subprocess), and cuFile
+# diagnostics. The legacy LMCACHE_* env vars (LMCACHE_USE_GDS,
+# LMCACHE_GDS_PATH, LMCACHE_GDS_BUFFER_SIZE, LMCACHE_LOCAL_CPU,
+# LMCACHE_EXTRA_CONFIG, LMCACHE_CHUNK_SIZE) configured the removed
+# in-process engine and are ignored by the MP server — the server_args in
+# kv_connector_extra_config replace them.
+#
+# VLLM_KV_CACHE_LAYOUT=BLHNC is deliberately NOT set (the native GDS arm
+# sets it for the FSOffloadingSpec connector; the LMCache MP connector
+# resolves its own layout hints via vllm_layout_hints).
+#
+# --enable-extensible-kv-cache (deliberate difference vs the native arms'
+# --no-enable-...): vLLM v0.35.0 requires the driver-mapped (VMM) KV
+# allocation for connectors whose server imports the KV cache through
+# POSIX file descriptors, which is the LMCacheMPConnector's default
+# (kv_cache_access=EXPORTS_FD; lmcache.mp.use_vmm_api follows vLLM's
+# allocation mode). The native arms' plain cudaMalloc pool is only
+# compatible with the connector's legacy-CUDA-IPC path (explicit
+# lmcache.mp.use_vmm_api=false). We run the upstream-default VMM path —
+# the pairing vLLM auto-selects when no flags are passed and the one
+# upstream validates. The KV allocation mode is a forced consequence of
+# the engine integration, noted for the comparison writeup.
+#
+# UNVALIDATED combination per LMCache docs policy: LMCacheMPConnector with
+# the hybrid Nemotron (mamba) model has no upstream recipe (the connector
+# has first-class hybrid/align-mode-mamba support, but Nemotron is not in
+# the recipe list). The C=32 arm doubles as the validation run; treat
+# failure signatures in the kserve logs (layout/store errors) as
+# "unsupported until proven".
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhoai-lmcache-gds-nemotron253-dodo
+spec:
+  platform: rhoai
+  mode: distributed-default
+  platform_version: RHOAI-3.6.0
+  platform_channel: stable-3.6
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+  runtime:
+    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-lmcache-0.6.0rc2
+    replicas: 1
+    tensor_parallelism: 8
+    pipeline_parallelism: 1
+    shared_memory_size: 300Gi
+    node_selector:
+      kubernetes.io/hostname: diadochos-hqxzk-gpu-h100-mt46x
+    resources:
+      requests:
+        cpu: '64'
+        memory: 328Gi
+      limits:
+        memory: 776Gi
+    env:
+      USER: benchflow
+      HOME: /tmp
+      PYTHONHASHSEED: '0'
+      # libcufile discovery, inherited by the autostarted LMCache MP server
+      # subprocess. Two dirs:
+      #  - /mnt/lmcache-lib: hostPath dir holding a libcufile.so ->
+      #    libcufile.so.0 symlink. Required because LMCache's `cufile` python
+      #    bindings hardcode ctypes.CDLL("libcufile.so") while the nvidia-cu13
+      #    wheel only ships the versioned libcufile.so.0 (vLLM's own GDS
+      #    connector tries the versioned name first, so only LMCache's copy
+      #    needs this). Run 94fbdc died on this: the autostarted MP server
+      #    exited with "OSError: libcufile.so: cannot open shared object
+      #    file" before becoming healthy.
+      #  - the nvidia/cu13 wheel lib dir: same path as the native GDS arm.
+      LD_LIBRARY_PATH: /mnt/lmcache-lib:/usr/local/lib/python3.14/dist-packages/nvidia/cu13/lib
+      # cuFile diagnostics, same as the native GDS arm.
+      CUFILE_LOGGING_LEVEL: INFO
+      CUFILE_LOGFILE_PATH: /mnt/nvme-kv-cache/cufile_$$.log
+    privileged: true
+    vllm_args:
+    - --max-model-len=131072
+    - --max-num-seqs=256
+    - --gpu-memory-utilization=0.85
+    - --kv-cache-dtype=auto
+    - --seed=0
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-extensible-kv-cache
+    - --enable-prompt-tokens-details
+    # MP connector wiring (canonical per docs.lmcache.ai quickstart):
+    # LMCache-shipped external connector + in-pod autostart by TP rank 0.
+    # server_args must be a single shell-style string (shlex-split by the
+    # launcher); --host/--port/--http-host/--transport are set by the
+    # launcher from lmcache.mp.host/port and cannot be overridden here.
+    - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"localhost","lmcache.mp.port":5555,"lmcache.mp.autostart":true,"lmcache.mp.autostart.wait_timeout":300,"lmcache.mp.autostart.server_args":"--l1-size-gb 5000 --gds-l1-path /mnt/nvme-kv-cache/lmcache-gds --gds-l1-backend cufile --eviction-policy LRU --chunk-size 256 --max-gpu-workers 8"}}'
+    service_account_name: benchflow-hostpath-runtime
+    host_paths:
+    - name: nvme-kv-cache
+      host_path: /var/mnt/benchflow-nvme/benchflow-kv-cache
+      mount_path: /mnt/nvme-kv-cache
+      type: Directory
+      read_only: false
+      cleanup: true
+    - name: nvidia-fs
+      host_path: /dev/nvidia-fs
+      mount_path: /dev/nvidia-fs
+      type: CharDevice
+      read_only: false
+    - name: lmcache-lib
+      host_path: /var/mnt/benchflow-nvme/lmcache-lib
+      mount_path: /mnt/lmcache-lib
+      type: Directory
+      read_only: true
+      cleanup: false
+    - name: udev
+      host_path: /run/udev
+      mount_path: /run/udev
+      type: Directory
+      read_only: true
+  options:
+    enable_auth: false
+    startup_probe:
+      failureThreshold: 360

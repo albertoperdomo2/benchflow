@@ -1,0 +1,33 @@
+# Single-arm retry of the GDS arm from gds-dodo-nemotron253-agentx-c512
+# (matrix 3628e5). The original GDS child (6b7d78) failed mid-warmup with
+# "Terminal warmup failure for trace 259d1cc35e11b72660b8d6a33867cbb93759"
+# — ONE warmup request returned a terminal transport error/cancellation
+# (aiperf 0.12.0 aborts the run on the first warmup root credit error by
+# design). Server was healthy throughout (0 restarts, no vLLM errors, GDS
+# stores flowing, disk 21%), and the identical trace corpus + seed
+# succeeded in c512 GDS iter1 (benchmark cae1b584bb30) — so the failure
+# is not deterministic. The POSIX arm (5afd08) already Succeeded and is
+# pulled to results/agentx-c512-posix-run2/. One retry, this failure only.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: gds-dodo-nemotron253-agentx-c512-gds
+spec:
+  model:
+    name:
+      - nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+    - rhoai-gds-nemotron253-dodo
+  benchmark_profile:
+    - aiperf-agentx-inference-c512
+  metrics_profile: detailed-io
+  mlflow:
+    tags:
+      accelerator: H100
+      cluster: psap-h100-diadochos
+      vllm: v0.35.0
+      scenario: gds-offloading-hi-concurrency
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 8h

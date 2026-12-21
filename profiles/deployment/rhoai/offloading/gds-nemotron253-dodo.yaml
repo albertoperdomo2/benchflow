@@ -1,15 +1,19 @@
-# GDS benchmark arm: CPU (256 GiB) + local NVMe, writes via the POSIX fs tier
-# and reads via GPUDirect Storage, on dodo mt46x (8x H100), upstream vLLM
-# v0.35.0.
+# GDS benchmark arm: local NVMe as a direct KV offload tier via GPUDirect
+# Storage, on dodo mt46x (8x H100), upstream vLLM v0.35.0.
 #
-# MultiConnector layout (vLLM PR #66805):
-#   connector 1: TieringOffloadingSpec with an access_mode "write" fs tier
-#                (CPU <-> NVMe stores go through POSIX I/O)
-#   connector 2: FSOffloadingSpec with fs_backend "gds" and access_mode "read"
-#                (NVMe <-> HBM loads bypass the CPU tier via cuFile direct path)
-# Both share the same root_dir and file naming, so the GDS connector reads the
-# files the POSIX tier wrote. The GDS worker probes the direct path at startup
-# with cuFile compat mode disabled and fails hard if nvidia-fs is not usable.
+# Single-connector layout: FSOffloadingSpec with fs_backend "gds" and the
+# default readwrite access mode. Each TP rank stores and loads its own
+# per-rank files (root_dir/<model>_<hash>_r<rank>/...) through the cuFile
+# direct path, so writes and reads are self-consistent by construction.
+# The GDS worker probes the direct path at startup with cuFile compat mode
+# disabled and fails hard if nvidia-fs is not usable.
+#
+# The previous Tiering(write)+GDS(read) MultiConnector design does not work
+# in vLLM v0.35.0 under TP>1 and was removed: the Tiering fs tier writes
+# global shared-region chunks under _r0 while GDS workers read per-rank
+# files under _r{rank} with rank-local sizes/offsets, so loads fail loudly
+# (FileNotFoundError) and a path patch would load the wrong rank's bytes.
+# Validated on dodo 2026-12-17 (run b5977e forensics).
 #
 # Node prerequisites (mt46x only; see Work/GDS/gds-infra/):
 #   - nvidia-fs 2.31.5 kernel module loaded, /dev/nvidia-fs present
@@ -23,6 +27,13 @@
 #     (unprivileged opens fail with EPERM and cuFile silently falls back)
 #   - /run/udev mounted read-only: cuFile queries udev (ID_FS_USAGE) for the
 #     file's block device during cuFileHandleRegister
+#
+# GDS probe hardening (validated on dodo, 8/8 TP ranks, 2026-12-17):
+#   - --no-enable-extensible-kv-cache: the extensible KV cache allocates KV
+#     tensors through cuMemMap/VMM, which nvidia-fs cannot pin directly, so
+#     cuFile falls back to GPU bounce buffers and its worker threads crash
+#     (cuDevicePrimaryCtxRetain error 2 / SIGSEGV). Plain caching-allocator
+#     tensors are pinned directly and the probe takes the true direct path.
 #
 # The stock vllm/vllm-openai image ships libcufile.so.0 inside the nvidia-cu13
 # wheel; LD_LIBRARY_PATH below makes dlopen("libcufile.so.0") find it.
@@ -59,6 +70,14 @@ spec:
       PYTHONHASHSEED: '0'
       LD_LIBRARY_PATH: /usr/local/lib/python3.14/dist-packages/nvidia/cu13/lib
       VLLM_KV_CACHE_LAYOUT: BLHNC
+      # cuFile diagnostics (GDS 1.20 env vars; the older CUFILE_LOGLEVEL /
+      # CUFILE_LOGFILE spellings are inert). INFO captures driver open, device
+      # registration, compat-mode decisions and errors without per-IO spam.
+      # $$ expands to the process PID inside libcufile, so each TP worker
+      # gets its own file. Logs land on the NVMe hostPath so they survive
+      # container restarts and are readable from the node after a crash.
+      CUFILE_LOGGING_LEVEL: INFO
+      CUFILE_LOGFILE_PATH: /mnt/nvme-kv-cache/cufile_$$.log
     privileged: true
     vllm_args:
     - --max-model-len=131072
@@ -69,8 +88,9 @@ spec:
     - --trust-remote-code
     - --no-enable-log-requests
     - --enable-prefix-caching
+    - --no-enable-extensible-kv-cache
     - --enable-prompt-tokens-details
-    - --kv-transfer-config={"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec","cpu_bytes_to_use":274877906944,"blocks_per_chunk":1,"secondary_tiers":[{"type":"fs","root_dir":"/mnt/nvme-kv-cache","n_read_threads":16,"n_write_threads":16,"access_mode":"write"}]}},{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"FSOffloadingSpec","root_dir":"/mnt/nvme-kv-cache","fs_backend":"gds","blocks_per_chunk":1,"access_mode":"read"}}]}}
+    - --kv-transfer-config={"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"FSOffloadingSpec","root_dir":"/mnt/nvme-kv-cache","fs_backend":"gds","blocks_per_chunk":1}}
     service_account_name: benchflow-hostpath-runtime
     host_paths:
     - name: nvme-kv-cache

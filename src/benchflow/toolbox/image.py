@@ -103,12 +103,14 @@ def load_image_build_config(path: Path) -> dict[str, str]:
         raise ValidationError(f"{version_key} must be an exact release version")
     destination = data["destination"]
     if (
-        not re.fullmatch(rf"quay\.io/{_REPOSITORY}/{_REPOSITORY}:{_TAG}", destination)
+        not re.fullmatch(
+            rf"(?:quay\.io|ghcr\.io)/{_REPOSITORY}/{_REPOSITORY}:{_TAG}", destination
+        )
         or destination.rsplit(":", 1)[-1].lower() == "latest"
     ):
         raise ValidationError(
-            "destination must be quay.io/<organization>/<repository>:<explicit-tag> "
-            "(not latest)"
+            "destination must be quay.io/<organization>/<repository> or "
+            "ghcr.io/<owner>/<repository> with an explicit tag (not latest) "
         )
     return data
 
@@ -156,7 +158,11 @@ def _commands(config: dict[str, str], context: Path) -> list[list[str]]:
     ]
 
 
-def _quay_login() -> None:
+def _registry_login(destination: str) -> None:
+    registry = destination.split("/", 1)[0]
+    if registry != "quay.io":
+        # Non-Quay registries (ghcr.io) use existing Podman credentials.
+        return
     username = os.environ.get("QUAY_USERNAME", "")
     password = os.environ.get("QUAY_PASSWORD", "")
     if bool(username) != bool(password):
@@ -211,7 +217,7 @@ def build_image(config_path: Path, *, dry_run: bool = False) -> dict[str, Any] |
         raise ValidationError(
             "local serving-image builds require a Linux Podman server"
         )
-    _quay_login()
+    _registry_login(config["destination"])
     if host.get("arch") != "amd64":
         _ensure_amd64_execution(config)
     with tempfile.TemporaryDirectory(

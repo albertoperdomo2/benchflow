@@ -30,4 +30,4 @@ spec:
     tokenizer_trust_remote_code: true
     max_context_length: 128000
     concurrency: 2048
-    max_seconds: 7200
+    max_seconds: 21600

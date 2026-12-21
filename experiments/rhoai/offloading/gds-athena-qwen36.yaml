@@ -1,0 +1,30 @@
+# GDS KV-cache offloading benchmark, Qwen3.6-35B-A3B arm.
+# Single node (fire-athena 66lrw, 8x H200), upstream vLLM v0.35.0, RHOAI 3.6 GA.
+# Four configs run sequentially: HBM-only, CPU 64GiB, CPU+NVMe POSIX,
+# CPU+NVMe with GDS reads (MultiConnector, vLLM PR #66805).
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: gds-athena-qwen36
+spec:
+  model:
+    name:
+      - Qwen/Qwen3.6-35B-A3B
+  deployment_profile:
+    - rhoai-hbm-qwen36-athena
+    - rhoai-cpu-qwen36-athena
+    - rhoai-nvme-qwen36-athena
+    - rhoai-gds-qwen36-athena
+  benchmark_profile:
+    - aiperf-agentx-inference
+  metrics_profile: detailed
+  mlflow:
+    tags:
+      accelerator: H200
+      cluster: psap-h200-fire-athena
+      vllm: v0.35.0
+      scenario: gds-offloading
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 8h

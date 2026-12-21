@@ -20,7 +20,7 @@ spec:
     - rhoai-gds-nemotron253-dodo
   benchmark_profile:
     - aiperf-agentx-inference-c128
-  metrics_profile: detailed
+  metrics_profile: detailed-io
   mlflow:
     tags:
       accelerator: H100

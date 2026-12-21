@@ -1,0 +1,10 @@
+# LMCache GDS comparison arm: same vLLM base as the native GDS arm
+# (rhoai-gds-nemotron253-dodo runs vllm/vllm-openai:v0.35.0) with LMCache
+# installed on top, so vLLM/PyTorch/CUDA/cuFile are version-identical and
+# the offload engine is the only variable.
+# Pushed to ghcr.io/rdoddaia (the Podman-logged-in account); quay.io has no
+# credentials on this machine. Make the package public after the first push
+# so the cluster can pull it without a secret.
+base_image: vllm/vllm-openai:v0.35.0
+lmcache_version: "0.6.0rc2"
+destination: ghcr.io/rdoddaia/vllm:vllm-0.35.0-lmcache-0.6.0rc2

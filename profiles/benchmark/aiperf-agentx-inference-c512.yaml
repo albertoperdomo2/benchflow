@@ -30,4 +30,6 @@ spec:
     tokenizer_trust_remote_code: true
     max_context_length: 128000
     concurrency: 512
-    max_seconds: 7200
+    # 4h: warmup alone takes ~95 min at C=512 (engine collapsed under load);
+    # 2h killed the run mid-window. Window stays 30 min (benchmark_duration).
+    max_seconds: 14400

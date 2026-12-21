@@ -1,0 +1,249 @@
+  Checking amd64 base-image execution through Podman's emulator
+  amd64 base-image check passed
+  Building ghcr.io/rdoddaia/vllm:vllm-0.35.0-lmcache-0.6.0rc2 from docker.io/vllm/vllm-openai:v0.35.0
+STEP 1/8: FROM docker.io/vllm/vllm-openai:v0.35.0
+Trying to pull docker.io/vllm/vllm-openai:v0.35.0...
+Getting image source signatures
+Copying blob sha256:2f7571f14c6ff1d57c690bd1924fd1e125936eb144dc51eb20b4172776a5c743
+Copying blob sha256:79ef1842466c6feea9ce4b4cf32c00579a8213a188dc1453f3744365d8f86a2f
+Copying blob sha256:58822d06ab875523475b23937cf2fd6a91f4070409f1c65228c7608c725ff390
+Copying blob sha256:04e172183bdebcc3312348fde320a336ab7063e95d0707a945855c42f42d8143
+Copying blob sha256:4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1
+Copying blob sha256:90a4717e6b72db8b7471f29c305b5e0ace64aa9f344ae35ce24eb8508d4ecdb2
+Copying blob sha256:52a3782a2183fd7cbf18e61e4378a3b3f56961296bc8c8c9c465fae7e00a0cc0
+Copying blob sha256:e7736ee18532e82b7f3b8425982b9a59aff5facbcc7505ad7662562af9d01f50
+Copying blob sha256:371b0704731ca1742931985bd1559a4e2bf4840a8866101087f4b39634af1b44
+Copying blob sha256:49f7c1f9a28e5e2e7255ecea2939a5af10edda548df76f5500472603e26759fb
+Copying blob sha256:2fc5b25d35b17d615058ec6c4e4d68eff8a1349408450325417946c5d5d41637
+Copying blob sha256:cfc08d76df4af8b276139ca95b1ee13f57d115fd50f39277bd89da3ea021bfdd
+Copying blob sha256:92815999bfb584668f4116a535cb02e0163c69fc8817bbaf425dc409e87eca5f
+Copying blob sha256:76ef106f58a014d75f2670e1d8eeafc9f6291d58910c94397ceec52e116036c5
+Copying blob sha256:0e554bae3a42588159b79a5ffc9d431fe7d399f8f0f1531e021ab7ec929cfc99
+Copying blob sha256:3bcb8860e147b3a097aca098646760b6a607e36c28977f081a5b62bc3c04548b
+Copying blob sha256:32aa8253e7890c9b469e1df5ec646e3618dcc857df8e30dd275f58a120e5e82c
+Copying blob sha256:beb6fef15d6ab2068f7112a28639ede2be6fbacccf087d1f59d2ffbb82e902ae
+Copying blob sha256:beb6fef15d6ab2068f7112a28639ede2be6fbacccf087d1f59d2ffbb82e902ae
+Copying blob sha256:6397e1fde531dff3eaa857c924309f0f7d031aa68dff589ebae3ba70bc840ffc
+Copying blob sha256:c9c80de7e902e1bea27fea442914dcb81e985f91b3c49ec402a594916daa663f
+Copying blob sha256:0140735af40dec49f81ff6255843550c8977c3010d7121ee0d8e3d83336f28c6
+Copying blob sha256:685e7d1990cd7dc02e9306c5cab9429d011f2f092fa589bcce76b3c9da737770
+Copying blob sha256:374e24f37d6138a3f7d226a705b22a287eba9b14cb02c25afb7c9aab191ede41
+Copying blob sha256:2944f3827c2148ca2f742597dc64c70b961074b0bbee816a1ab2fc92b0964673
+Copying blob sha256:9b143738a45550221e5856fb5348ad87cea0640868032241118776bdf292494a
+Copying blob sha256:344cdfb0a68c91de6505c368e3d3a4be51597c81e3bad2eced7ecf0ccedad17f
+Copying blob sha256:6d47f789019b198c49c2b6caf6fb47628d10790fcb33a6ec8a87f457f5ee7712
+Copying blob sha256:6bb855ecb40d480146f70b239a61f55d54dacc1cb44c3f47cb477165526a2db0
+Copying blob sha256:435ab867f16ef108237ebf8b7adc648e4421d56af9a20d12cc9ed298d5530b04
+Copying blob sha256:4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1
+Copying blob sha256:123fe42de3512ffea3f85d931c3b91829cc04731219524feefc666f1356181e0
+Copying blob sha256:2483d64defc7874cc8b7902441783dcd354522fe4e85a1af296ddc49f6b439a1
+Copying blob sha256:c46072341fd6c37d12ad3c8af3ff48eb0378162f2d8a026d50a645e27275e0b0
+Copying blob sha256:108ace9e778bfce290d05cd4fe061835139d71f4dbca1a7df17a5c91157f179a
+Copying blob sha256:c0be7b983f170251914a8f26c151ab5cabcccda598258af21b8d773b48dece11
+Copying blob sha256:1894133bc57c085f1e5444f1b7e46a89479e7ebf4ea5f1fca79924afc039224a
+Copying blob sha256:0599e5a8f60f19cded2879aad3dda5833e6f44923ef0939ee5e3c5b089cb3d35
+Copying blob sha256:19250de2f284f6c3709b51c8525870430deadcf0b430ef2085edd5e52edb325f
+Copying config sha256:0096fc94b83c5ebd83f41dfd64b2a15760996a07b5bea8a40bcb0f279bca5bbf
+Writing manifest to image destination
+STEP 2/8: USER 0
+--> Using cache fa31057d96a1420d54c3c899745fe8bcd82e1387938bdf0c845b826cee384c6a
+--> fa31057d96a1
+STEP 3/8: ARG BASE_IMAGE
+--> Using cache 597d1ddfc541d171081a291b7b79dbdac90ec4472f4eb1cdf2bdfd7415fb92cb
+--> 597d1ddfc541
+STEP 4/8: ARG LMCACHE_VERSION
+--> Using cache a6df65d72757e4ece0b5c1373fec17474f197da10e533cdc6cdbcaa7d2c145a1
+--> a6df65d72757
+STEP 5/8: LABEL io.benchflow.vllm-base="${BASE_IMAGE}"       io.benchflow.lmcache-version="${LMCACHE_VERSION}"
+--> Using cache 9ee99ee687c18781e7181090ab48686ef658c012af1d327ade51cd41e677eed2
+--> 9ee99ee687c1
+STEP 6/8: COPY install.py /tmp/benchflow-lmcache-install.py
+--> Using cache 6a9f503b26083e3322767503af59a9b11ce00d9e45c606370751aed0df79320e
+--> 6a9f503b2608
+STEP 7/8: COPY check.py /usr/local/share/benchflow/lmcache-image-check.py
+--> Using cache c5a23c37e63e462a029f28a9b5501e5ae9c7e479c028f3c6c174730f4d831b17
+--> c5a23c37e63e
+STEP 8/8: RUN python3 /tmp/benchflow-lmcache-install.py "${LMCACHE_VERSION}"     && python3 /usr/local/share/benchflow/lmcache-image-check.py     && rm /tmp/benchflow-lmcache-install.py
+Get:1 http://archive.ubuntu.com/ubuntu noble InRelease [256 kB]
+Get:2 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64  InRelease [1578 B]
+Get:3 http://archive.ubuntu.com/ubuntu noble-updates InRelease [126 kB]
+Get:4 http://archive.ubuntu.com/ubuntu noble-backports InRelease [126 kB]
+Get:5 http://security.ubuntu.com/ubuntu noble-security InRelease [126 kB]
+Get:6 https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble InRelease [17.8 kB]
+Get:7 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64  Packages [2188 kB]
+Get:8 http://archive.ubuntu.com/ubuntu noble/multiverse amd64 Packages [331 kB]
+Get:9 http://archive.ubuntu.com/ubuntu noble/restricted amd64 Packages [117 kB]
+Get:10 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages [1808 kB]
+Get:11 http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages [19.3 MB]
+Get:12 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages [1922 kB]
+Get:13 http://archive.ubuntu.com/ubuntu noble-updates/restricted amd64 Packages [2565 kB]
+Get:14 http://archive.ubuntu.com/ubuntu noble-updates/universe amd64 Packages [2240 kB]
+Get:15 http://archive.ubuntu.com/ubuntu noble-updates/multiverse amd64 Packages [61.2 kB]
+Get:16 http://archive.ubuntu.com/ubuntu noble-backports/multiverse amd64 Packages [669 B]
+Get:17 http://archive.ubuntu.com/ubuntu noble-backports/universe amd64 Packages [36.3 kB]
+Get:18 http://archive.ubuntu.com/ubuntu noble-backports/main amd64 Packages [49.0 kB]
+Get:19 https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble/main amd64 Packages [60.8 kB]
+Get:20 http://security.ubuntu.com/ubuntu noble-security/universe amd64 Packages [1639 kB]
+Get:21 http://security.ubuntu.com/ubuntu noble-security/restricted amd64 Packages [2442 kB]
+Get:22 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages [1621 kB]
+Get:23 http://security.ubuntu.com/ubuntu noble-security/multiverse amd64 Packages [68.4 kB]
+Fetched 37.1 MB in 5s (7480 kB/s)
+Reading package lists...
+Reading package lists...
+Building dependency tree...
+Reading state information...
+ca-certificates is already the newest version (20261130ubuntu0.24.04.1).
+build-essential is already the newest version (12.10ubuntu1).
+cuda-nvcc-13-2 is already the newest version (13.2.86-1).
+cuda-cudart-dev-13-2 is already the newest version (13.2.86-1).
+cuda-cudart-dev-13-2 set to manually installed.
+libcublas-dev-13-2 is already the newest version (13.4.1.3-1).
+The following additional packages will be installed:
+  git-man libcusolver-13-2 libcusparse-13-2 liberror-perl
+Suggested packages:
+  gettext-base git-daemon-run | git-daemon-sysvinit git-doc git-email git-gui
+  gitk gitweb git-cvs git-mediawiki git-svn
+Recommended packages:
+  less ssh-client
+The following NEW packages will be installed:
+  git git-man libcusolver-13-2 libcusolver-dev-13-2 libcusparse-13-2
+  libcusparse-dev-13-2 liberror-perl
+0 upgraded, 7 newly installed, 0 to remove and 104 not upgraded.
+Need to get 583 MB of archives.
+After this operation, 887 MB of additional disk space will be used.
+Get:1 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64  libcusolver-13-2 12.2.0.11-1 [180 MB]
+Get:2 http://archive.ubuntu.com/ubuntu noble/main amd64 liberror-perl all 0.17029-2 [25.6 kB]
+Get:3 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 git-man all 1:2.43.0-1ubuntu7.5 [1101 kB]
+Get:4 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 git amd64 1:2.43.0-1ubuntu7.5 [3687 kB]
+Get:5 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64  libcusolver-dev-13-2 12.2.0.11-1 [113 MB]
+Get:6 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64  libcusparse-13-2 12.7.10.12-1 [141 MB]
+Get:7 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64  libcusparse-dev-13-2 12.7.10.12-1 [144 MB]
+debconf: delaying package configuration, since apt-utils is not installed
+Fetched 583 MB in 21s (27.6 MB/s)
+Selecting previously unselected package liberror-perl.
+(Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 22967 files and directories currently installed.)
+Preparing to unpack .../0-liberror-perl_0.17029-2_all.deb ...
+Unpacking liberror-perl (0.17029-2) ...
+Selecting previously unselected package git-man.
+Preparing to unpack .../1-git-man_1%3a2.43.0-1ubuntu7.5_all.deb ...
+Unpacking git-man (1:2.43.0-1ubuntu7.5) ...
+Selecting previously unselected package git.
+Preparing to unpack .../2-git_1%3a2.43.0-1ubuntu7.5_amd64.deb ...
+Unpacking git (1:2.43.0-1ubuntu7.5) ...
+Selecting previously unselected package libcusolver-13-2.
+Preparing to unpack .../3-libcusolver-13-2_12.2.0.11-1_amd64.deb ...
+Unpacking libcusolver-13-2 (12.2.0.11-1) ...
+Selecting previously unselected package libcusolver-dev-13-2.
+Preparing to unpack .../4-libcusolver-dev-13-2_12.2.0.11-1_amd64.deb ...
+Unpacking libcusolver-dev-13-2 (12.2.0.11-1) ...
+Selecting previously unselected package libcusparse-13-2.
+Preparing to unpack .../5-libcusparse-13-2_12.7.10.12-1_amd64.deb ...
+Unpacking libcusparse-13-2 (12.7.10.12-1) ...
+Selecting previously unselected package libcusparse-dev-13-2.
+Preparing to unpack .../6-libcusparse-dev-13-2_12.7.10.12-1_amd64.deb ...
+Unpacking libcusparse-dev-13-2 (12.7.10.12-1) ...
+Setting up libcusolver-13-2 (12.2.0.11-1) ...
+Setting up liberror-perl (0.17029-2) ...
+Setting up libcusparse-13-2 (12.7.10.12-1) ...
+Setting up git-man (1:2.43.0-1ubuntu7.5) ...
+Setting up libcusolver-dev-13-2 (12.2.0.11-1) ...
+Setting up libcusparse-dev-13-2 (12.7.10.12-1) ...
+Setting up git (1:2.43.0-1ubuntu7.5) ...
+Cloning into '/tmp/lmcache-source-qq87jy7y/source'...
+Note: switching to 'c6a810d74f9aac7ba56dbb90516e5e32f5b61c73'.
+
+You are in 'detached HEAD' state. You can look around, make experimental
+changes and commit them, and you can discard any commits you make in this
+state without impacting any branches by switching back to a branch.
+
+If you want to create a new branch to retain commits you create, you may
+do so (now or later) by using -c with the switch command. Example:
+
+  git switch -c <new-branch-name>
+
+Or undo this operation with:
+
+  git switch -
+
+Turn off this advice by setting config variable advice.detachedHead to false
+
+Using Python 3.14.10 environment at: /usr
+Resolved 12 packages in 396ms
+Downloading grpcio-tools (2.5MiB)
+ Downloaded grpcio-tools
+Prepared 4 packages in 138ms
+Installed 4 packages in 40ms
+Bytecode compiled 32 files in 222ms
+ + grpcio-tools==1.78.0
+ + semantic-version==2.10.0
+ + setuptools-rust==1.13.0
+ + wheel==0.48.0
+Using Python 3.14.10 environment at: /usr
+Resolved 132 packages in 4.37s
+   Building lmcache @ file:///tmp/lmcache-source-qq87jy7y/source
+      Built lmcache @ file:///tmp/lmcache-source-qq87jy7y/source
+Prepared 1 package in 13m 25s
+Uninstalled 1 package in 74ms
+Installed 1 package in 150ms
+Bytecode compiled 778 files in 382ms
+ - lmcache==0.5.7.post1
+ + lmcache==0.6.0rc2 (from file:///tmp/lmcache-source-qq87jy7y/source)
+Clearing cache at: /opt/uv/cache
+Removed 1061 files (133.8MiB)
+[32;20m[2026-12-19 16:28:43,423] LMCache INFO:[0m torch_dev=StubCPUDevice(device_type=cpu), torch_device_type=cpu [3m(_device_detect.py:417:lmcache.v1.platform._device_detect)[0m
+W1219 16:28:46.544000 1102 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+{"vllm": "0.35.0", "lmcache": "0.6.0rc2", "torch": "2.14.0+cu132", "cuda": "13.2", "lmcache_commit": "c6a810d74f9aac7ba56dbb90516e5e32f5b61c73", "cuda_arch_list": "8.0;8.6;8.9;9.0;10.0;12.0+PTX", "cxx11_abi": "1", "base_dependency_conflicts": [["torch", "nvidia-nccl-cu13==2.30.7; platform_system == \"Linux\""]]}
+COMMIT ghcr.io/rdoddaia/vllm:vllm-0.35.0-lmcache-0.6.0rc2
+--> 175574ca6aa9
+Successfully tagged ghcr.io/rdoddaia/vllm:vllm-0.35.0-lmcache-0.6.0rc2
+175574ca6aa940b79aed76724168304a6c652783c47fd04c59c7987ab786cf6a
+  Checking native imports, connector, and server flags without GPU access
+  Publishing ghcr.io/rdoddaia/vllm:vllm-0.35.0-lmcache-0.6.0rc2
+Getting image source signatures
+Copying blob sha256:538812a4b9bd45adaac2b5e5b967daa6999aa44eb110aa32ae7c69702b906475
+Copying blob sha256:25aa3793397fe126f13b0fa2fdb0239bfe6c55fca85dcbed58326e3401ecb9ec
+Copying blob sha256:033dd3ac1e3752546ffe96cf256b45766e15631c5876573d70f5f73069d4e7da
+Copying blob sha256:e3d44de88e7571b5dbe1e6448876231156b9bf77dfa63bdba78809955f43ef31
+Copying blob sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef
+Copying blob sha256:172292358808d705cbbe333223be62c856777357bf15a3b33483182c75b60a37
+Copying blob sha256:b523221e8b19459a04938c97406126f5d989e7c05acc49d7f5afd4cdce3100cf
+Copying blob sha256:8fd9c71640a3e9c407dcba984df5e0d65e8be49e1a7fea514ce31b09c53f9a0b
+Copying blob sha256:b7943baba58889fe0687a195738410d8249fb462c9298c4617388d02bc6c21e8
+Copying blob sha256:ed0806f8312722afb8adec08fea4b80a636d07194ba55855379a10728b2941a7
+Copying blob sha256:d65dd6d4566cdf4031dee5829fab4718a9b8c95a8bb8780ea480eaa67874a9f2
+Copying blob sha256:0e4a0e5a0b3466692ae406ad33c87591a6377efe863e1a205f002c3982dd444b
+Copying blob sha256:3fa27cbc3098d8286b18ed877dadc5e2525bb3a79540d28b6cafa27f15801682
+Copying blob sha256:8a29fc2f2954192cd0fe0af396b99daf43acd30eccd3f937bb391ae4153b2197
+Copying blob sha256:de7725802e365b258d3a999df393a2d82c4db935f532b65594aedf593e72cdbf
+Copying blob sha256:ae5142a97f925c63c72f7e3cfa6aa84946ecbdc16cb2a66d3ce3f9683773b3bb
+Copying blob sha256:08285625d519746bb2012bc74da0f7600930afce054fc8df80bdfb3d5a21bcb1
+Copying blob sha256:d83a212918dc830005ea7a211e3b66bce8afccdbd2e272b37584bb5d315a05d0
+Copying blob sha256:d83a212918dc830005ea7a211e3b66bce8afccdbd2e272b37584bb5d315a05d0
+Copying blob sha256:56ed4c2b9b4a2a3551123a7fea1339359f731c1b0f132fa082bab5854a368670
+Copying blob sha256:2d949b2bbe0ac8ecb79b0de0cfff8d21303728d4a8da44bf91fc01b0639cc747
+Copying blob sha256:1c63891392a223d482b8764be19b52d8515679dd688c8ff1a3377c40f72fc3af
+Copying blob sha256:b6967cc4525a58382e502587308f81e8b236b53b7befaa4005ef9bd1c3b113ec
+Copying blob sha256:d00320eb9cdf2f35f402b9f47133729193a5b824fd5cdde2269e70a7db44db54
+Copying blob sha256:fd03230d8dc20b3350f8c5e5e2419b402eed7c6cefb2547fee3679fbe904d685
+Copying blob sha256:4765cd8eece69da9c12bd406980282109a30d95a737ae8b382b078ed9309bf6e
+Copying blob sha256:97e12074a7c95b3f6f7ecee850fc5314451e7cbdf01987e349977e5c2daf0fc7
+Copying blob sha256:0a02e4c3b64e0c806177876e36d7346f0a62468bdab4d8629c4b81630b7d5740
+Copying blob sha256:82843c08295b906d6fc446a3da382c2e0fc12fd40354df60fe6624acd62350dc
+Copying blob sha256:a3f00b2cce4bdb147da4f9e2bc82166b5a69b016b8f6be43e87e650b7d2be3c0
+Copying blob sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef
+Copying blob sha256:0ccb29c1f4e9c92e3033ab7633fc1eb6a22c3868f03fa5ed06229cb2b53de603
+Copying blob sha256:237fa7796fd9bb8c1930767049e3ef6912b2b2a22de4e3c0ebccec66b8b5a259
+Copying blob sha256:6f5b5aefd885f32cad691e33186ccea8f96d4b80526da1cdc534ad8c6bca4bca
+Copying blob sha256:b1f5ddd98abca6108684f756122d44c1be3aff4cf303cae4e035bfab94623b91
+Copying blob sha256:2d866b9011d2a55be1e5ebf5ecddf27ece45b0c797c9b234512c0d2b73e37dc1
+Copying blob sha256:582f7eb3baae8cfae7f91f409d9af62968461bc830d1f41c382203ad3e97a6b3
+Copying blob sha256:9a51a0d1cc8b9008e5693cfce32ba1a48492a7766ceed95a304872a4f02d73ec
+Copying blob sha256:1a64f5b17e43d25fc17b027e274ad38a563d3b3c9a0c67b75c65232affde1db4
+Copying blob sha256:3591c0dec74d8f85ff2c91e0f591742804918fff9bfdc165393a74adab903b5e
+Copying blob sha256:43eddb34f6ba14286d8a89ecb1c66f0a41011ebad48f768a9ef60a24e2cb51ff
+Copying blob sha256:6ae7cb7a21a4903c458b11817f521a694f702da3c5735fe07d0ce643fe94e549
+Copying config sha256:175574ca6aa940b79aed76724168304a6c652783c47fd04c59c7987ab786cf6a
+Writing manifest to image destination
+✓ Published ghcr.io/rdoddaia/vllm@sha256:5106b05a603ed29fe7fbd886816ce0327d49ef874ecc655eac08bc3f97729332
+✓ Image record: /Users/rdoddaia/Work/GDS/benchflow/config/images/lmcache-image-gds.image.json
+EXIT=0
