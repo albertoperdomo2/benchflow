@@ -558,6 +558,7 @@ def _rhoai_llminferenceservice_template_context(
         "runtime_image_pull_secrets": plan.deployment.runtime.image_pull_secrets,
         "runtime_resources": _runtime_resource_requirements(plan, include_gpu=True),
         "runtime_service_account_name": plan.deployment.runtime.service_account_name,
+        "runtime_privileged": plan.deployment.runtime.privileged,
         "runtime_shared_memory_size": plan.deployment.runtime.shared_memory_size,
         "runtime_host_path_mounts": _runtime_host_path_volume_mounts(plan),
         "runtime_host_path_volumes": _runtime_host_path_volumes(plan),

@@ -1,0 +1,33 @@
+# AIPerf AgentX MVP at concurrency 256 — one point of the GDS-vs-POSIX
+# NVMe-offload scaling sweep (C=32..2048). Identical trace, seed and
+# 30-minute window to the C=64/C=128 arms; only concurrency differs.
+apiVersion: benchflow.io/v1alpha1
+kind: BenchmarkProfile
+metadata:
+  name: aiperf-agentx-inference-c256
+spec:
+  tool: aiperf
+  env:
+    AIPERF_HTTP_SSL_VERIFY: "false"
+  requirements:
+    min_max_model_len: 131072
+  aiperf:
+    scenario: inferencex-agentx-mvp
+    public_dataset: weka_hf
+    hf_weka_dataset: semianalysisai/cc-traces-weka-062126
+    endpoint_type: chat
+    endpoint_path: /v1/chat/completions
+    streaming: true
+    use_server_token_count: true
+    extra_inputs: ignore_eos:true
+    cache_bust: first_turn_prefix
+    system_idle_gap_cap_seconds: 10
+    ui: simple
+    trajectory_start_min_ratio: 0.0
+    trajectory_start_max_ratio: 1.0
+    benchmark_duration: 1800
+    random_seed: 20260707
+    tokenizer_trust_remote_code: true
+    max_context_length: 128000
+    concurrency: 256
+    max_seconds: 7200
