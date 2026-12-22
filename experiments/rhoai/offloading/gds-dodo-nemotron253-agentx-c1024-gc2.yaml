@@ -1,0 +1,34 @@
+# GDS C=1024 store-GC v2 arm: re-run of the c1024-gc experiment with the
+# two patch fixes the v1 run exposed (v1: warmup survived ENOSPC but the
+# store froze at the hard floor — see deployment profile comments). Same
+# trace, seed, and 30-minute window as every other sweep point; single arm.
+#
+# Image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc2
+# (= vllm/vllm-openai:v0.35.0 + one file, gds-store-gc-nemotron253-dodo).
+# Store GC env: VLLM_FS_STORE_GC=1, soft floor 500 GiB, hard floor 200 GiB,
+# eviction batch 1024 blocks, storing cap 65536 keys; fs_index_size
+# 4000000 so the LRU index covers the whole store.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: gds-dodo-nemotron253-agentx-c1024-gc2
+spec:
+  model:
+    name:
+      - nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+    - rhoai-gds-store-gc-nemotron253-dodo
+  benchmark_profile:
+    - aiperf-agentx-inference-c1024
+  metrics_profile: detailed
+  mlflow:
+    tags:
+      accelerator: H100
+      cluster: psap-h100-diadochos
+      vllm: v0.35.0
+      scenario: gds-offloading-hi-concurrency
+      variant: fs-store-gc2
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 8h

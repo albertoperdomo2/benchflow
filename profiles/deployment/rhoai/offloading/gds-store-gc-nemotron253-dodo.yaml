@@ -1,7 +1,7 @@
-# GDS benchmark arm, C=1024 store-GC variant: identical to
+# GDS benchmark arm, C=1024 store-GC variant (v2): identical to
 # rhoai-gds-nemotron253-dodo (native GDS arm) in every respect except:
 #
-# 1. image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc — the same
+# 1. image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc2 — the same
 #    vllm/vllm-openai:v0.35.0 base with ONE file overlaid,
 #    vllm/v1/kv_offload/fs/manager.py, patched with a disk-bounded LRU
 #    store GC. Upstream v0.35.0 the FS store is unbounded: every offloaded
@@ -20,11 +20,20 @@
 #      scheduler.py handles this path by design).
 #    - Below VLLM_FS_STORE_HARD_FREE_GB it refuses stores (returns None),
 #      which the connector records as an allocation failure and drops.
+#      Eviction still runs below the hard floor (v2 fix).
 #    - Keys with stores in flight are never evicted.
+#    - VLLM_FS_STORE_STORING_CAP (v2): backpressure cap on in-flight store
+#      jobs. The v1 run (commit 5dcaa02) showed the C=1024 warmup write
+#      storm parks the whole ~4M-block cohort in _storing before any write
+#      completes, so the LRU front is all in-flight and eviction starves
+#      -> free space slides from the soft floor to the hard floor and the
+#      store freezes. The cap keeps _storing a small fraction of the
+#      index; refused blocks stay in the GPU cache and are re-offered.
 #
 # 2. env: the GC knobs (VLLM_FS_STORE_GC=1 activates; floors 500/200 GiB
 #    leave headroom for the models PV and benchflow-results on the same
-#    7 TB XFS filesystem).
+#    7 TB XFS filesystem; eviction batch 1024 blocks; storing cap 65536
+#    keys = 128 GiB of 2 MB blocks in flight).
 #
 # 3. kv_connector_extra_config adds fs_index_size: 4000000. The default
 #    index cap of 100k entries (200 GB of 2 MB blocks) would orphan every
@@ -49,7 +58,7 @@ spec:
     pvc_name: models-storage
     cache_dir: /models
   runtime:
-    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc
+    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc2
     replicas: 1
     tensor_parallelism: 8
     pipeline_parallelism: 1
@@ -70,11 +79,12 @@ spec:
       VLLM_KV_CACHE_LAYOUT: BLHNC
       CUFILE_LOGGING_LEVEL: INFO
       CUFILE_LOGFILE_PATH: /mnt/nvme-kv-cache/cufile_$$.log
-      # ---- store GC (patch) ----
+      # ---- store GC (patch, v2) ----
       VLLM_FS_STORE_GC: '1'
       VLLM_FS_STORE_SOFT_FREE_GB: '500'
       VLLM_FS_STORE_HARD_FREE_GB: '200'
       VLLM_FS_STORE_EVICT_BATCH: '1024'
+      VLLM_FS_STORE_STORING_CAP: '65536'
     privileged: true
     vllm_args:
     - --max-model-len=131072
