@@ -17,9 +17,26 @@
 #   - The store is NEVER cleaned by benchflow with this profile. Before
 #     each arm's leg A, wipe the store manually so legs measure THIS arm
 #     only:
-#       kubectl run kvstore-wipe -n benchflow --restart=Never \
-#         --overrides='{"spec":{"containers":[{"name":"w","image":"busybox","command":["sh","-c","rm -rf /var/mnt/benchflow-nvme/benchflow-kv-cache/*"]}],"nodeSelector":{"kubernetes.io/hostname":"diadochos-hqxzk-gpu-h100-mt46x"}}}'
-#       kubectl delete pod kvstore-wipe -n benchflow --wait=false
+#       NOTE: the NVMe hostPath is root-owned; the wipe pod needs the
+#       privileged runtime SA + explicit volumeMount (plain busybox gets
+#       EACCES). Working manifest (orchestrated end-to-end by
+#       tools/parity-t2-arm.sh in the gds-benchmarking repo):
+#         apiVersion: v1
+#         kind: Pod
+#         metadata: {name: kvstore-wipe, namespace: benchflow}
+#         spec:
+#           restartPolicy: Never
+#           serviceAccountName: benchflow-hostpath-runtime
+#           nodeSelector: {kubernetes.io/hostname: diadochos-hqxzk-gpu-h100-mt46x}
+#           containers:
+#           - name: w
+#             image: busybox
+#             securityContext: {privileged: true, runAsUser: 0}
+#             command: [sh, -c, "rm -rf /var/mnt/benchflow-nvme/benchflow-kv-cache/*"]
+#             volumeMounts: [{name: nvme, mountPath: /var/mnt/benchflow-nvme}]
+#           volumes:
+#           - name: nvme
+#             hostPath: {path: /var/mnt/benchflow-nvme}
 #   - After each arm's leg B, wipe again (the next arm must start cold).
 #   - Expected outcomes (from the gap doc): LMCache fs L2 and the native
 #     fs tier are designed to persist (content-hash files); the LMCache
