@@ -9,10 +9,27 @@
 # HKDF-SHA256 derives a per-cache_salt AES-128 key from the master key;
 # config keys verified against the shipped source.)
 #
-# One-time node setup (master key file, do NOT commit the key):
-#   kubectl run lmcache-keygen -n benchflow --restart=Never \
-#     --overrides='{"spec":{"containers":[{"name":"k","image":"busybox","command":["sh","-c","mkdir -p /var/mnt/benchflow-nvme/lmcache-keys && head -c 32 /dev/urandom > /var/mnt/benchflow-nvme/lmcache-keys/master.key && chmod 600 /var/mnt/benchflow-nvme/lmcache-keys/master.key"]}],"nodeSelector":{"kubernetes.io/hostname":"diadochos-hqxzk-gpu-h100-mt46x"}}}' \
-#     ... then delete the pod. The dir persists on the NVMe hostPath.
+# One-time node setup (master key file, do NOT commit the key) — the
+# NVMe hostPath is root-owned, so the pod needs the privileged runtime
+# SA and an explicit volumeMount (plain busybox gets EACCES). Key is
+# DONE (Dec 22): 32 bytes, mode 600, root-owned at
+# /var/mnt/benchflow-nvme/lmcache-keys/master.key. Working manifest:
+#   apiVersion: v1
+#   kind: Pod
+#   metadata: {name: lmcache-keygen, namespace: benchflow}
+#   spec:
+#     restartPolicy: Never
+#     serviceAccountName: benchflow-hostpath-runtime
+#     nodeSelector: {kubernetes.io/hostname: diadochos-hqxzk-gpu-h100-mt46x}
+#     containers:
+#     - name: k
+#       image: busybox
+#       securityContext: {privileged: true, runAsUser: 0}
+#       command: [sh, -c, "mkdir -p /var/mnt/benchflow-nvme/lmcache-keys && head -c 32 /dev/urandom > /var/mnt/benchflow-nvme/lmcache-keys/master.key && chmod 600 /var/mnt/benchflow-nvme/lmcache-keys/master.key"]
+#       volumeMounts: [{name: nvme, mountPath: /var/mnt/benchflow-nvme}]
+#     volumes:
+#     - name: nvme
+#       hostPath: {path: /var/mnt/benchflow-nvme}
 #
 # Measured against the plain fs arm: request throughput / TTFT cost of
 # encrypt-on-store + authenticate-and-decrypt-on-load, plus a byte-level
