@@ -1,7 +1,7 @@
-# GDS benchmark arm, C=1024 store-GC variant (v2): identical to
+# GDS benchmark arm, C=1024 store-GC variant (v3): identical to
 # rhoai-gds-nemotron253-dodo (native GDS arm) in every respect except:
 #
-# 1. image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc2 — the same
+# 1. image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc3 — the same
 #    vllm/vllm-openai:v0.35.0 base with ONE file overlaid,
 #    vllm/v1/kv_offload/fs/manager.py, patched with a disk-bounded LRU
 #    store GC. Upstream v0.35.0 the FS store is unbounded: every offloaded
@@ -11,29 +11,41 @@
 #    reports/gds-kv-cache-offload-followup-report.html section 6/10).
 #
 #    Patch (source: Work/GDS/gds-gc-patch/manager.py, test suite attached):
-#    - prepare_store() checks free space on the store filesystem.
-#      Below VLLM_FS_STORE_SOFT_FREE_GB it evicts LRU-front blocks via a
-#      background deleter thread (files unlinked, index entries dropped,
-#      async-lookup verdicts invalidated -> later lookups probe the disk,
-#      miss cleanly, and the request recomputes; in-flight loads of evicted
-#      blocks fail once and the connector marks load_failed -> recompute,
-#      scheduler.py handles this path by design).
+#    - prepare_store() checks free space on the store filesystem. Below
+#      VLLM_FS_STORE_SOFT_FREE_GB it evicts LRU-front blocks via a
+#      background deleter thread — v3: only enough to cover the deficit
+#      (never a fixed batch per pass), never the newest
+#      VLLM_FS_STORE_RETAIN keys, counting queued-but-unlanded deletions
+#      as free space so a lagging deleter throttles eviction, and
+#      deleting files pushed out of the bounded index (upstream orphans
+#      them). Evicted keys drop from the index and async-lookup verdicts
+#      are invalidated -> later lookups probe the disk, miss cleanly, and
+#      the request recomputes; in-flight loads of evicted blocks fail once
+#      and the connector marks load_failed -> recompute (scheduler.py
+#      handles this path by design).
 #    - Below VLLM_FS_STORE_HARD_FREE_GB it refuses stores (returns None),
 #      which the connector records as an allocation failure and drops.
 #      Eviction still runs below the hard floor (v2 fix).
 #    - Keys with stores in flight are never evicted.
-#    - VLLM_FS_STORE_STORING_CAP (v2): backpressure cap on in-flight store
-#      jobs. The v1 run (commit 5dcaa02) showed the C=1024 warmup write
-#      storm parks the whole ~4M-block cohort in _storing before any write
-#      completes, so the LRU front is all in-flight and eviction starves
-#      -> free space slides from the soft floor to the hard floor and the
-#      store freezes. The cap keeps _storing a small fraction of the
-#      index; refused blocks stay in the GPU cache and are re-offered.
+#    - VLLM_FS_STORE_STORING_CAP (v2): backpressure cap on in-flight
+#      store jobs; never fired in the v2 run — kept as a safety valve.
+#    - Every GC pass logs index/storing/pending state so store dynamics
+#      are diagnosable from engine logs alone (v2's collapse was not).
+#
+#    v1 -> v2 -> v3 history (runs Dec 22, logs in Work/GDS/logs/): v1
+#    (5dcaa02) held the soft floor ~20 min then froze at the hard floor;
+#    v2 (cb5862c) deployed clean (sha-verified) but still slid to the
+#    hard floor in ~5 min — the storing cap never fired, disproving the
+#    v1 in-flight-starvation theory — so v3 replaces fixed-batch
+#    eviction with deficit-targeted eviction + retention floor + pass
+#    throttle + index-overflow deletes.
 #
 # 2. env: the GC knobs (VLLM_FS_STORE_GC=1 activates; floors 500/200 GiB
 #    leave headroom for the models PV and benchflow-results on the same
-#    7 TB XFS filesystem; eviction batch 1024 blocks; storing cap 65536
-#    keys = 128 GiB of 2 MB blocks in flight).
+#    7 TB XFS filesystem; eviction batch 1024 blocks = per-pass cap;
+#    storing cap 65536 keys = 128 GiB of 2 MB blocks in flight;
+#    retention floor 2,000,000 keys = 4 TB of newest content; margin
+#    32 GiB; pass interval 1 s; block size 2 MB).
 #
 # 3. kv_connector_extra_config adds fs_index_size: 4000000. The default
 #    index cap of 100k entries (200 GB of 2 MB blocks) would orphan every
@@ -58,7 +70,7 @@ spec:
     pvc_name: models-storage
     cache_dir: /models
   runtime:
-    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc2
+    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc3
     replicas: 1
     tensor_parallelism: 8
     pipeline_parallelism: 1
@@ -79,12 +91,16 @@ spec:
       VLLM_KV_CACHE_LAYOUT: BLHNC
       CUFILE_LOGGING_LEVEL: INFO
       CUFILE_LOGFILE_PATH: /mnt/nvme-kv-cache/cufile_$$.log
-      # ---- store GC (patch, v2) ----
+      # ---- store GC (patch, v3) ----
       VLLM_FS_STORE_GC: '1'
       VLLM_FS_STORE_SOFT_FREE_GB: '500'
       VLLM_FS_STORE_HARD_FREE_GB: '200'
       VLLM_FS_STORE_EVICT_BATCH: '1024'
       VLLM_FS_STORE_STORING_CAP: '65536'
+      VLLM_FS_STORE_RETAIN: '2000000'
+      VLLM_FS_STORE_MARGIN_GB: '32'
+      VLLM_FS_STORE_PASS_INTERVAL: '1.0'
+      VLLM_FS_STORE_BLOCK_MB: '2'
     privileged: true
     vllm_args:
     - --max-model-len=131072
