@@ -1,7 +1,7 @@
-# GDS benchmark arm, C=1024 store-GC variant (v3): identical to
+# GDS benchmark arm, C=1024 store-GC variant (v4): identical to
 # rhoai-gds-nemotron253-dodo (native GDS arm) in every respect except:
 #
-# 1. image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc3 — the same
+# 1. image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc4 — the same
 #    vllm/vllm-openai:v0.35.0 base with ONE file overlaid,
 #    vllm/v1/kv_offload/fs/manager.py, patched with a disk-bounded LRU
 #    store GC. Upstream v0.35.0 the FS store is unbounded: every offloaded
@@ -43,9 +43,10 @@
 # 2. env: the GC knobs (VLLM_FS_STORE_GC=1 activates; floors 500/200 GiB
 #    leave headroom for the models PV and benchflow-results on the same
 #    7 TB XFS filesystem; eviction batch 1024 blocks = per-pass cap;
-#    storing cap 65536 keys = 128 GiB of 2 MB blocks in flight;
-#    retention floor 2,000,000 keys = 4 TB of newest content; margin
-#    32 GiB; pass interval 1 s; block size 2 MB).
+#    storing cap 65536 keys = 512 GiB of 8 MiB blocks in flight;
+#    retention floor 4000 GiB of newest content (v4: bytes, bypassed
+#    below the hard floor); margin 32 GiB; pass interval 1 s; block
+#    size 8 MiB = measured file size).
 #
 # 3. kv_connector_extra_config adds fs_index_size: 4000000. The default
 #    index cap of 100k entries (200 GB of 2 MB blocks) would orphan every
@@ -70,7 +71,7 @@ spec:
     pvc_name: models-storage
     cache_dir: /models
   runtime:
-    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc3
+    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc4
     replicas: 1
     tensor_parallelism: 8
     pipeline_parallelism: 1
@@ -91,16 +92,16 @@ spec:
       VLLM_KV_CACHE_LAYOUT: BLHNC
       CUFILE_LOGGING_LEVEL: INFO
       CUFILE_LOGFILE_PATH: /mnt/nvme-kv-cache/cufile_$$.log
-      # ---- store GC (patch, v3) ----
+      # ---- store GC (patch, v4) ----
       VLLM_FS_STORE_GC: '1'
       VLLM_FS_STORE_SOFT_FREE_GB: '500'
       VLLM_FS_STORE_HARD_FREE_GB: '200'
       VLLM_FS_STORE_EVICT_BATCH: '1024'
       VLLM_FS_STORE_STORING_CAP: '65536'
-      VLLM_FS_STORE_RETAIN: '2000000'
+      VLLM_FS_STORE_RETAIN_GB: '4000'
       VLLM_FS_STORE_MARGIN_GB: '32'
       VLLM_FS_STORE_PASS_INTERVAL: '1.0'
-      VLLM_FS_STORE_BLOCK_MB: '2'
+      VLLM_FS_STORE_BLOCK_MB: '8'
     privileged: true
     vllm_args:
     - --max-model-len=131072
