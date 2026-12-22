@@ -34,6 +34,14 @@
 # --enable-extensible-kv-cache, node selector, hostPath NVMe mount) is
 # byte-identical to rhoai-lmcache-gds-nemotron253-dodo; see that profile's
 # header for the MP-mode and VMM-pairing rationale.
+# NOTE on escaping in the server_args below: the LMCacheMPConnector
+# splits lmcache.mp.autostart.server_args with shlex, which EATS bare
+# double quotes. The L2-adapter JSON therefore needs \\\" sequences
+# (JSON-decodes to backslash-quote, shlex turns that into a literal "),
+# so the server actually receives {"type":"fs",...}. Plain \" — used in
+# the first submission — decoded to bare quotes, shlex stripped them,
+# and the server died on 'Invalid JSON for --l2-adapter'. Verified via
+# the parse chain YAML -> json.loads -> shlex.split -> json.loads.
 apiVersion: benchflow.io/v1alpha1
 kind: DeploymentProfile
 metadata:
@@ -76,7 +84,7 @@ spec:
     - --enable-prefix-caching
     - --enable-extensible-kv-cache
     - --enable-prompt-tokens-details
-    - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"localhost","lmcache.mp.port":5555,"lmcache.mp.autostart":true,"lmcache.mp.autostart.wait_timeout":300,"lmcache.mp.autostart.server_args":"--l1-size-gb 256 --l2-adapter {\"type\":\"fs\",\"base_path\":\"/mnt/nvme-kv-cache/lmcache-fs\"} --eviction-policy LRU --chunk-size 256 --max-gpu-workers 8"}}'
+    - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"localhost","lmcache.mp.port":5555,"lmcache.mp.autostart":true,"lmcache.mp.autostart.wait_timeout":300,"lmcache.mp.autostart.server_args":"--l1-size-gb 256 --l2-adapter {\\\"type\\\":\\\"fs\\\",\\\"base_path\\\":\\\"/mnt/nvme-kv-cache/lmcache-fs\\\"} --eviction-policy LRU --chunk-size 256 --max-gpu-workers 8"}}'
     service_account_name: benchflow-hostpath-runtime
     host_paths:
     - name: nvme-kv-cache
