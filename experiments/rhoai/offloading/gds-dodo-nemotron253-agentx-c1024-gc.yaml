@@ -1,0 +1,35 @@
+# GDS C=1024 store-GC arm: the run that dies with ENOSPC upstream
+# (gds-dodo-nemotron253-agentx-c1024, GDS arm) with the FS store-GC patch
+# enabled — same trace, seed, and 30-minute window as every other sweep
+# point. Single arm; the POSIX C=1024 result and the native GDS ENOSPC
+# forensics are already captured and serve as the comparison baselines.
+#
+# Image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc
+# (= vllm/vllm-openai:v0.35.0 + one file, gds-store-gc-nemotron253-dodo).
+# Store GC env: VLLM_FS_STORE_GC=1, soft floor 500 GiB, hard floor 200 GiB,
+# eviction batch 1024 blocks; fs_index_size 4000000 so the LRU index covers
+# the whole store (see deployment profile comments).
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: gds-dodo-nemotron253-agentx-c1024-gc
+spec:
+  model:
+    name:
+      - nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+    - rhoai-gds-store-gc-nemotron253-dodo
+  benchmark_profile:
+    - aiperf-agentx-inference-c1024
+  metrics_profile: detailed
+  mlflow:
+    tags:
+      accelerator: H100
+      cluster: psap-h100-diadochos
+      vllm: v0.35.0
+      scenario: gds-offloading-hi-concurrency
+      variant: fs-store-gc
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 8h
