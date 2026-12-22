@@ -1,0 +1,30 @@
+# Parity T3 (RFE-3, encryption at rest): the LMCache fs L2 with
+# AES-GCM serde vs the plain fs arm (T1 run). Measures the
+# throughput/TTFT cost of encrypt-on-store +
+# authenticate-and-decrypt-on-load. Requires the one-time master
+# key setup in the profile header BEFORE submitting.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: gds-dodo-nemotron253-parity-c64-lmcachefs-aesgcm
+spec:
+  model:
+    name:
+      - nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+    - rhoai-lmcache-fs-aesgcm-nemotron253-dodo
+  benchmark_profile:
+    - aiperf-agentx-inference-c64
+  metrics_profile: detailed-io
+  mlflow:
+    tags:
+      accelerator: H100
+      cluster: psap-h100-diadochos
+      vllm: v0.35.0
+      scenario: kv-offload-parity
+      test: t3-encryption
+      variant: lmcache-fs-aesgcm
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 8h

@@ -1,0 +1,29 @@
+# Parity T4 (RFE-8, byte reduction on L2): the LMCache fs L2 with
+# fp8 serde (bf16 -> float8_e4m3fn on store) vs the plain fs arm
+# (T1 run). Measures bytes-on-disk per token (~2x expected drop)
+# and the throughput cost of the quantize/dequantize round trip.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: gds-dodo-nemotron253-parity-c64-lmcachefs-fp8
+spec:
+  model:
+    name:
+      - nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+    - rhoai-lmcache-fs-fp8-nemotron253-dodo
+  benchmark_profile:
+    - aiperf-agentx-inference-c64
+  metrics_profile: detailed-io
+  mlflow:
+    tags:
+      accelerator: H100
+      cluster: psap-h100-diadochos
+      vllm: v0.35.0
+      scenario: kv-offload-parity
+      test: t4-byte-reduction
+      variant: lmcache-fs-fp8
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 8h

@@ -1,0 +1,31 @@
+# Parity T1 (4-corner baseline), LMCache without GDS: pinned-DRAM
+# L1 (256 GiB) + filesystem L2 on the same local NVMe as every other
+# arm. Closes the 4th corner of the native/LMCache x GDS/POSIX matrix
+# at C=64; the other three corners are the existing campaign runs
+# (agentx-c64-posix 0.682, agentx-c64-gds 0.647, agentx-c64-lmcache
+# 0.248 req/s). Same AgentX weka trace, seed 20260707, 30-min window.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: gds-dodo-nemotron253-parity-c64-lmcachefs
+spec:
+  model:
+    name:
+      - nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+    - rhoai-lmcache-fs-nemotron253-dodo
+  benchmark_profile:
+    - aiperf-agentx-inference-c64
+  metrics_profile: detailed-io
+  mlflow:
+    tags:
+      accelerator: H100
+      cluster: psap-h100-diadochos
+      vllm: v0.35.0
+      scenario: kv-offload-parity
+      test: t1-baseline
+      variant: lmcache-fs
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 8h

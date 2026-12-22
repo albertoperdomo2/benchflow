@@ -1,0 +1,67 @@
+# LMCache parity-gap arm, RFE-8 (byte reduction on L2): the fs L2 adapter
+# with fp8 serde — KV is quantized bf16 -> float8_e4m3fn on store and
+# de-quantized on load, halving the bytes written per token on the NVMe L2.
+# Identical to rhoai-lmcache-fs-nemotron253-dodo except for the adapter JSON:
+#   {"type":"fs","base_path":".../lmcache-fs-fp8","serde":{"type":"fp8","fp8_dtype":"float8_e4m3fn"}}
+# (LMCache 0.6.0rc2 lmcache/v1/distributed/serde/fp8.py: Fp8QuantizationSerializer,
+# default dtype float8_e4m3fn; config keys verified against the shipped source.)
+#
+# Measured against the plain fs arm: bytes on disk per stored token,
+# request throughput / TTFT cost of the quantize-dequantize round trip.
+# Native vLLM has no L2 serde hook at all (the gap this quantifies).
+
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhoai-lmcache-fs-fp8-nemotron253-dodo
+spec:
+  platform: rhoai
+  mode: distributed-default
+  platform_version: RHOAI-3.6.0
+  platform_channel: stable-3.6
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+  runtime:
+    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-lmcache-0.6.0rc2
+    replicas: 1
+    tensor_parallelism: 8
+    pipeline_parallelism: 1
+    shared_memory_size: 300Gi
+    node_selector:
+      kubernetes.io/hostname: diadochos-hqxzk-gpu-h100-mt46x
+    resources:
+      requests:
+        cpu: '64'
+        memory: 328Gi
+      limits:
+        memory: 776Gi
+    env:
+      USER: benchflow
+      HOME: /tmp
+      PYTHONHASHSEED: '0'
+    privileged: true
+    vllm_args:
+    - --max-model-len=131072
+    - --max-num-seqs=256
+    - --gpu-memory-utilization=0.85
+    - --kv-cache-dtype=auto
+    - --seed=0
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-extensible-kv-cache
+    - --enable-prompt-tokens-details
+    - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"localhost","lmcache.mp.port":5555,"lmcache.mp.autostart":true,"lmcache.mp.autostart.wait_timeout":300,"lmcache.mp.autostart.server_args":"--l1-size-gb 256 --l2-adapter {\"type\":\"fs\",\"base_path\":\"/mnt/nvme-kv-cache/lmcache-fs-fp8\",\"serde\":{\"type\":\"fp8\",\"fp8_dtype\":\"float8_e4m3fn\"}} --eviction-policy LRU --chunk-size 256 --max-gpu-workers 8"}}'
+    service_account_name: benchflow-hostpath-runtime
+    host_paths:
+    - name: nvme-kv-cache
+      host_path: /var/mnt/benchflow-nvme/benchflow-kv-cache
+      mount_path: /mnt/nvme-kv-cache
+      type: Directory
+      read_only: false
+      cleanup: true
+  options:
+    enable_auth: false
+    startup_probe:
+      failureThreshold: 360

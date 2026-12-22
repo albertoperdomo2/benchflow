@@ -1,0 +1,119 @@
+# Restart-survival arm (RFE-1: KV that outlives the engine), LMCache MP, GDS (cuFile slab L1)
+# variant. Byte-identical to rhoai-lmcache-gds-nemotron253-dodo except ONE line: the NVMe
+# kv-cache hostPath has cleanup: false, so the offload store SURVIVES the
+# pipeline teardown instead of being wiped.
+#
+# Two-leg protocol (the doc's acceptance: "Restart a vLLM pod; the first
+# replayed request hits KV stored before the restart"):
+#   Leg A (warm):  run the AgentX C=64 experiment against this profile.
+#                  Teardown deletes the LLS but leaves the store on disk.
+#   Leg B (replay): run the SAME experiment again (same trace, seed
+#                  20260707). A fresh engine process attaches to the warm
+#                  store. Measure the replay's external hit rate and TTFT
+#                  vs leg A (cold) — recovery = the restart-survival
+#                  measure.
+#
+# OPERATOR NOTES:
+#   - The store is NEVER cleaned by benchflow with this profile. Before
+#     each arm's leg A, wipe the store manually so legs measure THIS arm
+#     only:
+#       kubectl run kvstore-wipe -n benchflow --restart=Never \
+#         --overrides='{"spec":{"containers":[{"name":"w","image":"busybox","command":["sh","-c","rm -rf /var/mnt/benchflow-nvme/benchflow-kv-cache/*"]}],"nodeSelector":{"kubernetes.io/hostname":"diadochos-hqxzk-gpu-h100-mt46x"}}}'
+#       kubectl delete pod kvstore-wipe -n benchflow --wait=false
+#   - After each arm's leg B, wipe again (the next arm must start cold).
+#   - Expected outcomes (from the gap doc): LMCache fs L2 and the native
+#     fs tier are designed to persist (content-hash files); the LMCache
+#     GDS slab is documented as cleared at start (gap proven); the native
+#     GDS FSOffloadingSpec index is in-memory — whether startup reattaches
+#     the on-disk files is exactly what leg B measures.
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhoai-lmcache-gds-persist-nemotron253-dodo
+spec:
+  platform: rhoai
+  mode: distributed-default
+  platform_version: RHOAI-3.6.0
+  platform_channel: stable-3.6
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+  runtime:
+    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-lmcache-0.6.0rc2
+    replicas: 1
+    tensor_parallelism: 8
+    pipeline_parallelism: 1
+    shared_memory_size: 300Gi
+    node_selector:
+      kubernetes.io/hostname: diadochos-hqxzk-gpu-h100-mt46x
+    resources:
+      requests:
+        cpu: '64'
+        memory: 328Gi
+      limits:
+        memory: 776Gi
+    env:
+      USER: benchflow
+      HOME: /tmp
+      PYTHONHASHSEED: '0'
+      # libcufile discovery, inherited by the autostarted LMCache MP server
+      # subprocess. Two dirs:
+      #  - /mnt/lmcache-lib: hostPath dir holding a libcufile.so ->
+      #    libcufile.so.0 symlink. Required because LMCache's `cufile` python
+      #    bindings hardcode ctypes.CDLL("libcufile.so") while the nvidia-cu13
+      #    wheel only ships the versioned libcufile.so.0 (vLLM's own GDS
+      #    connector tries the versioned name first, so only LMCache's copy
+      #    needs this). Run 94fbdc died on this: the autostarted MP server
+      #    exited with "OSError: libcufile.so: cannot open shared object
+      #    file" before becoming healthy.
+      #  - the nvidia/cu13 wheel lib dir: same path as the native GDS arm.
+      LD_LIBRARY_PATH: /mnt/lmcache-lib:/usr/local/lib/python3.14/dist-packages/nvidia/cu13/lib
+      # cuFile diagnostics, same as the native GDS arm.
+      CUFILE_LOGGING_LEVEL: INFO
+      CUFILE_LOGFILE_PATH: /mnt/nvme-kv-cache/cufile_$$.log
+    privileged: true
+    vllm_args:
+    - --max-model-len=131072
+    - --max-num-seqs=256
+    - --gpu-memory-utilization=0.85
+    - --kv-cache-dtype=auto
+    - --seed=0
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-extensible-kv-cache
+    - --enable-prompt-tokens-details
+    # MP connector wiring (canonical per docs.lmcache.ai quickstart):
+    # LMCache-shipped external connector + in-pod autostart by TP rank 0.
+    # server_args must be a single shell-style string (shlex-split by the
+    # launcher); --host/--port/--http-host/--transport are set by the
+    # launcher from lmcache.mp.host/port and cannot be overridden here.
+    - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"localhost","lmcache.mp.port":5555,"lmcache.mp.autostart":true,"lmcache.mp.autostart.wait_timeout":300,"lmcache.mp.autostart.server_args":"--l1-size-gb 5000 --gds-l1-path /mnt/nvme-kv-cache/lmcache-gds --gds-l1-backend cufile --eviction-policy LRU --chunk-size 256 --max-gpu-workers 8"}}'
+    service_account_name: benchflow-hostpath-runtime
+    host_paths:
+    - name: nvme-kv-cache
+      host_path: /var/mnt/benchflow-nvme/benchflow-kv-cache
+      mount_path: /mnt/nvme-kv-cache
+      type: Directory
+      read_only: false
+      cleanup: false
+    - name: nvidia-fs
+      host_path: /dev/nvidia-fs
+      mount_path: /dev/nvidia-fs
+      type: CharDevice
+      read_only: false
+    - name: lmcache-lib
+      host_path: /var/mnt/benchflow-nvme/lmcache-lib
+      mount_path: /mnt/lmcache-lib
+      type: Directory
+      read_only: true
+      cleanup: false
+    - name: udev
+      host_path: /run/udev
+      mount_path: /run/udev
+      type: Directory
+      read_only: true
+  options:
+    enable_auth: false
+    startup_probe:
+      failureThreshold: 360

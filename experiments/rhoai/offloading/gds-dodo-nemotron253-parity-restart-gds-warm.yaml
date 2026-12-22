@@ -1,0 +1,30 @@
+# Parity T2 (RFE-1, restart survival), leg A (warm): native GDS (FSOffloadingSpec).
+# Populates the NVMe store with one full AgentX C=64 run against
+# the persist profile (cleanup: false). WIPE THE STORE FIRST (see
+# profile header) so leg A starts cold. Teardown leaves the store
+# on disk for the replay leg.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: gds-dodo-nemotron253-parity-restart-gds-warm
+spec:
+  model:
+    name:
+      - nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile:
+    - rhoai-gds-persist-nemotron253-dodo
+  benchmark_profile:
+    - aiperf-agentx-inference-c64
+  metrics_profile: detailed-io
+  mlflow:
+    tags:
+      accelerator: H100
+      cluster: psap-h100-diadochos
+      vllm: v0.35.0
+      scenario: kv-offload-parity
+      test: t2-restart
+      variant: restart-gds-warm
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 8h

@@ -1,0 +1,91 @@
+# LMCache parity-gap benchmark arm: local NVMe as an L2 tier through
+# LMCache's filesystem adapter, with the default pinned-DRAM L1 — NO GDS
+# anywhere in the offload path. Companion arm to
+# rhoai-lmcache-gds-nemotron253-dodo (identical image, connector, and node;
+# only the storage path differs: POSIX filesystem L2 + DRAM L1 instead of a
+# cuFile GDS slab L1).
+#
+# This arm closes the 4-corner parity matrix from the LMCache-vs-vLLM
+# gap analysis (Dec 22, see Work/GDS/reports/lmcache-vllm-parity-gap-report.html):
+#   native vLLM, no GDS   = rhoai-nvme-nemotron253-dodo   (TieringOffloadingSpec, CPU + fs tier)
+#   native vLLM, GDS      = rhoai-gds-nemotron253-dodo     (FSOffloadingSpec, cuFile DMA)
+#   LMCache, no GDS       = THIS PROFILE                   (MP server, DRAM L1 + fs L2)
+#   LMCache, GDS          = rhoai-lmcache-gds-nemotron253-dodo (MP server, cuFile slab L1)
+#
+# Structure matches the native POSIX arm where LMCache allows it, so the
+# L2 medium is the same local NVMe (7 TB /var/mnt/benchflow-nvme) reached
+# through the same POSIX syscalls the native fs tier uses:
+#   - L1: pinned-DRAM, --l1-size-gb 256 (== native cpu_bytes_to_use
+#     274877906944 = 256 GiB), LRU eviction at the 0.8 watermark.
+#   - L2: --l2-adapter {"type":"fs","base_path":"/mnt/nvme-kv-cache/lmcache-fs"}
+#     (LMCache 0.6.0rc2 `lmcache server --help`: adapter JSON with a
+#     "type" field; fs writes chunk files under base_path).
+#
+# Server args NOT set here (vs the GDS profile): --gds-l1-path /
+# --gds-l1-backend (their presence is what switches L1 to cuFile), so the
+# server uses its default DRAM L1. No libcufile symlink mount, no
+# /dev/nvidia-fs, and no udev: the offload path is pure POSIX. The server
+# still holds CUDA contexts on the GPUs (lmcache_driven STORE/RETRIEVE),
+# so --gpu-memory-utilization stays 0.85 as in the GDS arm — keep it
+# identical so the storage path is the only variable between the two
+# LMCache arms.
+#
+# Everything else (image, MP connector wiring, PYTHONHASHSEED,
+# --enable-extensible-kv-cache, node selector, hostPath NVMe mount) is
+# byte-identical to rhoai-lmcache-gds-nemotron253-dodo; see that profile's
+# header for the MP-mode and VMM-pairing rationale.
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhoai-lmcache-fs-nemotron253-dodo
+spec:
+  platform: rhoai
+  mode: distributed-default
+  platform_version: RHOAI-3.6.0
+  platform_channel: stable-3.6
+  model_storage:
+    pvc_name: models-storage
+    cache_dir: /models
+  runtime:
+    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-lmcache-0.6.0rc2
+    replicas: 1
+    tensor_parallelism: 8
+    pipeline_parallelism: 1
+    shared_memory_size: 300Gi
+    node_selector:
+      kubernetes.io/hostname: diadochos-hqxzk-gpu-h100-mt46x
+    resources:
+      requests:
+        cpu: '64'
+        memory: 328Gi
+      limits:
+        memory: 776Gi
+    env:
+      USER: benchflow
+      HOME: /tmp
+      PYTHONHASHSEED: '0'
+    privileged: true
+    vllm_args:
+    - --max-model-len=131072
+    - --max-num-seqs=256
+    - --gpu-memory-utilization=0.85
+    - --kv-cache-dtype=auto
+    - --seed=0
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-extensible-kv-cache
+    - --enable-prompt-tokens-details
+    - '--kv-transfer-config={"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"localhost","lmcache.mp.port":5555,"lmcache.mp.autostart":true,"lmcache.mp.autostart.wait_timeout":300,"lmcache.mp.autostart.server_args":"--l1-size-gb 256 --l2-adapter {\"type\":\"fs\",\"base_path\":\"/mnt/nvme-kv-cache/lmcache-fs\"} --eviction-policy LRU --chunk-size 256 --max-gpu-workers 8"}}'
+    service_account_name: benchflow-hostpath-runtime
+    host_paths:
+    - name: nvme-kv-cache
+      host_path: /var/mnt/benchflow-nvme/benchflow-kv-cache
+      mount_path: /mnt/nvme-kv-cache
+      type: Directory
+      read_only: false
+      cleanup: true
+  options:
+    enable_auth: false
+    startup_probe:
+      failureThreshold: 360
