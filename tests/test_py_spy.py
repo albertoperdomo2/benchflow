@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 from argparse import Namespace
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 import yaml
@@ -390,7 +392,122 @@ def test_cancellation_signals_only_profiler_and_keeps_failed_metadata(
     assert json.loads((tmp_path / "capture.json").read_text())["status"] == "failed"
 
 
-def test_restart_or_pid_reuse_invalidates_capture(tmp_path, monkeypatch):
+@pytest.fixture
+def fake_py_spy(tmp_path):
+    def create(mode="normal"):
+        path = tmp_path / "fake-py-spy"
+        path.write_text(
+            f"#!{sys.executable}\n"
+            f"mode = {mode!r}\n"
+            + dedent(
+                """\
+                import json, pathlib, signal, sys, time
+                assert '--duration' not in sys.argv
+                output = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])
+                capture = {'profiles': [{'type': 'sampled', 'samples': [[0], [0]]}]}
+
+                def stop(_signal, _frame):
+                    if mode == 'ignore':
+                        return
+                    if mode == 'empty':
+                        output.write_text('')
+                    elif mode == 'malformed':
+                        output.write_text('invalid')
+                    elif mode != 'missing':
+                        output.write_text(json.dumps(
+                            {'profiles': []} if mode == 'no-samples' else capture
+                        ))
+                    raise SystemExit(7 if mode == 'error' else 0)
+
+                signal.signal(signal.SIGINT, stop)
+                if mode == 'early':
+                    output.write_text(json.dumps(capture))
+                    raise SystemExit(0)
+                while True:
+                    time.sleep(0.01)
+                """
+            )
+        )
+        path.chmod(0o755)
+        return str(path)
+
+    return create
+
+
+@pytest.fixture
+def capture_args(tmp_path, monkeypatch):
+    snapshot = {
+        "root_pid": 10,
+        "required_pids": [10],
+        "processes": [_process(10, "api")],
+    }
+    monkeypatch.setattr(py_spy_capture, "inspect_tree", lambda _: snapshot)
+    return Namespace(
+        directory=str(tmp_path), workers=0, binary="py-spy", rate=20, duration=1
+    )
+
+
+def test_capture_owns_window_and_flushes_on_sigint(tmp_path, capture_args, fake_py_spy):
+    capture_args.binary = fake_py_spy()
+    py_spy_capture.record(capture_args)
+    metadata = json.loads((tmp_path / "capture.json").read_text())
+    assert metadata["status"] == "complete"
+    assert metadata["returncode"] == 0
+    assert metadata["sample_count"] == 2
+    assert metadata["requested_duration_seconds"] == 1
+    assert metadata["elapsed_seconds"] >= 1
+    assert metadata["interrupt_sent_at"]
+    assert metadata["export_elapsed_seconds"] >= 0
+    assert "--duration" not in metadata["command"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "message", "returncode"),
+    [
+        ("early", "exited before capture window ended", 0),
+        ("error", "failed after SIGINT", 7),
+        ("missing", "nonempty speedscope file", 0),
+        ("empty", "nonempty speedscope file", 0),
+        ("no-samples", "no nonempty samples", 0),
+        ("malformed", "Expecting value", 0),
+    ],
+)
+def test_capture_preserves_real_failures(
+    tmp_path, capture_args, fake_py_spy, mode, message, returncode
+):
+    capture_args.binary = fake_py_spy(mode)
+    # A previous capture must not hide missing output from this invocation.
+    (tmp_path / "capture.speedscope.json").write_text(
+        json.dumps({"profiles": [{"samples": [[0]]}]})
+    )
+    with pytest.raises(RuntimeError, match=message):
+        py_spy_capture.record(capture_args)
+    metadata = json.loads((tmp_path / "capture.json").read_text())
+    assert metadata["status"] == "failed"
+    assert metadata["returncode"] == returncode
+    assert metadata["elapsed_seconds"] is not None
+    if mode in {"early", "error"}:
+        assert metadata["sample_count"] == 2
+
+
+def test_capture_kills_only_profiler_if_sigint_export_times_out(
+    tmp_path, capture_args, fake_py_spy, monkeypatch
+):
+    capture_args.binary = fake_py_spy("ignore")
+    wait = subprocess.Popen.wait
+
+    def bounded_wait(process, timeout=None):
+        return wait(process, timeout=0.05 if timeout == 30 else timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", bounded_wait)
+    with pytest.raises(RuntimeError, match="within 30 seconds after SIGINT"):
+        py_spy_capture.record(capture_args)
+    metadata = json.loads((tmp_path / "capture.json").read_text())
+    assert metadata["status"] == "failed"
+    assert metadata["returncode"] == -signal.SIGKILL
+
+
+def test_restart_or_pid_reuse_invalidates_capture(tmp_path, monkeypatch, fake_py_spy):
     original = {
         "root_pid": 10,
         "required_pids": [10],
@@ -404,22 +521,12 @@ def test_restart_or_pid_reuse_invalidates_capture(tmp_path, monkeypatch):
     snapshots = iter([original, replacement])
     monkeypatch.setattr(py_spy_capture, "inspect_tree", lambda _: next(snapshots))
 
-    class Profiler:
-        returncode = 0
-
-        def __init__(self, *_a, **_k):
-            pass
-
-        def poll(self):
-            return 0
-
-    monkeypatch.setattr(py_spy_capture.subprocess, "Popen", Profiler)
     with pytest.raises(RuntimeError, match="processes changed"):
         py_spy_capture.record(
             Namespace(
                 directory=str(tmp_path),
                 workers=0,
-                binary="py-spy",
+                binary=fake_py_spy(),
                 rate=100,
                 duration=1,
             )
