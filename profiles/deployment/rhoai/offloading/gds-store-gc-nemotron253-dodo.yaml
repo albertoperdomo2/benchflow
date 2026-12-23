@@ -1,7 +1,7 @@
-# GDS benchmark arm, C=1024 store-GC variant (v4): identical to
+# GDS benchmark arm, C=1024 store-GC variant (v5): identical to
 # rhoai-gds-nemotron253-dodo (native GDS arm) in every respect except:
 #
-# 1. image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc4 — the same
+# 1. image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc5 — the same
 #    vllm/vllm-openai:v0.35.0 base with ONE file overlaid,
 #    vllm/v1/kv_offload/fs/manager.py, patched with a disk-bounded LRU
 #    store GC. Upstream v0.35.0 the FS store is unbounded: every offloaded
@@ -71,7 +71,7 @@ spec:
     pvc_name: models-storage
     cache_dir: /models
   runtime:
-    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc4
+    image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc5
     replicas: 1
     tensor_parallelism: 8
     pipeline_parallelism: 1
