@@ -1,6 +1,19 @@
 # GDS benchmark arm, C=1024 store-GC variant (v5): identical to
 # rhoai-gds-nemotron253-dodo (native GDS arm) in every respect except:
 #
+#    --sse-keep-alive-interval=10 (added Dec 23, retry r2): the gc4 AND gc5
+#    runs aborted on a single mid-body stream cut (ClientPayloadError) with
+#    the engine healthy and GC dormant. Root cause chain: the IBM API key
+#    in the lb-timeout-controller secret was DISABLED (~01:00 Dec 23), so
+#    benchflow gateway LBs went back to the 50s default idle timeout; a
+#    stream that has STARTED responding and then stalls (preemption/defer
+#    under KV pressure) presents an idle response socket and is cut at
+#    ~50s, while streams still awaiting their first byte (in-flight
+#    requests) are never cut (gc4: ~100 waiting streams survived 70 min
+#    silent). vLLM's SSE keep-alive pings stalled streams every 10s,
+#    making them immune to any idle timeout. v1-v3 completed because the
+#    controller was alive and patched their LBs to 7200s.
+#
 # 1. image: ghcr.io/rdoddaia/vllm:vllm-0.35.0-fs-store-gc5 — the same
 #    vllm/vllm-openai:v0.35.0 base with ONE file overlaid,
 #    vllm/v1/kv_offload/fs/manager.py, patched with a disk-bounded LRU
@@ -105,6 +118,7 @@ spec:
     privileged: true
     vllm_args:
     - --max-model-len=131072
+    - --sse-keep-alive-interval=10
     - --max-num-seqs=256
     - --gpu-memory-utilization=0.8
     - --kv-cache-dtype=auto
