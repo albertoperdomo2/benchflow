@@ -135,7 +135,9 @@ spec:
         - name: target-kubeconfig
           workspace: target-kubeconfig
     - name: benchmark
-      timeout: 2h
+      # No separate limit: spec.timeouts.tasks carries execution.timeout. An absent
+      # value would fall back to Tekton's 60-minute default.
+      timeout: 0s
       taskRef:
         name: benchmark
       runAfter:
