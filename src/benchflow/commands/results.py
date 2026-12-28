@@ -30,6 +30,7 @@ def bundle_group() -> None:
     "--tool",
     type=click.Choice(tuple(TOOLS)),
     required=True,
+    help="Benchmark tool that wrote the raw output.",
 )
 @click.option(
     "-o",
@@ -41,8 +42,12 @@ def bundle_group() -> None:
 @click.option("--model", help="Model name recorded for this benchmark.")
 @click.option("--version-label", help="Label used when comparing runs.")
 @click.option("--accelerator", help="Accelerator model used for the run.")
-@click.option("--gpu-count", type=click.IntRange(min=0))
-@click.option("--replicas", type=click.IntRange(min=1))
+@click.option(
+    "--gpu-count", type=click.IntRange(min=0), help="Total GPUs serving the model."
+)
+@click.option(
+    "--replicas", type=click.IntRange(min=1), help="Number of model server replicas."
+)
 @click.option(
     "--tp", type=click.IntRange(min=1), help="Tensor parallelism per replica."
 )
@@ -243,6 +248,7 @@ def mlflow_group():
     envvar="MLFLOW_EXPERIMENT_NAME",
     default="Default",
     show_default=True,
+    help="MLflow experiment that receives the run.",
 )
 def mlflow_publish(bundle: Path, tracking_uri: str, experiment: str) -> None:
     """Publish a local bundle and print its MLflow run ID. Rerun to resume."""

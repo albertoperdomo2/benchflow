@@ -6,7 +6,11 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from ..bundle import inspect_bundle, load_bundle, write_manifest
 from ..bundle.manifest import evidence_path, read_publication_receipt
-from ..cluster import CommandError
+from ..cluster import (
+    INTERACTIVE_RETRY_SECONDS,
+    CommandError,
+    transient_retry_limit,
+)
 from ..contracts import BundleManifest, ValidationError
 from ..contracts.bundle import FINALIZED_AT_TAG
 from ..contracts.models import resource_name
@@ -205,7 +209,8 @@ def fetch_execution_results(namespace: str, name: str, destination: Path) -> Pat
         and (not destination.is_dir() or any(destination.iterdir()))
     ):
         raise ValidationError(f"Choose an empty or new output directory: {destination}")
-    run = get_execution(namespace, name)
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        run = get_execution(namespace, name)
     labels = run["metadata"].get("labels", {})
     if not labels.get("benchflow.io/experiment"):
         raise ValidationError(

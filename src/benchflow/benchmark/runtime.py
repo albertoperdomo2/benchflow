@@ -529,7 +529,7 @@ def run_guidellm_cli(
             try:
                 with (native_process or nullcontext)():
                     for line in process.stdout:
-                        emit(line, end="")
+                        emit(line, end="", stderr=True)
                         log_file.write(line)
                         log_file.flush()
                     return_code = process.wait()

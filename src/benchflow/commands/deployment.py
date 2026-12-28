@@ -1,6 +1,7 @@
 """Public platform and deployment operations."""
 
 import json
+import time
 from pathlib import Path
 
 import click
@@ -14,6 +15,13 @@ from ..kube.executors import probe_endpoint
 from ..platforms import platform_for
 from ..platforms.request import request_for_profile, request_for_target
 from .inputs import plan_source_options, single_plan
+
+
+_deployment_ref = click.option(
+    "--deployment-ref",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Saved reference file, instead of a release name.",
+)
 
 
 def _target_options(func):
@@ -118,7 +126,11 @@ def deploy_group():
 @deploy_group.command("render")
 @_serving_options
 @click.option(
-    "-o", "--output", required=True, type=click.Path(path_type=Path, file_okay=False)
+    "-o",
+    "--output",
+    required=True,
+    type=click.Path(path_type=Path, file_okay=False),
+    help="Directory for the rendered manifests.",
 )
 def deploy_render(output, **source):
     """Render reviewable manifests for a model and deployment profile, Experiment or RunPlan."""
@@ -157,15 +169,19 @@ def _release_reference(release, deployment_ref):
 
 @deploy_group.command("wait")
 @click.argument("release", required=False)
-@click.option(
-    "--deployment-ref", type=click.Path(exists=True, dir_okay=False, path_type=Path)
-)
+@_deployment_ref
 @click.option("--bundle", type=click.Path(path_type=Path, file_okay=False), hidden=True)
 @click.option("--run-plan-json", hidden=True)
 @click.option("--namespace", default=None, help="Execution namespace of the owner.")
-@click.option("--timeout", type=click.IntRange(min=1), default=7200)
+@click.option(
+    "--timeout",
+    type=click.IntRange(min=1),
+    default=7200,
+    help="Total seconds for readiness and every endpoint probe.",
+)
 def deploy_wait(release, deployment_ref, bundle, run_plan_json, namespace, timeout):
     """Wait for Kubernetes readiness and probe the serving endpoint."""
+    deadline = time.monotonic() + timeout
     ref = _release_reference(release, deployment_ref)
     if not ref and bundle and (bundle / "deployment-ref.json").is_file():
         ref = bundle / "deployment-ref.json"
@@ -181,7 +197,8 @@ def deploy_wait(release, deployment_ref, bundle, run_plan_json, namespace, timeo
             )
     else:
         raise ValidationError("Provide the deployment release or reference file")
-    endpoint = probe_endpoint(plan, timeout_seconds=timeout, bundle=bundle)
+    remaining = max(1, int(deadline - time.monotonic()))
+    endpoint = probe_endpoint(plan, timeout_seconds=remaining, bundle=bundle)
     if ref:
         lifecycle.confirm_ready(ref, namespace)
     click.echo(endpoint)
@@ -196,9 +213,7 @@ def deploy_list(namespace):
 
 @deploy_group.command("delete")
 @click.argument("release", required=False)
-@click.option(
-    "--deployment-ref", type=click.Path(exists=True, dir_okay=False, path_type=Path)
-)
+@_deployment_ref
 @click.option("--namespace", default=None, help="Execution namespace of the owner.")
 def deploy_delete(release, deployment_ref, namespace):
     """Delete the recorded resources and release the deployment's capacity."""

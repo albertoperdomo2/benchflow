@@ -7,7 +7,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..cluster import CommandError, create_manifest, is_transient_kubernetes_error
+from ..cluster import (
+    INTERACTIVE_RETRY_SECONDS,
+    CommandError,
+    create_manifest,
+    is_transient_kubernetes_error,
+    transient_retry_limit,
+)
 from ..contracts import ResolvedRunPlan, ValidationError
 from ..contracts.endpoint import endpoint_identity
 from ..kube.admission import POD_RELEASE, RELEASE_NAMESPACE
@@ -223,22 +229,17 @@ def render_matrix_execution_manifest(
     )
 
 
-def _execution_summaries_for_backend(namespace: str) -> list[dict[str, Any]]:
-    try:
-        items = _TEKTON.list(
-            namespace, label_selector="app.kubernetes.io/name=benchflow"
-        )
-    except CommandError:
-        return []
-    return [_TEKTON.summarize(item).to_dict() for item in items]
-
-
 def list_benchflow_executions(
     namespace: str,
     *,
     include_completed: bool = True,
 ) -> list[dict[str, Any]]:
-    summaries = _execution_summaries_for_backend(namespace)
+    summaries = [
+        _TEKTON.summarize(item).to_dict()
+        for item in _TEKTON.list(
+            namespace, label_selector="app.kubernetes.io/name=benchflow"
+        )
+    ]
     active_names = {str(item.get("name") or "") for item in summaries}
     pending_entries: list[dict[str, Any]] = []
     for workload in list_reservation_workloads(namespace):
@@ -335,7 +336,9 @@ def follow_execution(
     *,
     poll_interval: int = 5,
 ) -> bool:
-    _ensure_execution_exists(namespace, name)
+    # Fail promptly on a bad name or cluster, then ride out outages while following.
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        _ensure_execution_exists(namespace, name)
     queued_state: tuple[str, str] | None = None
     while True:
         payload = _TEKTON.get(namespace, name)
@@ -374,6 +377,7 @@ def stream_execution_logs(
     step_name: str | None = None,
     all_logs: bool = False,
     all_containers: bool = False,
+    tail: int | None = None,
 ) -> None:
     if _TEKTON.get(namespace, name) is None:
         if _pending_execution_summary(namespace, name) is not None:
@@ -387,6 +391,7 @@ def stream_execution_logs(
         step_name=step_name,
         all_logs=all_logs,
         all_containers=all_containers,
+        tail=tail,
     )
 
 

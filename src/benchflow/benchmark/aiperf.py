@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import requests
 
 from ..benchmarks.readers import AIPERF_READER
-from ..cluster import CommandError, require_command
+from ..cluster import STDERR_FD, CommandError, require_command
 from ..contracts.benchmark import (
     BenchmarkSource,
     EndpointBenchmark,
@@ -133,6 +133,7 @@ def _run_subprocess(
             return_code = subprocess.run(
                 argv,
                 env=env,
+                stdout=STDERR_FD,
                 text=True,
                 check=False,
                 cwd=work_dir,
@@ -143,6 +144,7 @@ def _run_subprocess(
             with subprocess.Popen(
                 argv,
                 env=env,
+                stdout=STDERR_FD,
                 text=True,
                 cwd=work_dir,
                 start_new_session=True,

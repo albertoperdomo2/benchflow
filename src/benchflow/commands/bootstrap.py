@@ -22,6 +22,7 @@ def control_option(func):
         default="benchflow",
         envvar="BENCHFLOW_CONTROL_NAMESPACE",
         show_default=True,
+        help="Namespace of the BenchFlow control plane.",
     )(func)
 
 
@@ -32,6 +33,7 @@ def control_option(func):
     default=DEFAULT_CONTROLLER_IMAGE,
     envvar="BENCHFLOW_IMAGE",
     show_default=True,
+    help="BenchFlow image for the capacity controller.",
 )
 @click.pass_context
 def bootstrap_command(ctx, control_namespace, image):
@@ -70,9 +72,16 @@ def target_options(func):
     func = click.option(
         "--grafana-url", help="Dashboard base URL for this target's metrics."
     )(func)
-    func = click.option("--name", default="local", show_default=True)(func)
     func = click.option(
-        "--kubeconfig", type=click.Path(exists=True, dir_okay=False, path_type=Path)
+        "--name",
+        default="local",
+        show_default=True,
+        help="Name that Experiments select with --cluster.",
+    )(func)
+    func = click.option(
+        "--kubeconfig",
+        type=click.Path(exists=True, dir_okay=False, path_type=Path),
+        help="Credentials for a remote target. Omit for the control plane's own cluster.",
     )(func)
     func = click.option(
         "--coordination-namespace",
@@ -128,30 +137,66 @@ def target_command(
     "--deployment-namespace",
     help="Target namespace for model servers, Jobs and persistent claims.",
 )
-@click.option("--models-pvc", default="models-storage")
-@click.option("--results-pvc", default="benchmark-results")
+@click.option(
+    "--models-pvc",
+    default="models-storage",
+    help="Models claim in the workload namespace.",
+)
+@click.option(
+    "--results-pvc",
+    default="benchmark-results",
+    help="Claim that retains run bundles in the execution namespace.",
+)
 @click.option(
     "--target-results-pvc", help="Claim used by target Jobs. Defaults to --results-pvc."
 )
-@click.option("--models-storage-class")
-@click.option("--models-size", "models_storage_size")
+@click.option("--models-storage-class", help="Storage class for a new models claim.")
+@click.option(
+    "--models-size", "models_storage_size", help="Size of a new models claim."
+)
 @click.option(
     "--models-access-mode",
     "models_storage_access_mode",
     type=click.Choice(["ReadWriteOnce", "ReadWriteMany", "ReadWriteOncePod"]),
+    help="Access mode of a new models claim.",
 )
-@click.option("--results-storage-class")
-@click.option("--results-size", "results_storage_size")
+@click.option("--results-storage-class", help="Storage class for new results claims.")
+@click.option(
+    "--results-size",
+    "results_storage_size",
+    help="Size of new results claims. Finished runs stay there until you delete them.",
+)
 @click.option(
     "--results-access-mode",
     "results_storage_access_mode",
     type=click.Choice(["ReadWriteOnce", "ReadWriteMany", "ReadWriteOncePod"]),
+    help="Access mode of new results claims.",
 )
-@click.option("--runner", default="benchflow-runner")
-@click.option("--target-service-account", default="benchflow-runner")
-@click.option("--hf-secret", default="huggingface-token")
-@click.option("--mlflow-secret", default="mlflow-ui-auth")
-@click.option("--mlflow-s3-secret", default="mlflow-s3-secret")
+@click.option(
+    "--runner",
+    default="benchflow-runner",
+    help="ServiceAccount for PipelineRuns in the execution namespace.",
+)
+@click.option(
+    "--target-service-account",
+    default="benchflow-runner",
+    help="ServiceAccount for Jobs in the workload namespace.",
+)
+@click.option(
+    "--hf-secret",
+    default="huggingface-token",
+    help="Secret with the Hugging Face token.",
+)
+@click.option(
+    "--mlflow-secret",
+    default="mlflow-ui-auth",
+    help="Secret with the MLflow tracking URI and credentials.",
+)
+@click.option(
+    "--mlflow-s3-secret",
+    default="mlflow-s3-secret",
+    help="Secret with the MLflow artifact store credentials.",
+)
 @click.pass_context
 def namespace_command(
     ctx,

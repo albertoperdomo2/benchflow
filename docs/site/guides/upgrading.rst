@@ -91,6 +91,20 @@ Use the registered name for operations that reserve capacity. Direct target
 credentials also support inspecting status and recovering an existing release.
 The :doc:`cluster` guide shows how to add local submission to a managed target.
 
+Command-line scripts
+--------------------
+
+On ``experiment validate``, ``resolve``, ``render`` and ``run``, the workload
+namespace option is now ``--workload-namespace``. The previous spelling,
+``--namespace``, selects the execution namespace everywhere else and is
+rejected on these four commands. Experiment YAML is unchanged.
+
+Progress messages now go to stderr. A script that searched stdout for them
+needs ``2>&1``. ``experiment list`` exits with an error when it cannot read
+PipelineRuns, and ``experiment logs`` does so when the log client fails.
+
+``deploy wait --timeout`` covers readiness and the endpoint probes together.
+
 Results from earlier runs
 -------------------------
 

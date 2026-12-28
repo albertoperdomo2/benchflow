@@ -7,6 +7,13 @@ from .inputs import profile_option
 from .shared import dump, format_profile_list
 
 
+_kind = click.option(
+    "--kind",
+    type=click.Choice(tuple(KINDS.values())),
+    help="Limit to one profile kind.",
+)
+
+
 @click.group("profiles")
 def profiles_group():
     """Inspect the effective profiles from installed, checkout and user catalogs."""
@@ -14,9 +21,13 @@ def profiles_group():
 
 @profiles_group.command("list")
 @profile_option
-@click.option("--kind", type=click.Choice(tuple(KINDS.values())))
+@_kind
 @click.option(
-    "--format", "fmt", type=click.Choice(("table", "json", "yaml")), default="table"
+    "--format",
+    "fmt",
+    type=click.Choice(("table", "json", "yaml")),
+    default="table",
+    help="Output format.",
 )
 def profiles_list(profiles_dir, kind, fmt):
     """List named profiles and their source paths."""
@@ -27,8 +38,14 @@ def profiles_list(profiles_dir, kind, fmt):
 @profiles_group.command("show")
 @click.argument("name")
 @profile_option
-@click.option("--kind", type=click.Choice(tuple(KINDS.values())))
-@click.option("--format", "fmt", type=click.Choice(("json", "yaml")), default="yaml")
+@_kind
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(("json", "yaml")),
+    default="yaml",
+    help="Output format.",
+)
 def profiles_show(name, profiles_dir, kind, fmt):
     """Print a profile with all inherited values resolved."""
     click.echo(dump(named_document(name, kind, profiles_dir).data, fmt))

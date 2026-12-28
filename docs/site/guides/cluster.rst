@@ -77,6 +77,17 @@ with accelerators and monitoring, ``bflow cluster register`` installs the
 registration and queue. Keep kubeconfig files out of source control and run
 bundles.
 
+Manage results storage
+----------------------
+
+Each execution keeps its bundle in a directory named after its PipelineRun on
+the execution namespace's results claim. BenchFlow does not remove it, even
+after publication, so that ``bflow experiment results`` can recover the
+evidence. Size the claim with ``--results-size`` for the runs you expect to
+keep, and monitor its usage. To free space, delete the directories of finished
+runs you have published or downloaded. Leave ``.benchflow-replay/`` in place
+while sealed runs are queued or active, since they read their inputs from it.
+
 Run locally on a managed target
 -------------------------------
 

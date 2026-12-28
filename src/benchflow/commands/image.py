@@ -28,5 +28,5 @@ def image_group() -> None:
 def image_build(config: Path, dry_run: bool) -> None:
     result = build_image(config, dry_run=dry_run)
     if result:
-        success(f"Published {result['image']}")
         success(f"Image record: {config.resolve().with_suffix('.image.json')}")
+        click.echo(result["image"])

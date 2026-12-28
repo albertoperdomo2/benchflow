@@ -111,7 +111,7 @@ class BootstrapContext:
             )
             if result.returncode == 0:
                 if echo_output and result.stdout:
-                    emit(result.stdout, end="")
+                    emit(result.stdout, end="", stderr=True)
                 return result
 
             output = (result.stderr or result.stdout or "").strip()

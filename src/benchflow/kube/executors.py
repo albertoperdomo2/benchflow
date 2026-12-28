@@ -7,6 +7,7 @@ import fcntl
 import os
 import re
 import shutil
+import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -463,6 +464,7 @@ def probe_endpoint(
         )
 
         def local(scoped):
+            deadline = time.monotonic() + timeout_seconds
             wait_for_endpoint(
                 target_url=url,
                 endpoint_path=scoped.deployment.target.path,
@@ -473,7 +475,7 @@ def probe_endpoint(
                 wait_for_completions(
                     target_url=url,
                     model_name=scoped.model.resolved_name(),
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=max(1, int(deadline - time.monotonic())),
                     retry_interval_seconds=retry_interval,
                 )
 
@@ -489,7 +491,7 @@ def probe_endpoint(
                 "--retry-interval",
                 str(retry_interval),
             ],
-            timeout_seconds=timeout_seconds * 2 + 60,
+            timeout_seconds=timeout_seconds + 60,
         )
         executor.run_step(scoped, command=command, local=local, bundle=bundle)
     return url

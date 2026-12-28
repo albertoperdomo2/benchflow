@@ -4,6 +4,11 @@ CLI reference
 These commands, options and defaults are generated from the installed
 ``bflow`` command tree. Run any command with ``--help`` for its local version.
 
+.. rubric:: Output
+
+A command's result goes to stdout. Progress, warnings, errors and the output
+of underlying tools go to stderr, so a script can read stdout directly.
+
 .. rubric:: Environment defaults
 
 ``BENCHFLOW_PROFILES_DIR``
@@ -15,9 +20,9 @@ These commands, options and defaults are generated from the installed
    and for independent deploy, platform and target model commands. It also
    scopes execution and release lookups by name. With direct pod or Prometheus
    collection it can supply the workload namespace. An explicit namespace wins.
-   On ``experiment validate|resolve|render|run``, ``--namespace`` retains its
-   separate meaning of workload namespace (``spec.namespace``). Use
+   On ``experiment validate|resolve|render|run``, use
    ``--set execution.namespace=NAME`` to select the execution namespace once.
+   ``--workload-namespace`` selects where the model runs (``spec.namespace``).
 
 ``BENCHFLOW_CLUSTER``
    Registered target name for new Experiments and standalone commands that

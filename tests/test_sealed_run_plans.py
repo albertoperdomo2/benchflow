@@ -109,7 +109,7 @@ def test_sealed_plan_outlives_catalog_and_registry(
     assert rendered["spec"]["pipelineSpec"] == plan.replay.pipelines["benchflow-e2e"]
     assert all("taskRef" not in t for t in rendered["spec"]["pipelineSpec"]["tasks"])
     assert resolve_inputs(run_plan_json=json.dumps(original))[0].to_dict() == original
-    for selector in ("--namespace", "--cluster"):
+    for selector in ("--workload-namespace", "--cluster"):
         with pytest.raises(ValidationError, match="immutable"):
             command("experiment", "render", str(saved), selector, "another")
     with pytest.raises(ValidationError, match="runner image"):

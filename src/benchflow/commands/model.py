@@ -68,7 +68,11 @@ def model_group():
     type=click.Path(path_type=Path, file_okay=False),
     help="Track a target download for cancellation and recovery.",
 )
-@click.option("--skip-if-exists/--no-skip-if-exists", default=True)
+@click.option(
+    "--skip-if-exists/--no-skip-if-exists",
+    default=True,
+    help="Reuse weights already present at the destination.",
+)
 def download_command(
     source,
     run_plan_json,

@@ -6,11 +6,12 @@ Start with BenchFlow's own surface and then use cluster-native evidence:
 
 ```bash
 bflow experiment list --namespace benchflow
-bflow experiment logs <execution-name> --namespace benchflow --all
+bflow experiment logs <execution-name> --namespace benchflow
+bflow experiment logs <execution-name> --namespace benchflow --step <step> --tail 200
 ```
 
-Use the relevant command's `--help`; select a single failed step when full logs
-are noisy. Correlate the management-cluster PipelineRun and TaskRuns with the
+Use the relevant command's `--help`. Without `--tail`, logs follow until the
+step finishes. Correlate the management-cluster PipelineRun and TaskRuns with the
 target-cluster Jobs, serving resources, Pods, events, scheduling state, and
 endpoint readiness. Separate the primary failure from downstream collection,
 upload, or cleanup failures.

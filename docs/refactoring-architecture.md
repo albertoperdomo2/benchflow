@@ -423,7 +423,7 @@ A test checks every pipeline parameter binding against the task's declared param
 
 - **Qualify each operation on its minimum inputs.** Invoke the public command from a fresh directory with only the files, executables, network access and credentials its work requires. Assert the observable result. For a pipeline stage, exercise its serialized inputs through the same operation and verify the corresponding result or failure. For example, an endpoint check should return advertised IDs with only HTTP access, while publication should round-trip a supplied bundle through the chosen tracking store. [Contributor acceptance rule](site/guides/extending.rst)
 - **`run-plan` merges into `experiment`.** Commands detect the input by its `kind`. A matrix RunPlan file (a JSON array) is accepted wherever a matrix Experiment is.
-- **Direct CLI experiments keep their selection flags,** so every experiment has a CLI equivalent: `--model`, `--deployment-profile`, `--benchmark-profile`, `--metrics-profile`, `--name`, `--namespace`, `--cluster`, `--priority`, `--timeout`.
+- **Direct CLI experiments keep their selection flags,** so every experiment has a CLI equivalent: `--model`, `--deployment-profile`, `--benchmark-profile`, `--metrics-profile`, `--name`, `--workload-namespace`, `--cluster`, `--priority`, `--timeout`.
 - **Overrides use `--set`** (see [12.1](#121-overrides-and---set)).
 - **Common options are defined once.** Click commands call typed functions directly, without the `argparse.Namespace` adapter.
 - **`--format json` output is stable,** because scripts already depend on `experiment list --format json`.

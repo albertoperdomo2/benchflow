@@ -48,6 +48,12 @@ class CommandError(RuntimeError):
 _command_deadline: ContextVar[float | None] = ContextVar(
     "command_deadline", default=None
 )
+_transient_retry_limit: ContextVar[float | None] = ContextVar(
+    "transient_retry_limit", default=None
+)
+# A person or script at a terminal needs an answer, not a ten-minute outage budget.
+INTERACTIVE_RETRY_SECONDS = 15
+STDERR_FD = 2
 
 
 @contextmanager
@@ -73,6 +79,16 @@ def remaining_command_time(default: float | None = None) -> float | None:
     return remaining if default is None else min(remaining, default)
 
 
+@contextmanager
+def transient_retry_limit(seconds: float):
+    """Report an unreachable API server promptly instead of riding out an outage."""
+    token = _transient_retry_limit.set(seconds)
+    try:
+        yield
+    finally:
+        _transient_retry_limit.reset(token)
+
+
 def is_transient_kubernetes_error(error: BaseException | str) -> bool:
     message = str(error).strip().lower()
     return any(marker in message for marker in _TRANSIENT_KUBERNETES_ERROR_MARKERS)
@@ -86,6 +102,9 @@ def retry_transient_kubernetes_operation(
     max_delay_seconds: float = 30,
 ) -> Any:
     """Retry a read-like Kubernetes operation across transient API failures."""
+    limit = _transient_retry_limit.get()
+    if limit is not None:
+        timeout_seconds = min(timeout_seconds, limit)
     deadline = time.monotonic() + remaining_command_time(max(0.0, timeout_seconds))
     attempt = 0
     while True:
@@ -169,7 +188,8 @@ def run_command(
             env=env,
             input=input_text,
             text=True,
-            capture_output=capture_output,
+            # Tool chatter such as "configmap/x created" is progress, not a result.
+            **({"capture_output": True} if capture_output else {"stdout": STDERR_FD}),
             check=check,
             timeout=remaining_command_time(),
         )

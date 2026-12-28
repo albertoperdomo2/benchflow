@@ -3,7 +3,7 @@ from __future__ import annotations
 import click
 
 from ..toolbox.skill import install_benchflow_skill
-from ..ui import detail, success
+from ..ui import success
 
 
 @click.group(
@@ -33,4 +33,4 @@ def skill_install(force: bool) -> None:
     else:
         success("BenchFlow agent skill is already current")
     for result in results:
-        detail(f"{result.agent}: {result.path} ({result.status})")
+        click.echo(f"{result.agent}: {result.path} ({result.status})")

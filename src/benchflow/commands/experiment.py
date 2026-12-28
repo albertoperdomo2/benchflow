@@ -4,7 +4,12 @@ from pathlib import Path
 import os
 import click
 
-from ..cluster import CommandError, get_current_namespace
+from ..cluster import (
+    INTERACTIVE_RETRY_SECONDS,
+    CommandError,
+    get_current_namespace,
+    transient_retry_limit,
+)
 from ..config.inputs import resolve_inputs
 from ..orchestration import (
     cancel_execution,
@@ -22,6 +27,28 @@ from ..orchestration.results import fetch_execution_results
 from ..ui import detail
 from .inputs import experiment_options
 from .shared import dump, dump_yaml, format_experiment_list
+
+_execution_namespace = click.option(
+    "--namespace",
+    help="Execution namespace. Defaults to BENCHFLOW_NAMESPACE, then the current context.",
+)
+_follow = click.option(
+    "--follow",
+    is_flag=True,
+    help="Wait for completion. Exits 1 when the execution fails.",
+)
+_manifest_output = click.option(
+    "--output",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Also write the submitted PipelineRun to this YAML file.",
+)
+_plan_format = click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["yaml", "json"]),
+    default="yaml",
+    help="Output format.",
+)
 
 LIST_STATUS_CHOICES = (
     "all",
@@ -108,7 +135,7 @@ def experiment_group():
 @experiment_group.command("validate")
 @experiment_options
 def experiment_validate(**selection):
-    """Validate all inputs and expand the experiment locally."""
+    """Check all inputs and expand the matrix offline, without resolving images."""
     resolve_inputs(**selection)
     click.echo("valid")
 
@@ -118,9 +145,13 @@ def experiment_validate(**selection):
 @click.option(
     "--benchflow-image", help="Runner image to lock when resolving a new Experiment."
 )
-@click.option("--format", "fmt", type=click.Choice(["yaml", "json"]), default="yaml")
+@_plan_format
 def experiment_resolve(fmt, benchflow_image, **selection):
-    """Print an immutable RunPlan or an array of matrix plans."""
+    """Print an immutable RunPlan or an array of matrix plans.
+
+    Sealing a new Experiment needs skopeo and access to its image registries and
+    Hugging Face repositories.
+    """
     plans = [
         plan.to_dict()
         for plan in resolve_inputs(
@@ -133,7 +164,11 @@ def experiment_resolve(fmt, benchflow_image, **selection):
 @experiment_group.command("pack")
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option(
-    "--output", "-o", required=True, type=click.Path(file_okay=False, path_type=Path)
+    "--output",
+    "-o",
+    required=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Directory for the offline pack.",
 )
 def experiment_pack(source, output):
     """Export a saved RunPlan and its verified images, sources and workload bytes."""
@@ -153,9 +188,12 @@ def _manifest(plans, image):
 @experiment_group.command("render")
 @experiment_options
 @click.option("--benchflow-image", help="Runner image to lock for a new Experiment.")
-@click.option("--format", "fmt", type=click.Choice(["yaml", "json"]), default="yaml")
+@_plan_format
 def experiment_render(benchflow_image, fmt, **selection):
-    """Print the Tekton PipelineRun without submitting it."""
+    """Print the Tekton PipelineRun without submitting it.
+
+    A saved RunPlan renders offline. A new Experiment is sealed first, as in resolve.
+    """
     plans = resolve_inputs(seal=True, benchflow_image=benchflow_image, **selection)
     click.echo(dump(_manifest(plans, benchflow_image), fmt))
 
@@ -171,8 +209,8 @@ def _submit(manifest, namespace, follow, output):
 @experiment_group.command("run")
 @experiment_options
 @click.option("--benchflow-image", help="Runner image to lock for a new Experiment.")
-@click.option("--follow", is_flag=True)
-@click.option("--output", type=click.Path(dir_okay=False, path_type=Path))
+@_follow
+@_manifest_output
 def experiment_run(benchflow_image, follow, output, **selection):
     """Submit one execution or a matrix supervisor."""
     from ..replay.inputs import require_portable_submission
@@ -197,12 +235,15 @@ def experiment_run(benchflow_image, follow, output, **selection):
 
 @experiment_group.command("rerun")
 @click.argument("identifier")
-@click.option("--namespace")
+@_execution_namespace
 @click.option(
-    "--status", type=click.Choice(["failed", "succeeded", "all"]), default="failed"
+    "--status",
+    type=click.Choice(["failed", "succeeded", "all"]),
+    default="failed",
+    help="Rerun only the run or matrix children with this outcome.",
 )
-@click.option("--follow", is_flag=True)
-@click.option("--output", type=click.Path(dir_okay=False, path_type=Path))
+@_follow
+@_manifest_output
 @click.option(
     "--benchflow-image",
     help="Select the runner for an execution whose historical plan has no image lock.",
@@ -211,9 +252,10 @@ def experiment_rerun(identifier, namespace, status, follow, output, benchflow_im
     """Submit a new execution from the recorded plans of a completed run."""
     if not namespace and not Path(identifier).is_file():
         namespace = get_current_namespace()
-    manifest = render_rerun(
-        namespace or "", identifier, status, benchflow_image=benchflow_image
-    )
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        manifest = render_rerun(
+            namespace or "", identifier, status, benchflow_image=benchflow_image
+        )
     return _submit(
         manifest,
         manifest["metadata"].get("namespace") or namespace,
@@ -224,9 +266,13 @@ def experiment_rerun(identifier, namespace, status, follow, output, benchflow_im
 
 @experiment_group.command("results")
 @click.argument("identifier")
-@click.option("--namespace")
+@_execution_namespace
 @click.option(
-    "--output", "-o", required=True, type=click.Path(file_okay=False, path_type=Path)
+    "--output",
+    "-o",
+    required=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="A new or empty directory for the retrieved bundle or matrix.",
 )
 def experiment_results(identifier, namespace, output):
     """Download locally the evidence retained on an execution's results claim."""
@@ -238,16 +284,26 @@ def experiment_results(identifier, namespace, output):
 
 
 @experiment_group.command("list")
-@click.option("--namespace")
-@click.option("--status", type=click.Choice(LIST_STATUS_CHOICES), default="all")
+@_execution_namespace
 @click.option(
-    "--format", "fmt", type=click.Choice(["table", "yaml", "json"]), default="table"
+    "--status",
+    type=click.Choice(LIST_STATUS_CHOICES),
+    default="all",
+    help="Show only executions in this state.",
+)
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["table", "yaml", "json"]),
+    default="table",
+    help="Output format.",
 )
 def experiment_list(namespace, status, fmt):
     """List BenchFlow jobs and their admission and execution status."""
-    all_entries = list_benchflow_executions(
-        namespace or get_current_namespace(), include_completed=True
-    )
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        all_entries = list_benchflow_executions(
+            namespace or get_current_namespace(), include_completed=True
+        )
     entries = [entry for entry in all_entries if _list_status_matches(entry, status)]
     if fmt in {"yaml", "json"}:
         click.echo(dump(entries, fmt))
@@ -263,22 +319,28 @@ def experiment_list(namespace, status, fmt):
 
 @experiment_group.command("cancel")
 @click.argument("identifier")
-@click.option("--namespace")
-@click.option("--all", "all_matches", is_flag=True)
+@_execution_namespace
+@click.option(
+    "--all",
+    "all_matches",
+    is_flag=True,
+    help="Cancel every active execution of the named experiment.",
+)
 def experiment_cancel(identifier, namespace, all_matches):
     """Request cancellation and allow finalization to finish."""
     namespace = namespace or get_current_namespace()
-    for target in _resolve_cancel_targets(
-        namespace, identifier, cancel_all=all_matches
-    ):
-        name = str(target["name"])
-        cancel_execution(namespace, name)
-        click.echo(name)
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        for target in _resolve_cancel_targets(
+            namespace, identifier, cancel_all=all_matches
+        ):
+            name = str(target["name"])
+            cancel_execution(namespace, name)
+            click.echo(name)
 
 
 @experiment_group.command("watch")
 @click.argument("identifier")
-@click.option("--namespace")
+@_execution_namespace
 def experiment_watch(identifier, namespace):
     """Follow an execution to completion."""
     return (
@@ -288,26 +350,39 @@ def experiment_watch(identifier, namespace):
 
 @experiment_group.command("logs")
 @click.argument("identifier")
-@click.option("--namespace")
-@click.option("--step", "step_name")
-@click.option("--all", "all_logs", is_flag=True)
-@click.option("--all-containers", is_flag=True)
-def experiment_logs(identifier, namespace, step_name, all_logs, all_containers):
+@_execution_namespace
+@click.option("--step", "step_name", help="Show the logs of this pipeline task.")
+@click.option("--all", "all_logs", is_flag=True, help="Show the logs of every task.")
+@click.option(
+    "--all-containers",
+    is_flag=True,
+    help="With --step, include sidecar and init containers.",
+)
+@click.option(
+    "--tail",
+    type=click.IntRange(min=1),
+    help="Print the last N lines per container and exit instead of following.",
+)
+def experiment_logs(identifier, namespace, step_name, all_logs, all_containers, tail):
     """List task names or stream logs for the selected tasks."""
-    namespace = namespace or get_current_namespace()
     if all_logs and step_name:
         raise click.UsageError("Choose --step or --all.")
-    if all_logs or step_name:
-        stream_execution_logs(
-            namespace,
-            identifier,
-            step_name=step_name,
-            all_logs=all_logs,
-            all_containers=all_containers,
-        )
-    else:
+    if tail is not None and not (all_logs or step_name):
+        raise click.UsageError("Use --tail with --step or --all.")
+    namespace = namespace or get_current_namespace()
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        if all_logs or step_name:
+            stream_execution_logs(
+                namespace,
+                identifier,
+                step_name=step_name,
+                all_logs=all_logs,
+                all_containers=all_containers,
+                tail=tail,
+            )
+            return
         steps = list_execution_steps(namespace, identifier)
-        if not steps:
-            detail("No selectable pipeline tasks were found yet")
-        for task in steps:
-            click.echo(task)
+    if not steps:
+        detail("No selectable pipeline tasks were found yet")
+    for task in steps:
+        click.echo(task)

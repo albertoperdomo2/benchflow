@@ -51,16 +51,26 @@ def experiment_options(func):
             callback=_axis,
             help="Repeat to create a matrix axis.",
         )(func)
-    for flag in ("name", "timeout"):
-        func = click.option(f"--{flag}")(func)
-    func = click.option("--namespace", help="Workload namespace (spec.namespace).")(
-        func
-    )
+    func = click.option("--name", help="Experiment name (metadata.name).")(func)
+    func = click.option(
+        "--timeout",
+        help="PipelineRun budget including finalization (spec.execution.timeout), for example 8h.",
+    )(func)
+    func = click.option(
+        "--workload-namespace",
+        "namespace",
+        help="Namespace for model servers and target Jobs (spec.namespace). "
+        "Select the execution namespace with --set execution.namespace=NAME.",
+    )(func)
     func = click.option(
         "--cluster",
         help="Registered target. Defaults to BENCHFLOW_CLUSTER when absent from the Experiment.",
     )(func)
-    func = click.option("--priority", type=click.IntRange(min=0))(func)
+    func = click.option(
+        "--priority",
+        type=click.IntRange(min=0),
+        help="Kueue admission priority (spec.execution.priority).",
+    )(func)
     func = click.option(
         "--set",
         "changes",
@@ -112,7 +122,10 @@ def step_plan(
 
 def step_input(func):
     func = click.option(
-        "--bundle", required=True, type=click.Path(file_okay=False, path_type=Path)
+        "--bundle",
+        required=True,
+        type=click.Path(file_okay=False, path_type=Path),
+        help="Run bundle that receives this step's evidence.",
     )(func)
     func = click.option(
         "--deployment-ref", help="Saved deployment reference path or release name."

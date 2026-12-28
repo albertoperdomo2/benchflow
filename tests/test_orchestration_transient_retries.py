@@ -26,7 +26,7 @@ def _result(
 
 
 @patch("benchflow.cluster.time.sleep")
-@patch("benchflow.orchestration.tekton.require_command")
+@patch("benchflow.orchestration.tekton.require_any_command", return_value="oc")
 @patch("benchflow.orchestration.tekton.run_command")
 def test_pipelinerun_read_retries_transient_api_failure(
     run_command, _require_command, sleep
@@ -49,7 +49,7 @@ def test_pipelinerun_read_retries_transient_api_failure(
 
 
 @patch("benchflow.cluster.time.sleep")
-@patch("benchflow.orchestration.tekton.require_command")
+@patch("benchflow.orchestration.tekton.require_any_command", return_value="oc")
 @patch("benchflow.orchestration.tekton.run_command")
 def test_pipelinerun_read_retries_openshift_connection_refusal(
     run_command, _require_command, sleep
@@ -71,7 +71,7 @@ def test_pipelinerun_read_retries_openshift_connection_refusal(
     sleep.assert_called_once_with(1)
 
 
-@patch("benchflow.orchestration.tekton.require_command")
+@patch("benchflow.orchestration.tekton.require_any_command", return_value="oc")
 @patch("benchflow.orchestration.tekton.run_command")
 def test_pipelinerun_read_does_not_hide_non_transient_failure(
     run_command, _require_command

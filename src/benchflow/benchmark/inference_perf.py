@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
@@ -106,7 +107,7 @@ def _run_command(command: list[str], *, env: dict[str, str], log_path: Path) -> 
             assert process.stdout is not None
             for line in process.stdout:
                 log_file.write(line)
-                print(line, end="")
+                print(line, end="", file=sys.stderr)
             exit_code = process.wait()
     except OSError as exc:
         raise CommandError(f"failed to execute {' '.join(command)}: {exc}") from exc
