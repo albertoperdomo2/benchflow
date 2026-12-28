@@ -26,7 +26,7 @@ from ..orchestration import (
 from ..orchestration.rerun import render_rerun
 from ..orchestration.results import fetch_execution_results
 from ..plan_summary import summarize_plans
-from ..ui import detail
+from ..ui import detail, warning
 from .inputs import experiment_options
 from .shared import (
     dump,
@@ -172,7 +172,7 @@ def experiment_validate(fmt, **selection):
     """Check all inputs offline and summarize the runs they expand to.
 
     The summary lists shared settings once and only the differences for each run
-    of a matrix. Images are not resolved.
+    of a matrix, and warns about runs that are identical. Images are not resolved.
     """
     summary = {"valid": True, **summarize_plans(resolve_inputs(**selection))}
     if fmt == "json":
@@ -186,6 +186,8 @@ def experiment_validate(fmt, **selection):
     )
     if "matrix" in summary:
         click.echo(f"\n{format_table(summary['matrix'])}")
+    for message in summary.get("warnings", []):
+        warning(message)
 
 
 @experiment_group.command("resolve")

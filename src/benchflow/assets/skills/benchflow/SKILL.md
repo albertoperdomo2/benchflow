@@ -47,6 +47,8 @@ bflow experiment results EXECUTION --namespace NAMESPACE -o ./results --format j
 1. `validate` is offline. Check the number of runs, `gpus`, `load`, `vllm_args` and
    `timeout`, which applies to each run. Check that the load can show the effect
    under study: one request at a time cannot tell two replicas from one.
+   `warnings` names identical runs. Fix them, or confirm with the user that the
+   repetition is intended.
 2. `run` needs `skopeo` on this machine. It returns the execution `name` and
    `namespace`. Keep both.
 3. `watch` exits 0 on success, 1 on failure and 124 while it still runs. Repeat

@@ -270,6 +270,40 @@ def test_validate_lists_only_what_varies_between_runs(capsys):
     assert sequential["shared"]["matrix_order"] == "one at a time"
 
 
+PINNED = EXPERIMENTS / "smoke/qwen3-06b-llm-d-smoke.yaml"
+UNPINNED = (
+    "--name=a-release-name-long-enough-to-be-shortened-in-service-names",
+    "--model=Qwen/Qwen3-0.6B",
+    "--deployment-profile=llm-d-optimized-baseline-gateway",
+    "--benchmark-profile=guidellm-smoke",
+    "--metrics-profile=default",
+)
+
+
+@pytest.mark.parametrize(
+    "args, identical",
+    [
+        # model_overrides pins this field, so the list in overrides has no effect.
+        ((PINNED, "--set=overrides.scale.tensor_parallelism=[1, 2]"), "1, 2"),
+        ((*UNPINNED, "--set=overrides.scale.replicas=[1, 2, 1, 2]"), "1, 3; 2, 4"),
+        ((*UNPINNED, "--set=overrides.scale.replicas=[1, 2]"), ""),
+        ((PINNED,), ""),
+    ],
+)
+def test_validate_warns_about_identical_runs(args, identical, capsys):
+    summary = _validate(capsys, *args)
+    if not identical:
+        assert "warnings" not in summary
+        return
+    (message,) = summary["warnings"]
+    assert f"Identical runs: {identical}. " in message
+    assert "model_overrides" in message
+    assert main(["experiment", "validate", *map(str, args)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.startswith("valid\n") and "Identical" not in captured.out
+    assert "Identical runs" in " ".join(captured.err.split())
+
+
 def test_validate_describes_a_single_run_without_a_matrix(capsys):
     path = EXPERIMENTS / "smoke/llm-d-inference-sim-smoke.yaml"
     summary = _validate(capsys, path)

@@ -36,7 +36,9 @@ naming it, for example ``bflow experiment create smoke.yaml --name longer --time
 2h -o longer.yaml``.
 
 ``validate`` prints the settings that every run shares and, for a matrix, one
-row per run with only what differs. Check the GPU count and the offered load
+row per run with only what differs. It warns when runs are identical, which
+happens when a list repeats a value or when ``model_overrides`` sets the same
+field as a list in ``overrides`` and takes precedence. Check the GPU count and the offered load
 there, then the namespace and runtime image in the rendered manifest.
 Once the target and namespace are onboarded, submit the experiment from a
 shell with access to the execution cluster. Submitting the Experiment reads

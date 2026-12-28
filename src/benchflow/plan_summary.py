@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .benchmark import runtime
 from .contracts import ResolvedRunPlan
 from .gpu_resources import deployment_gpus
-from .matrix import runs_in_parallel
+from .matrix import MATRIX_CHILD_INDEX_LABEL, runs_in_parallel
 
 _AIPERF_LOAD = (
     "scenario",
@@ -82,6 +83,34 @@ def _fields(plan: ResolvedRunPlan) -> dict[str, Any]:
     return record
 
 
+def _behavior(plan: ResolvedRunPlan) -> str:
+    """Serialize a plan without the names that only tell matrix runs apart."""
+    data = plan.to_dict()
+    data.pop("replay", None)
+    data["metadata"].get("labels", {}).pop(MATRIX_CHILD_INDEX_LABEL, None)
+    if plan.stages.deploy:
+        # Derived from the release name, and shortened when that name is long.
+        for field in ("base_url", "resource_name"):
+            data["deployment"]["target"].pop(field, None)
+    text = json.dumps(data, sort_keys=True)
+    release = plan.deployment.release_name
+    return text.replace(release, "RELEASE") if release else text
+
+
+def _warnings(plans: list[ResolvedRunPlan]) -> list[str]:
+    groups: dict[str, list[str]] = {}
+    for index, plan in enumerate(plans, 1):
+        groups.setdefault(_behavior(plan), []).append(str(index))
+    if len(groups) == len(plans):
+        return []
+    repeated = "; ".join(", ".join(runs) for runs in groups.values() if len(runs) > 1)
+    return [
+        f"Only {len(groups)} of {len(plans)} runs are different. Identical runs: "
+        f"{repeated}. If this is not a deliberate repetition, look for an overrides "
+        "list whose field model_overrides also sets."
+    ]
+
+
 def summarize_plans(plans: list[ResolvedRunPlan]) -> dict[str, Any]:
     """Return common settings once and list only the differences for each run."""
     records = [_fields(plan) for plan in plans]
@@ -110,4 +139,6 @@ def summarize_plans(plans: list[ResolvedRunPlan]) -> dict[str, Any]:
             }
             for index, record in enumerate(records, 1)
         ]
+        if warnings := _warnings(plans):
+            summary["warnings"] = warnings
     return summary
