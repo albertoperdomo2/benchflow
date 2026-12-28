@@ -241,7 +241,8 @@ def _manifest(plans, image):
 def experiment_render(benchflow_image, fmt, **selection):
     """Print the Tekton PipelineRun without submitting it.
 
-    A saved RunPlan renders offline. A new Experiment is sealed first, as in resolve.
+    A saved RunPlan renders offline. A new Experiment is sealed first, which
+    needs skopeo, as in resolve.
     """
     plans = resolve_inputs(seal=True, benchflow_image=benchflow_image, **selection)
     click.echo(dump(_manifest(plans, benchflow_image), fmt))
@@ -275,7 +276,10 @@ def _execution_failed(namespace, name, status=None):
 @_manifest_output
 @text_format
 def experiment_run(benchflow_image, follow, output, fmt, **selection):
-    """Submit one execution or a matrix supervisor."""
+    """Submit one execution or a matrix supervisor.
+
+    A new Experiment is sealed first, which needs skopeo, as in resolve.
+    """
     from ..replay.inputs import require_portable_submission
 
     plans = resolve_inputs(
@@ -319,7 +323,10 @@ def experiment_run(benchflow_image, follow, output, fmt, **selection):
 def experiment_rerun(
     identifier, namespace, status, follow, output, benchflow_image, fmt
 ):
-    """Submit a new execution from the recorded plans of a completed run."""
+    """Submit a new execution from the recorded plans of a completed run.
+
+    The settings cannot change. To change one, submit a new Experiment.
+    """
     if not namespace and not Path(identifier).is_file():
         namespace = get_current_namespace()
     with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
@@ -445,12 +452,15 @@ def _format_status(status):
         key: value
         for key, value in status.items()
         if key not in {"tasks", "children", "finished", "succeeded", "backend"}
+        and key != "settings"
     }
-    sections = [format_fields(fields)]
-    sections += [
-        format_table(status[key]) for key in ("tasks", "children") if status.get(key)
+    children = [
+        {k: v for k, v in child.items() if k != "settings"} | child.get("settings", {})
+        for child in status.get("children", [])
     ]
-    return "\n\n".join(sections)
+    sections = [format_fields(fields), format_fields(status.get("settings", {}))]
+    sections += [format_table(rows) for rows in (status.get("tasks"), children) if rows]
+    return "\n\n".join(filter(None, sections))
 
 
 @experiment_group.command("status")
@@ -458,7 +468,7 @@ def _format_status(status):
 @_execution_namespace
 @format_option("text", "yaml", "json")
 def experiment_status(identifier, namespace, fmt):
-    """Show one execution's state, tasks and matrix children, then exit.
+    """Show one execution's state, settings, tasks and matrix children, then exit.
 
     Exits 0 whenever the state was read, including for a failed execution.
     """
@@ -492,7 +502,9 @@ def experiment_logs(
     if tail is not None and not (all_logs or step_name):
         raise click.UsageError("Use --tail with --step or --all.")
     if fmt == "json" and (all_logs or step_name):
-        raise click.UsageError("Logs are plain text. Use --format json to list tasks.")
+        raise click.UsageError(
+            "Logs are plain text. Leave out --format json with --step or --all."
+        )
     namespace = namespace or get_current_namespace()
     with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
         if all_logs or step_name:

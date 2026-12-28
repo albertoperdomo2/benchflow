@@ -7,8 +7,19 @@ from typing import Any
 from .benchmark import runtime
 from .contracts import ResolvedRunPlan
 from .gpu_resources import deployment_gpus
+from .matrix import runs_in_parallel
 
-_AIPERF_LOAD = ("scenario", "concurrency", "request_rate", "request_count")
+_AIPERF_LOAD = (
+    "scenario",
+    "concurrency",
+    "request_rate",
+    "request_count",
+    "benchmark_duration",
+    "public_dataset",
+    "dataset_type",
+    "synthetic_input_tokens_mean",
+    "output_tokens_mean",
+)
 
 
 def _load(plan: ResolvedRunPlan) -> dict[str, Any]:
@@ -25,7 +36,9 @@ def _load(plan: ResolvedRunPlan) -> dict[str, Any]:
         load = {"kind": runtime.guidellm_profile_mapping(args).get("kind")}
         if field := runtime.guidellm_load_field(args):
             load[field] = runtime.guidellm_load_values(args)
-        return load
+        load["data"] = args.get("data")
+        load["constraints"] = runtime.guidellm_constraints(args)
+        return {key: value for key, value in load.items() if value}
     if benchmark.tool == "inference-perf":
         load = benchmark.inference_perf.config.get("load") or {}
         return {
@@ -63,6 +76,7 @@ def _fields(plan: ResolvedRunPlan) -> dict[str, Any]:
             repo_ref=deployment.repo_ref,
             replicas=deployment.runtime.replicas,
             tensor_parallelism=deployment.runtime.tensor_parallelism,
+            vllm_args=deployment.runtime.vllm_args,
             gpus=deployment_gpus(deployment),
         )
     return record
@@ -77,10 +91,16 @@ def summarize_plans(plans: list[ResolvedRunPlan]) -> dict[str, Any]:
         for key in keys
         if all(record.get(key) == records[0].get(key) for record in records)
     }
+    if len(plans) > 1:
+        shared["matrix_order"] = (
+            "parallel, as capacity allows"
+            if runs_in_parallel(plans)
+            else "one at a time"
+        )
     summary: dict[str, Any] = {
         "name": plans[0].metadata.name,
         "runs": len(plans),
-        "shared": {k: v for k, v in shared.items() if v not in (None, "", {})},
+        "shared": {k: v for k, v in shared.items() if v not in (None, "", {}, [])},
     }
     if len(plans) > 1:
         summary["matrix"] = [

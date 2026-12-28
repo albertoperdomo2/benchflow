@@ -33,8 +33,10 @@ from ..kueue import (
 )
 from ..loaders import load_run_plan_data, load_run_plan_file
 from ..contracts.models import sanitize_name
+from ..matrix import runs_in_parallel
 from ..node_exclusive import NODE_EXCLUSIVE_RELEASE_LABEL, lease_owner
 from ..plans import scope_execution_release, scope_matrix_child_release
+from ..plan_summary import summarize_plans
 from ..platform_state import setup_key_for_plan
 from .matrix_payloads import (
     _run_plans_json_from_manifest,
@@ -294,7 +296,7 @@ def summarize_execution(namespace: str, name: str) -> dict[str, Any]:
 
 
 def execution_status(namespace: str, name: str) -> dict[str, Any]:
-    """Describe one execution, its tasks and matrix children in a single read."""
+    """Describe one execution, its settings, tasks and matrix children."""
     payload = _TEKTON.get(namespace, name)
     record = _present(
         _TEKTON.summarize(payload).to_dict()
@@ -302,24 +304,57 @@ def execution_status(namespace: str, name: str) -> dict[str, Any]:
         else summarize_execution(namespace, name)
     )
     record["tasks"] = _TEKTON.tasks(payload) if payload is not None else []
+    if record["finished"]:
+        for task in record["tasks"]:
+            if task["status"] == "Pending":
+                task["status"] = "NotRecorded"
     failed_child = ""
     if payload is not None and is_matrix_manifest(payload):
-        children = sorted(
-            (
-                entry
-                for entry in list_benchflow_executions(namespace)
-                if entry["parent_execution"] == name
-            ),
-            key=lambda entry: int(entry["matrix_index"] or 0),
-        )
+        children, plans = _matrix_children(namespace, name)
         record["children"] = [_child_status(entry) for entry in children]
         size = next((e["matrix_size"] for e in children if e["matrix_size"]), "")
         record["matrix_size"] = size or record.get("matrix_size", "")
+        # Until every run exists, what they share is not known.
+        if plans and len(plans) == len(children) == int(size or 0):
+            settings = summarize_plans([plans[entry["name"]] for entry in children])
+            record["settings"] = settings["shared"]
+            for child, run in zip(record["children"], settings.get("matrix", [])):
+                child["settings"] = {k: v for k, v in run.items() if k != "index"}
         failed_child = next(
             (e["name"] for e in children if e["finished"] and not e["succeeded"]), ""
         )
+    elif payload is not None and (plan := _recorded_plan(payload)):
+        record["settings"] = summarize_plans([plan])["shared"]
     record["next"] = _next_command(record, failed_child)
     return _present(record)
+
+
+def _recorded_plan(payload: dict[str, Any]) -> ResolvedRunPlan | None:
+    """Return the submitted plan, or nothing for a run that did not keep a usable one."""
+    try:
+        return load_run_plan_data(json.loads(pipeline_parameter(payload, "RUN_PLAN")))
+    except ValueError:
+        return None
+
+
+def _matrix_children(
+    namespace: str, parent: str
+) -> tuple[list[dict[str, Any]], dict[str, ResolvedRunPlan]]:
+    """Return the submitted and queued children in matrix order, with their plans."""
+    children, plans = {}, {}
+    selector = f"{MATRIX_PARENT_EXECUTION_LABEL}={parent}"
+    for payload in _TEKTON.list(namespace, label_selector=selector):
+        entry = _TEKTON.summarize(payload).to_dict()
+        if entry["parent_execution"] == parent:
+            children[entry["name"]] = entry
+            if plan := _recorded_plan(payload):
+                plans[entry["name"]] = plan
+    for workload in list_reservation_workloads(namespace):
+        entry = summarize_reservation_workload(workload).to_dict()
+        if entry["parent_execution"] == parent:
+            children.setdefault(entry["name"], entry)
+    ordered = sorted(children.values(), key=lambda e: int(e["matrix_index"] or 0))
+    return ordered, plans
 
 
 def _present(record: dict[str, Any]) -> dict[str, Any]:
@@ -573,18 +608,6 @@ def submit_execution_manifest(manifest: dict[str, Any], namespace: str) -> str:
         raise
 
 
-def _submit_matrix_children_in_parallel(
-    plans: list[ResolvedRunPlan], matrix_platform: str
-) -> bool:
-    independent_deployments = matrix_platform in {"llm-d", "rhoai"} or (
-        matrix_platform == "vllm"
-        and all(p.deployment.mode == "raw-vllm" for p in plans)
-    )
-    return independent_deployments and not any(
-        plan.execution.mode == "sequential" for plan in plans
-    )
-
-
 def _matrix_submission_order(
     plans: list[ResolvedRunPlan], parallel: bool
 ) -> list[tuple[int, int | None]]:
@@ -681,11 +704,7 @@ def run_matrix_supervisor(
     if not plans:
         raise ValidationError("matrix execution requires at least one RunPlan")
 
-    platforms = {plan.deployment.platform for plan in plans}
-    parallel = _submit_matrix_children_in_parallel(
-        plans, platforms.pop() if len(platforms) == 1 else ""
-    )
-    order = _matrix_submission_order(plans, parallel)
+    order = _matrix_submission_order(plans, runs_in_parallel(plans))
     release_scope = parent_execution_name or f"local-{secrets.token_hex(5)}"
     plans = [
         scope_matrix_child_release(plan, matrix_execution_name=release_scope)

@@ -12,9 +12,15 @@ A task failed
 -------------
 
 Use ``bflow experiment status EXECUTION --namespace NAMESPACE`` to see which
-task failed and why. ``bflow experiment logs`` lists the selectable steps. Add ``--step STEP`` to stream logs, and ``--tail N`` to print
-the last lines and exit. Check the bundle for partial results and the recorded
-failure before rerunning the workload.
+task failed and the settings the run used. For a matrix, it lists the settings
+that differ between runs. A task is ``NotRecorded`` when the execution has
+finished and the cluster has no record of it. ``bflow experiment logs`` lists
+the selectable steps. Add ``--step STEP`` to stream logs, and ``--tail N`` to
+print the last lines and exit. Check the bundle for partial results and the
+recorded failure before rerunning the workload.
+
+``bflow experiment rerun`` repeats the recorded settings. To change one, submit
+a new Experiment.
 
 A benchmark stops before it finishes
 ------------------------------------

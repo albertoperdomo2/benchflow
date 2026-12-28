@@ -54,7 +54,8 @@ def experiment_options(func):
     func = click.option("--name", help="Experiment name (metadata.name).")(func)
     func = click.option(
         "--timeout",
-        help="PipelineRun budget including finalization (spec.execution.timeout), for example 8h.",
+        help="Budget of each run including finalization (spec.execution.timeout), for example 8h. "
+        "A matrix gets the sum of its runs plus one hour.",
     )(func)
     func = click.option(
         "--workload-namespace",

@@ -1388,6 +1388,7 @@ def resolve_run_plan(
         if benchmark.tool not in {"aiperf", "agentx"}:
             raise ValidationError(
                 "benchmark.concurrency is currently supported only for aiperf and agentx"
+                + ("; use benchmark.rates" if benchmark.tool == "guidellm" else "")
             )
         getattr(benchmark, benchmark.tool).args["concurrency"] = int(concurrency)
     if overrides.benchmark.rates is not None:

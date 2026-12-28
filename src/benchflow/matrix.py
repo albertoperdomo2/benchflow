@@ -73,6 +73,16 @@ def _model_axis(experiment: Experiment) -> list[str]:
     return normalize_model_names(experiment.spec.model.name, "spec.model.name")
 
 
+def runs_in_parallel(plans: list[ResolvedRunPlan]) -> bool:
+    """Tell whether matrix runs may overlap when capacity allows."""
+    platforms = {plan.deployment.platform for plan in plans}
+    independent = platforms in ({"llm-d"}, {"rhoai"}) or (
+        platforms == {"vllm"}
+        and all(plan.deployment.mode == "raw-vllm" for plan in plans)
+    )
+    return independent and all(plan.execution.mode != "sequential" for plan in plans)
+
+
 def is_matrix_experiment(experiment: Experiment) -> bool:
     model_names = _model_axis(experiment)
     deployment_profiles, benchmark_profiles, metrics_profiles = profile_matrix_axes(

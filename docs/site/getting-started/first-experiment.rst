@@ -50,7 +50,7 @@ for what replay preserves.
    bflow experiment list --namespace benchflow
 
 Use the execution name printed by ``run`` with ``bflow experiment status`` for
-its current state, tasks and suggested next command, or with ``bflow experiment
+its current state, settings, tasks and suggested next command, or with ``bflow experiment
 watch`` to follow it. Add ``--timeout SECONDS`` to stop watching after a while.
 The execution continues.
 Use :doc:`../reference/troubleshooting` if admission or a step takes longer

@@ -12,6 +12,7 @@ import click
 import yaml
 from click.testing import CliRunner
 
+import benchflow
 from benchflow.cli import cli
 
 SITE = Path(__file__).resolve().parents[1] / "docs/site"
@@ -166,9 +167,11 @@ def test_documented_shell_commands_match_click(monkeypatch):
 
     disable_callback(cli)
     monkeypatch.setattr(click.Path, "convert", lambda self, value, param, ctx: value)
-    for path in SITE.rglob("*.rst"):
+    skill = Path(benchflow.__file__).parent / "assets/skills/benchflow/SKILL.md"
+    for path in (skill, *SITE.rglob("*.rst")):
+        prefix = r"^" if path == skill else r"^\s+(?:\$ )?(?:run_id=\$\()?"
         for line in path.read_text().splitlines():
-            match = re.match(r"^\s+(?:\$ )?(?:run_id=\$\()?bflow (.+)$", line)
+            match = re.match(prefix + r"bflow (.+)$", line)
             if match:
                 args = shlex.split(match[1].removesuffix(")").split(" > ", 1)[0])
                 _bflow(*args)

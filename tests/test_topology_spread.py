@@ -15,7 +15,7 @@ from benchflow.loaders import (
 from benchflow.deploy.llmd import _patch_recipe_modelserver_overlay
 from benchflow.matrix import resolve_experiment_matrix
 from benchflow.models import RuntimePlacementSpec, ValidationError
-from benchflow.orchestration.service import _submit_matrix_children_in_parallel
+from benchflow.matrix import runs_in_parallel
 from benchflow.placement import (
     PLACEMENT_POOL_NODE_LABEL,
     runtime_node_selector,
@@ -61,7 +61,7 @@ def test_sequential_execution_preserves_topology_spread() -> None:
     plan = replace(plan, execution=replace(plan.execution, mode="sequential"))
 
     assert plan.deployment.runtime.placement.mode == "topology-spread"
-    assert not _submit_matrix_children_in_parallel([plan], "llm-d")
+    assert not runs_in_parallel([plan])
 
 
 def test_parallel_execution_preserves_topology_spread() -> None:
@@ -69,7 +69,7 @@ def test_parallel_execution_preserves_topology_spread() -> None:
 
     assert plan.execution.mode == "parallel"
     assert plan.deployment.runtime.placement.mode == "topology-spread"
-    assert _submit_matrix_children_in_parallel([plan], "llm-d")
+    assert runs_in_parallel([plan])
 
 
 def test_node_selector_rejects_conflicting_pool() -> None:

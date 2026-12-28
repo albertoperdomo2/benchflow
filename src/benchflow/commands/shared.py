@@ -57,7 +57,12 @@ def format_value(value: object) -> str:
     if value is None:
         return ""
     if isinstance(value, dict):
-        return " ".join(f"{k}={format_value(v)}" for k, v in value.items())
+        return " ".join(
+            f"{k}={{{format_value(v)}}}"
+            if isinstance(v, dict)
+            else f"{k}={format_value(v)}"
+            for k, v in value.items()
+        )
     if isinstance(value, list):
         return ",".join(format_value(item) for item in value)
     return str(value)

@@ -85,6 +85,14 @@ def test_create_leaves_no_file_behind_when_it_fails(
     assert not list(tmp_path.iterdir())
 
 
+def test_a_missing_tool_is_not_reported_as_bad_input(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "smoke.yaml"
+    _json(capsys, "experiment", "create", *SELECTION, "-o", path)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    error = _json(capsys, "experiment", "resolve", path, code=1)
+    assert error["code"] == "missing_tool" and "skopeo" in error["message"]
+
+
 def test_create_never_replaces_a_file(tmp_path, capsys):
     path = tmp_path / "mine.yaml"
     path.write_text("mine")

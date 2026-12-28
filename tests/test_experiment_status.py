@@ -8,6 +8,7 @@ import pytest
 
 from benchflow import cluster
 from benchflow.cli import main
+from benchflow.config.inputs import resolve_inputs
 from benchflow.orchestration import service, tekton
 
 EXPERIMENTS = Path(__file__).resolve().parents[1] / "experiments"
@@ -93,7 +94,7 @@ def test_status_points_from_a_failed_run_to_the_logs_of_its_first_failure(
     )
     assert [(t["name"], t["status"]) for t in status["tasks"]] == [
         ("deploy", "Failed"),
-        ("benchmark", "Pending"),
+        ("benchmark", "NotRecorded"),
         ("finalize", "Failed"),
     ]
     assert status["tasks"][0]["message"] == "pod unschedulable"
@@ -137,6 +138,54 @@ def test_matrix_status_lists_children_and_points_to_the_failed_one(
         {"name": "child-10", "matrix_index": "10", "status": "Succeeded"},
     ]
     assert status["next"] == "bflow experiment status child-2 --namespace team"
+
+
+def test_status_shows_the_settings_that_each_run_used(control_plane, capsys):
+    plans = resolve_inputs(
+        model="Qwen/Qwen3-0.6B",
+        deployment_profile="vllm",
+        benchmark_profile="guidellm-smoke",
+        metrics_profile="default",
+        changes=("overrides.scale.tensor_parallelism=[1, 2]",),
+    )
+
+    def child(index, plan):
+        run = _run(
+            f"child-{index}",
+            "False",
+            "Failed",
+            labels={
+                "benchflow.io/parent-execution": "parent",
+                "benchflow.io/matrix-index": str(index),
+                "benchflow.io/matrix-size": "2",
+            },
+        )
+        run["spec"]["params"] = [{"name": "RUN_PLAN", "value": json.dumps(plan)}]
+        return run
+
+    control_plane.runs = {
+        "parent": _run("parent", "False", "Failed", matrix=True),
+        "child-1": child(1, plans[0].to_dict()),
+    }
+    # One of two runs exists, so the settings they share are not known yet.
+    status, _ = _json(capsys, "experiment", "status", "parent")
+    assert "settings" not in status and "settings" not in status["children"][0]
+
+    control_plane.runs["child-2"] = child(2, plans[1].to_dict())
+    status, _ = _json(capsys, "experiment", "status", "parent")
+    assert status["settings"]["model"] == "Qwen/Qwen3-0.6B"
+    assert [run["settings"]["tensor_parallelism"] for run in status["children"]] == [
+        1,
+        2,
+    ]
+    assert main(["experiment", "status", "parent", "--namespace", "team"]) == 0
+    assert "TENSOR_PARALLELISM" in capsys.readouterr().out
+
+    status, _ = _json(capsys, "experiment", "status", "child-2")
+    assert status["settings"]["tensor_parallelism"] == 2
+    control_plane.runs["child-2"] = child(2, {"kind": "Unreadable"})
+    status, _ = _json(capsys, "experiment", "status", "child-2")
+    assert status["status"] == "Failed" and "settings" not in status
 
 
 def test_watch_stops_at_its_timeout_and_reports_a_running_execution(
@@ -206,17 +255,32 @@ def test_validate_lists_only_what_varies_between_runs(capsys):
     assert summary["shared"]["model"] == "openai/gpt-oss-120b"
     assert summary["shared"]["gpus"] == 8
     assert all(
-        set(run) == {"index", "deployment_profile", "benchmark_profile", "load"}
+        set(run)
+        == {"index", "deployment_profile", "benchmark_profile", "load", "vllm_args"}
         for run in summary["matrix"]
     )
     assert summary["matrix"][0]["load"]["streams"] == [300, 200, 100, 50, 1]
+    assert summary["matrix"][0]["load"]["constraints"]
+    assert summary["shared"]["matrix_order"].startswith("parallel")
+    sequential = _validate(
+        capsys,
+        EXPERIMENTS / "llm-d/release/gpt-oss-120b-release.yaml",
+        "--set=execution.mode=sequential",
+    )
+    assert sequential["shared"]["matrix_order"] == "one at a time"
 
 
 def test_validate_describes_a_single_run_without_a_matrix(capsys):
     path = EXPERIMENTS / "smoke/llm-d-inference-sim-smoke.yaml"
     summary = _validate(capsys, path)
     assert "matrix" not in summary and summary["runs"] == 1
-    assert summary["shared"]["load"] == {"concurrency": 2, "request_count": 10}
+    assert summary["shared"]["load"] == {
+        "concurrency": 2,
+        "request_count": 10,
+        "synthetic_input_tokens_mean": 64,
+        "output_tokens_mean": 16,
+    }
+    assert "matrix_order" not in summary["shared"]
     assert main(["experiment", "validate", str(path)]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "valid"

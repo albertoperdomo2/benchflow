@@ -35,7 +35,8 @@ def check_reference(reference: str, *, pinned=False) -> None:
 def skopeo(*args: str) -> bytes:
     if not shutil.which("skopeo"):
         raise ValidationError(
-            "Install skopeo to resolve image tags or copy images for offline replay"
+            "Install skopeo to resolve image tags or copy images for offline replay",
+            code="missing_tool",
         )
     result = subprocess.run(["skopeo", *args], capture_output=True)
     if result.returncode:
