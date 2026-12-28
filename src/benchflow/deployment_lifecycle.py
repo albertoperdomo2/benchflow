@@ -42,6 +42,7 @@ from .platform_state import (
 )
 from .platforms import platform_for
 from .toolbox.platform import cleanup_lmcache, setup_platform, teardown_platform
+from .ui import warning
 
 OWNER = "benchflow.io/deployment-owner"
 OPERATION = "benchflow.io/platform-operation"
@@ -105,8 +106,16 @@ def _owner_name(release):
 
 
 def _ref(owner):
-    ref = DeploymentRef(**json.loads(owner["data"]["deployment-ref.json"]))
-    if _digest(json.loads(owner["data"]["run-plan.json"])) != ref.plan_digest:
+    name = owner["metadata"]["name"]
+    try:
+        ref = DeploymentRef(**json.loads(owner["data"]["deployment-ref.json"]))
+        digest = _digest(json.loads(owner["data"]["run-plan.json"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValidationError(
+            f"Deployment record {name} is unreadable by this BenchFlow version: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    if digest != ref.plan_digest:
         raise ValidationError(f"Deployment {ref.release} owner RunPlan digest mismatch")
     return ref
 
@@ -940,7 +949,22 @@ def list_deployments(namespace):
     payload = _api(
         "get", "configmaps", "-n", namespace, "-l", f"{ROLE}=deployment", "-o", "json"
     )
-    return [_ref(owner).to_dict() for owner in json.loads(payload.stdout)["items"]]
+    return [
+        _list_entry(namespace, owner) for owner in json.loads(payload.stdout)["items"]
+    ]
+
+
+def _list_entry(namespace, owner):
+    try:
+        return _ref(owner).to_dict()
+    except ValidationError as exc:
+        # Keep the damaged release visible, since it can still hold capacity.
+        return {
+            "release": owner["metadata"]["name"].removeprefix(_owner_name("")),
+            "namespace": namespace,
+            "phase": "Unreadable",
+            "error": str(exc),
+        }
 
 
 def platform_status(plan, *, include_uid=False):
@@ -1182,31 +1206,37 @@ def recover_platform_operations(namespace, submit):
     )
     for owner in json.loads(result.stdout)["items"]:
         name = owner["metadata"]["name"]
-        data = owner["data"]
-        reservation = data["reservation"]
-        if not reservation:
-            continue
-        if data["phase"] == "Completed":
-            _api(
-                "delete",
-                "workload",
-                reservation,
-                "-n",
-                namespace,
-                "--ignore-not-found",
-                "--wait=false",
+        try:
+            _recover_platform_operation(namespace, name, owner, submit)
+        except Exception as exc:
+            # One unreadable or failing record must not stop admission elsewhere.
+            warning(
+                f"Platform operation {namespace}/{name} will retry: "
+                f"{type(exc).__name__}: {exc}"
             )
-            continue
-        workload = _get("workload", reservation, namespace)
-        if workload is None:
-            _standalone_workload(
-                _operation_plan(data),
-                owner,
-                reservation,
-                data["action"],
-            )
-        elif kueue.workload_can_start(workload):
-            submit((namespace, name), _finish_platform_operation, owner)
+
+
+def _recover_platform_operation(namespace, name, owner, submit):
+    data = owner["data"]
+    reservation = data["reservation"]
+    if not reservation:
+        return
+    if data["phase"] == "Completed":
+        _api(
+            "delete",
+            "workload",
+            reservation,
+            "-n",
+            namespace,
+            "--ignore-not-found",
+            "--wait=false",
+        )
+        return
+    workload = _get("workload", reservation, namespace)
+    if workload is None:
+        _standalone_workload(_operation_plan(data), owner, reservation, data["action"])
+    elif kueue.workload_can_start(workload):
+        submit((namespace, name), _finish_platform_operation, owner)
 
 
 def reservation_owner_uses_target(reservation, *, granted: bool) -> bool:

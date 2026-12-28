@@ -191,6 +191,57 @@ def test_separate_releases_and_verified_recovery(cluster, plan, tmp_path):
     assert life.plan_for_reference(b).deployment.release_name == second.release
 
 
+@pytest.mark.parametrize("damage", ["newer-field", "missing", "digest"])
+def test_list_keeps_other_releases_when_one_record_is_unreadable(
+    cluster, plan, tmp_path, damage
+):
+    damaged = life.apply_deployment(plan, reference=tmp_path / "a" / "ref.json")
+    healthy = life.apply_deployment(plan, reference=tmp_path / "b" / "ref.json")
+    data = cluster.object("configmap", life._owner_name(damaged.release))["data"]
+    if damage == "newer-field":
+        record = json.loads(data["deployment-ref.json"])
+        data["deployment-ref.json"] = json.dumps({**record, "from_a_newer_cli": 1})
+    elif damage == "missing":
+        del data["deployment-ref.json"]
+    else:
+        data["run-plan.json"] = data["run-plan.json"].replace("Qwen", "Mistral")
+
+    listed = {item["release"]: item for item in life.list_deployments("benchflow")}
+    assert listed[healthy.release] == healthy.to_dict()
+    assert listed[damaged.release]["phase"] == "Unreadable"
+    assert listed[damaged.release]["namespace"] == "benchflow"
+    assert damaged.release in listed[damaged.release]["error"]
+    with pytest.raises(ValidationError, match=damaged.release):
+        life.plan_for_reference(damaged.release)
+
+
+def test_platform_recovery_continues_past_a_malformed_operation(cluster):
+    def operation(name, **data):
+        life._create_or_get(
+            {
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": name,
+                    "namespace": "benchflow",
+                    "labels": {life.ROLE: "platform-operation"},
+                },
+                "data": data,
+            }
+        )
+
+    operation("a-no-reservation", phase="Requested")
+    operation(
+        "b-bad-plan",
+        phase="Requested",
+        reservation="b",
+        action="setup",
+        **{"run-plan.json": '{"kind": "Unknown"}'},
+    )
+    operation("c-finished", phase="Completed", reservation="c")
+    life.recover_platform_operations("benchflow", lambda *_: pytest.fail("submitted"))
+    assert ("delete", ("workload", "benchflow", "c")) in cluster.writes
+
+
 def test_partial_apply_retry_handles_owned_pvc_and_refuses_foreign_replacements(
     cluster, plan, tmp_path
 ):

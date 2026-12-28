@@ -1545,18 +1545,127 @@ def _admit_wave(control, cluster_name, secret, workloads, awaiting, path, admiss
         available -= requested
 
 
+def _reconcile_reservation(namespace: str, workload: dict[str, Any]) -> bool:
+    """Advance one reservation. Return whether it still consumes capacity."""
+    from .deployment_lifecycle import reconcile_owner_workload
+
+    metadata = workload.get("metadata", {}) or {}
+    workload_name = str(metadata.get("name") or "")
+    cancelled_before_start = _cancel_started_execution(namespace, workload)
+    owned = reconcile_owner_workload(namespace, workload)
+    if owned is not None:
+        return owned
+    execution_name = _workload_execution_name(workload)
+    if metadata.get("deletionTimestamp"):
+        if execution_name and _cancel_active_run(
+            namespace,
+            execution_name,
+            _pipeline_run_payload(namespace, execution_name),
+        ):
+            return True
+        _release_and_unfinalize_workload(namespace, workload)
+        return False
+    if cancelled_before_start:
+        _remove_cancelled_submission(namespace, workload)
+        return False
+    if not execution_name:
+        return True
+    payload = _pipeline_run_payload(namespace, execution_name)
+    configmap_name = _workload_submission_configmap_name(workload)
+    if _pipeline_run_finished(payload):
+        detail(
+            f"Releasing Kueue reservation {workload_name} for finished PipelineRun {execution_name}"
+        )
+        delete_submission_configmap(namespace, configmap_name)
+        _release_and_unfinalize_workload(namespace, workload)
+        delete_reservation_workload(namespace, workload_name)
+        return False
+    if payload is not None:
+        return True
+    if (
+        not configmap_name
+        or _submission_configmap_payload(namespace, configmap_name) is None
+    ):
+        warning(
+            "Releasing orphaned Kueue reservation "
+            f"{workload_name}: PipelineRun {execution_name} and its "
+            "submission ConfigMap are both absent"
+        )
+        _release_and_unfinalize_workload(namespace, workload)
+        delete_reservation_workload(namespace, workload_name)
+        return False
+    if workload_can_start(workload):
+        try:
+            _create_execution_from_workload(namespace, workload)
+        except CommandError as exc:
+            warning(
+                "remote capacity controller could not create "
+                f"PipelineRun for reservation {workload_name}: {exc}"
+            )
+    return True
+
+
+def _reconcile_capacity(control_namespace: str, submit) -> None:
+    """Reconcile every onboarded namespace and target once."""
+    from .deployment_lifecycle import recover_platform_operations
+
+    _patch_admission_check_active(REMOTE_CAPACITY_ADMISSION_CHECK)
+    namespaces, registrations = _controller_registry(control_namespace)
+    for ns in namespaces:
+        recover_platform_operations(ns, submit)
+    retired = set()
+    failed_targets = set()
+    workloads_by_cluster: dict[str, list[dict[str, Any]]] = {}
+    for workload in sorted(
+        (workload for ns in namespaces for workload in list_reservation_workloads(ns)),
+        key=_workload_creation_key,
+    ):
+        metadata = workload.get("metadata", {}) or {}
+        cluster_name = queue_name_from_labels(metadata.get("labels", {}) or {})
+        try:
+            active = _reconcile_reservation(
+                str(metadata.get("namespace") or control_namespace), workload
+            )
+        except Exception as exc:
+            # Its use of the target is unknown, so admit nothing else there.
+            warning(
+                f"Keeping reservation {metadata.get('name')} until reconciliation "
+                f"succeeds: {type(exc).__name__}: {exc}"
+            )
+            failed_targets.add(cluster_name)
+            active = True
+        if active:
+            workloads_by_cluster.setdefault(cluster_name, []).append(workload)
+        else:
+            retired.add(metadata.get("uid"))
+
+    for cluster_name in sorted(registrations.keys() | workloads_by_cluster.keys()):
+        if cluster_name in failed_targets:
+            continue
+        try:
+            if cluster_name not in registrations:
+                raise CommandError(
+                    f"Target {cluster_name!r} is not registered in {control_namespace}"
+                )
+            _reconcile_target(
+                control_namespace,
+                cluster_name,
+                registrations[cluster_name],
+                workloads_by_cluster.get(cluster_name, []),
+                retired,
+            )
+        except Exception as exc:
+            warning(
+                f"Target {cluster_name} admission will retry: {type(exc).__name__}: {exc}"
+            )
+
+
 def run_remote_capacity_controller(
     *,
     namespace: str,
     poll_interval_seconds: int = 10,
 ) -> None:
     step(f"Starting BenchFlow remote capacity controller for namespace {namespace}")
-    from .deployment_lifecycle import (
-        recover_platform_operations,
-        reconcile_owner_workload,
-    )
-
-    control_namespace = namespace
     workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bflow-platform")
     jobs = {}
 
@@ -1566,134 +1675,16 @@ def run_remote_capacity_controller(
         jobs[key] = workers.submit(action, owner)
 
     while True:
+        for key, job in list(jobs.items()):
+            if job.done():
+                if error := job.exception():
+                    warning(f"Platform operation {key} will retry: {error}")
+                del jobs[key]
         try:
-            _patch_admission_check_active(REMOTE_CAPACITY_ADMISSION_CHECK)
-            for key, job in list(jobs.items()):
-                if job.done():
-                    if error := job.exception():
-                        warning(f"Platform operation {key} will retry: {error}")
-                    del jobs[key]
-            namespaces, registrations = _controller_registry(control_namespace)
-            for ns in namespaces:
-                recover_platform_operations(ns, submit)
-            active_workloads: list[dict[str, Any]] = []
-            retired = set()
-            failed_targets = set()
-            for workload in sorted(
-                (
-                    workload
-                    for ns in namespaces
-                    for workload in list_reservation_workloads(ns)
-                ),
-                key=_workload_creation_key,
-            ):
-                metadata = workload.get("metadata", {}) or {}
-                namespace = str(metadata.get("namespace") or control_namespace)
-                workload_name = str(metadata.get("name") or "")
-                labels = metadata.get("labels", {}) or {}
-                try:
-                    cancelled_before_start = _cancel_started_execution(
-                        namespace, workload
-                    )
-                    owned = reconcile_owner_workload(namespace, workload)
-                except (CommandError, ValidationError) as exc:
-                    warning(
-                        f"Keeping reservation {workload_name} until owner reconciliation succeeds: {exc}"
-                    )
-                    failed_targets.add(queue_name_from_labels(labels))
-                    owned = True
-                if owned is True:
-                    active_workloads.append(workload)
-                    continue
-                if owned is False:
-                    retired.add(metadata.get("uid"))
-                    continue
-                if metadata.get("deletionTimestamp"):
-                    execution = _workload_execution_name(workload)
-                    if execution and _cancel_active_run(
-                        namespace,
-                        execution,
-                        _pipeline_run_payload(namespace, execution),
-                    ):
-                        active_workloads.append(workload)
-                        continue
-                    _release_and_unfinalize_workload(namespace, workload)
-                    retired.add(metadata.get("uid"))
-                    continue
-                if cancelled_before_start:
-                    _remove_cancelled_submission(namespace, workload)
-                    retired.add(metadata.get("uid"))
-                    continue
-                execution_name = _workload_execution_name(workload)
-                payload = None
-                if execution_name:
-                    payload = _pipeline_run_payload(namespace, execution_name)
-                    if _pipeline_run_finished(payload):
-                        detail(
-                            f"Releasing Kueue reservation {workload_name} for finished PipelineRun {execution_name}"
-                        )
-                        delete_submission_configmap(
-                            namespace, _workload_submission_configmap_name(workload)
-                        )
-                        _release_and_unfinalize_workload(namespace, workload)
-                        delete_reservation_workload(namespace, workload_name)
-                        retired.add(metadata.get("uid"))
-                        continue
-
-                    if payload is None:
-                        configmap_name = _workload_submission_configmap_name(workload)
-                        if (
-                            not configmap_name
-                            or _submission_configmap_payload(namespace, configmap_name)
-                            is None
-                        ):
-                            warning(
-                                "Releasing orphaned Kueue reservation "
-                                f"{workload_name}: PipelineRun {execution_name} and its "
-                                "submission ConfigMap are both absent"
-                            )
-                            _release_and_unfinalize_workload(namespace, workload)
-                            delete_reservation_workload(namespace, workload_name)
-                            retired.add(metadata.get("uid"))
-                            continue
-
-                if workload_can_start(workload):
-                    if execution_name and payload is None:
-                        try:
-                            _create_execution_from_workload(namespace, workload)
-                        except CommandError as exc:
-                            warning(
-                                "remote capacity controller could not create "
-                                f"PipelineRun for reservation {workload_name}: {exc}"
-                            )
-                active_workloads.append(workload)
-
-            workloads_by_cluster: dict[str, list[dict[str, Any]]] = {}
-            for workload in active_workloads:
-                labels = (workload.get("metadata", {}) or {}).get("labels", {}) or {}
-                cluster_name = queue_name_from_labels(labels)
-                workloads_by_cluster.setdefault(cluster_name, []).append(workload)
-
-            for cluster_name in sorted(
-                registrations.keys() | workloads_by_cluster.keys()
-            ):
-                if cluster_name in failed_targets:
-                    continue
-                workloads = workloads_by_cluster.get(cluster_name, [])
-                try:
-                    if cluster_name not in registrations:
-                        raise CommandError(
-                            f"Target {cluster_name!r} is not registered in {control_namespace}"
-                        )
-                    _reconcile_target(
-                        control_namespace,
-                        cluster_name,
-                        registrations[cluster_name],
-                        workloads,
-                        retired,
-                    )
-                except (CommandError, ValidationError) as exc:
-                    warning(f"Target {cluster_name} admission will retry: {exc}")
-        except CommandError as exc:
-            warning(f"remote capacity controller reconciliation failed: {exc}")
+            _reconcile_capacity(namespace, submit)
+        except Exception as exc:
+            warning(
+                "remote capacity controller reconciliation failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
         time.sleep(max(1, int(poll_interval_seconds)))

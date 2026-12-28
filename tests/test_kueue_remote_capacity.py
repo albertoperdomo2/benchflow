@@ -215,6 +215,62 @@ class KueueRemoteCapacityTest(unittest.TestCase):
 
         remove_finalizer.assert_not_called()
 
+    def test_one_unreadable_reservation_blocks_only_its_own_target(self) -> None:
+        broken = _workload(admitted=False)
+        broken["metadata"]["name"] = "broken"
+        broken["metadata"]["labels"]["benchflow.io/cluster-name"] = "east"
+        healthy = _workload(admitted=False)
+        healthy["metadata"]["name"] = "healthy"
+        reconciled = []
+
+        def owner(_, workload):
+            if workload is broken:
+                raise KeyError("reservation")
+
+        with (
+            patch(
+                "benchflow.kueue._controller_registry",
+                return_value=(["benchflow"], {"local": {}, "east": {}}),
+            ),
+            patch("benchflow.kueue._patch_admission_check_active"),
+            patch(
+                "benchflow.kueue.list_reservation_workloads",
+                return_value=[broken, healthy],
+            ),
+            patch(
+                "benchflow.deployment_lifecycle.reconcile_owner_workload",
+                side_effect=owner,
+            ),
+            patch("benchflow.kueue._pipeline_run_payload", return_value=None),
+            patch(
+                "benchflow.kueue._submission_configmap_payload",
+                return_value={"data": {"manifest.json": "{}"}},
+            ),
+            patch(
+                "benchflow.kueue._reconcile_target",
+                side_effect=lambda _, name, *__: reconciled.append(name),
+            ),
+            patch("benchflow.kueue.time.sleep", side_effect=StopController),
+            self.assertRaises(StopController),
+        ):
+            run_remote_capacity_controller(namespace="benchflow")
+
+        self.assertEqual(reconciled, ["local"])
+
+    def test_unexpected_failures_leave_the_controller_polling(self) -> None:
+        for error in (TypeError("new field"), ValidationError("bad plan")):
+            with (
+                self.subTest(error=error),
+                patch("benchflow.kueue._patch_admission_check_active"),
+                patch("benchflow.kueue._controller_registry", side_effect=error),
+                patch(
+                    "benchflow.kueue.time.sleep", side_effect=[None, StopController]
+                ) as sleep,
+                self.assertRaises(StopController),
+            ):
+                run_remote_capacity_controller(namespace="benchflow")
+            self.assertEqual(sleep.call_count, 2)
+
     def test_admitted_workload_creates_pipelinerun(self) -> None:
         admitted = _workload(admitted=True)
 
