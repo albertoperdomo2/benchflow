@@ -13,6 +13,7 @@ from ..cluster import (
 from ..config.inputs import resolve_inputs
 from ..orchestration import (
     cancel_execution,
+    execution_status,
     follow_execution,
     list_benchflow_executions,
     list_execution_steps,
@@ -24,13 +25,16 @@ from ..orchestration import (
 )
 from ..orchestration.rerun import render_rerun
 from ..orchestration.results import fetch_execution_results
+from ..plan_summary import summarize_plans
 from ..ui import detail
 from .inputs import experiment_options
 from .shared import (
     dump,
     dump_yaml,
     format_experiment_list,
+    format_fields,
     format_option,
+    format_table,
     print_path,
     print_result,
     text_format,
@@ -142,10 +146,25 @@ def experiment_group():
 
 @experiment_group.command("validate")
 @experiment_options
-def experiment_validate(**selection):
-    """Check all inputs and expand the matrix offline, without resolving images."""
-    resolve_inputs(**selection)
+@text_format
+def experiment_validate(fmt, **selection):
+    """Check all inputs offline and summarize the runs they expand to.
+
+    The summary lists shared settings once and only the differences for each run
+    of a matrix. Images are not resolved.
+    """
+    summary = {"valid": True, **summarize_plans(resolve_inputs(**selection))}
+    if fmt == "json":
+        click.echo(dump(summary, fmt))
+        return
     click.echo("valid")
+    click.echo(
+        format_fields(
+            {"name": summary["name"], "runs": summary["runs"], **summary["shared"]}
+        )
+    )
+    if "matrix" in summary:
+        click.echo(f"\n{format_table(summary['matrix'])}")
 
 
 @experiment_group.command("resolve")
@@ -212,7 +231,20 @@ def _submit(manifest, namespace, follow, output, fmt):
         output.write_text(dump_yaml(manifest), encoding="utf-8")
     name = submit_execution_manifest(manifest, namespace)
     print_result({"name": name, "namespace": namespace}, name, fmt)
-    return 1 if follow and not follow_execution(namespace, name) else 0
+    if follow and not follow_execution(namespace, name):
+        raise _execution_failed(namespace, name)
+
+
+def _execution_failed(namespace, name, status=None):
+    if status is None:
+        with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+            status = execution_status(namespace, name)
+    reason = f": {status['message']}" if status.get("message") else ""
+    return CommandError(
+        f"Execution {name} ended with status {status['status']}{reason}",
+        code="execution_failed",
+        next_command=status.get("next"),
+    )
 
 
 @experiment_group.command("run")
@@ -238,7 +270,7 @@ def experiment_run(benchflow_image, follow, output, fmt, **selection):
     for plan in plans:
         if plan.replay:
             require_portable_submission(plan.replay.inputs, cache_preloaded=from_pack)
-    return _submit(
+    _submit(
         _manifest(plans, benchflow_image),
         plans[0].execution.namespace,
         follow,
@@ -273,7 +305,7 @@ def experiment_rerun(
         manifest = render_rerun(
             namespace or "", identifier, status, benchflow_image=benchflow_image
         )
-    return _submit(
+    _submit(
         manifest,
         manifest["metadata"].get("namespace") or namespace,
         follow,
@@ -361,11 +393,57 @@ def experiment_cancel(identifier, namespace, all_matches, fmt):
 @experiment_group.command("watch")
 @click.argument("identifier")
 @_execution_namespace
-def experiment_watch(identifier, namespace):
-    """Follow an execution to completion."""
-    return (
-        0 if follow_execution(namespace or get_current_namespace(), identifier) else 1
-    )
+@click.option(
+    "--timeout",
+    type=click.IntRange(min=1),
+    help="Stop watching after this many seconds and exit 124. The execution continues.",
+)
+@text_format
+def experiment_watch(identifier, namespace, timeout, fmt):
+    """Follow an execution until it finishes. Exits 1 when it failed."""
+    namespace = namespace or get_current_namespace()
+    succeeded = follow_execution(namespace, identifier, timeout_seconds=timeout)
+    if succeeded and fmt == "text":
+        return
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        status = execution_status(namespace, identifier)
+    if fmt == "json":
+        click.echo(dump(status, fmt))
+    if succeeded is None:
+        raise CommandError(
+            f"Execution {identifier} is still {status['status']} after {timeout}s",
+            code="timeout",
+            next_command=status["next"],
+        )
+    if not succeeded:
+        raise _execution_failed(namespace, identifier, status)
+
+
+def _format_status(status):
+    fields = {
+        key: value
+        for key, value in status.items()
+        if key not in {"tasks", "children", "finished", "succeeded", "backend"}
+    }
+    sections = [format_fields(fields)]
+    sections += [
+        format_table(status[key]) for key in ("tasks", "children") if status.get(key)
+    ]
+    return "\n\n".join(sections)
+
+
+@experiment_group.command("status")
+@click.argument("identifier")
+@_execution_namespace
+@format_option("text", "yaml", "json")
+def experiment_status(identifier, namespace, fmt):
+    """Show one execution's state, tasks and matrix children, then exit.
+
+    Exits 0 whenever the state was read, including for a failed execution.
+    """
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        status = execution_status(namespace or get_current_namespace(), identifier)
+    click.echo(_format_status(status) if fmt == "text" else dump(status, fmt))
 
 
 @experiment_group.command("logs")

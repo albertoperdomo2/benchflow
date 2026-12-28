@@ -268,7 +268,8 @@ def test_failures_have_stable_codes(failure, code, retryable, monkeypatch, capsy
         raise failure
 
     monkeypatch.setattr(deployment.lifecycle, "list_deployments", fail)
-    out, error = _error(capsys, "deploy", "list", "--format", "json")
+    exit_code = 124 if code == "timeout" else 1
+    out, error = _error(capsys, "deploy", "list", "--format=json", code=exit_code)
     assert out == ""
     assert (error["code"], error["retryable"]) == (code, retryable)
 
@@ -332,8 +333,5 @@ def test_every_command_with_a_result_offers_json():
         "cluster register",
         "cluster remove",
         "deploy delete",
-        # Replaced by later results in this file as they gain a record.
-        "experiment validate",
-        "experiment watch",
         "report compare",
     }

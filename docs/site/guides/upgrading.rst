@@ -103,6 +103,10 @@ Progress messages now go to stderr. A script that searched stdout for them
 needs ``2>&1``. ``experiment list`` exits with an error when it cannot read
 PipelineRuns, and ``experiment logs`` does so when the log client fails.
 
+``experiment validate`` prints a summary after its first line, ``valid``. Check
+the exit code instead of comparing the whole output. A followed execution that
+fails also prints an error. A wait that runs out exits ``124``.
+
 ``deploy wait --timeout`` covers readiness and the endpoint probes together.
 
 Results from earlier runs

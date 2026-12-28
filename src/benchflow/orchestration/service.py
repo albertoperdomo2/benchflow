@@ -55,6 +55,7 @@ from .tekton import (
     cancellation_requested,
     execution_not_found,
     pipeline_parameter,
+    wait_for_next_poll,
 )
 
 DEFAULT_EXECUTION_NAME = "benchflow-e2e"
@@ -292,6 +293,62 @@ def summarize_execution(namespace: str, name: str) -> dict[str, Any]:
     raise execution_not_found(namespace, name)
 
 
+def execution_status(namespace: str, name: str) -> dict[str, Any]:
+    """Describe one execution, its tasks and matrix children in a single read."""
+    payload = _TEKTON.get(namespace, name)
+    record = _present(
+        _TEKTON.summarize(payload).to_dict()
+        if payload is not None
+        else summarize_execution(namespace, name)
+    )
+    record["tasks"] = _TEKTON.tasks(payload) if payload is not None else []
+    failed_child = ""
+    if payload is not None and is_matrix_manifest(payload):
+        children = sorted(
+            (
+                entry
+                for entry in list_benchflow_executions(namespace)
+                if entry["parent_execution"] == name
+            ),
+            key=lambda entry: int(entry["matrix_index"] or 0),
+        )
+        record["children"] = [_child_status(entry) for entry in children]
+        size = next((e["matrix_size"] for e in children if e["matrix_size"]), "")
+        record["matrix_size"] = size or record.get("matrix_size", "")
+        failed_child = next(
+            (e["name"] for e in children if e["finished"] and not e["succeeded"]), ""
+        )
+    record["next"] = _next_command(record, failed_child)
+    return _present(record)
+
+
+def _present(record: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in record.items() if value not in ("", None)}
+
+
+def _child_status(entry: dict[str, Any]) -> dict[str, Any]:
+    child = {key: entry[key] for key in ("name", "matrix_index", "status")}
+    if entry["finished"] and not entry["succeeded"]:
+        child["message"] = entry["message"]
+    return child
+
+
+def _next_command(record: dict[str, Any], failed_child: str) -> str:
+    name, scope = record["name"], f"--namespace {record['namespace']}"
+    if not record["finished"]:
+        return f"bflow experiment watch {name} {scope} --timeout 300"
+    if record["succeeded"]:
+        return f"bflow experiment results {name} {scope} --output {name}"
+    if failed_child:
+        return f"bflow experiment status {failed_child} {scope}"
+    for task in record["tasks"]:
+        if task["status"] == "Failed":
+            return (
+                f"bflow experiment logs {name} {scope} --step {task['name']} --tail 200"
+            )
+    return ""
+
+
 def cancel_execution(namespace: str, name: str) -> None:
     payload = _TEKTON.get(namespace, name)
     if payload is not None:
@@ -336,15 +393,29 @@ def follow_execution(
     name: str,
     *,
     poll_interval: int = 5,
-) -> bool:
+    timeout_seconds: float | None = None,
+) -> bool | None:
+    """Wait for the outcome. Return None if it is still pending after the timeout."""
     # Fail promptly on a bad name or cluster, then ride out outages while following.
     with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
         _ensure_execution_exists(namespace, name)
+        if timeout_seconds is not None:
+            # The caller sets the pace and can repeat a bounded wait after an outage.
+            deadline = time.monotonic() + timeout_seconds
+            return _follow_until(namespace, name, poll_interval, deadline)
+    return _follow_until(namespace, name, poll_interval, None)
+
+
+def _follow_until(
+    namespace: str, name: str, poll_interval: int, deadline: float | None
+) -> bool | None:
     queued_state: tuple[str, str] | None = None
     while True:
         payload = _TEKTON.get(namespace, name)
         if payload is not None:
-            return _TEKTON.follow(namespace, name, poll_interval=poll_interval)
+            return _TEKTON.follow(
+                namespace, name, poll_interval=poll_interval, deadline=deadline
+            )
         workload = reservation_workload_by_execution_name(namespace, name)
         if workload is None:
             raise CommandError(
@@ -358,7 +429,8 @@ def follow_execution(
             else:
                 detail(f"{name}: {summary.status}")
             queued_state = current_state
-        time.sleep(max(1, int(poll_interval)))
+        if not wait_for_next_poll(max(1, int(poll_interval)), deadline):
+            return None
 
 
 def list_execution_steps(namespace: str, name: str) -> list[str]:

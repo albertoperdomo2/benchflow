@@ -34,6 +34,8 @@ true when the same command can succeed later without a change. ``code`` is one o
    The cluster could not be reached, or a wait ran out. Both are retryable.
 ``missing_tool``
    A required executable is not on ``PATH``.
+``execution_failed``
+   A followed execution finished without success.
 ``command_failed``, ``failed``
    The operation or an underlying tool reported a failure.
 ``internal``
@@ -41,8 +43,10 @@ true when the same command can succeed later without a change. ``code`` is one o
 
 .. rubric:: Exit codes
 
-``0`` for success, ``1`` for a failure, ``2`` for wrong arguments and ``130``
-after an interrupt.
+``0`` for success, ``1`` for a failure, ``2`` for wrong arguments, ``124`` when
+a wait ran out and ``130`` after an interrupt. ``bflow experiment watch`` uses
+``124`` while the execution is still going and ``1`` once it has failed.
+``bflow experiment status`` exits ``0`` whenever it could read the state.
 
 .. rubric:: Environment defaults
 

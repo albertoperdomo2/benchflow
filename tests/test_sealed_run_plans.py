@@ -99,7 +99,7 @@ def test_sealed_plan_outlives_catalog_and_registry(
     monkeypatch.setattr(inputs.ProfileCatalog, "load", unavailable)
     monkeypatch.setattr(templates, "packaged_pipeline_specs", unavailable)
     monkeypatch.setattr("huggingface_hub.HfApi.repo_info", unavailable)
-    assert command("experiment", "validate", str(saved)) == "valid"
+    assert command("experiment", "validate", str(saved)).startswith("valid\n")
     rendered = json.loads(
         command("experiment", "render", str(saved), "--format", "json")
     )
@@ -161,7 +161,7 @@ def test_offline_pack_includes_verified_oci_layers_and_model(
     monkeypatch.setattr(
         "huggingface_hub.hf_hub_download", lambda **k: pytest.fail("pack contacted Hub")
     )
-    assert command("experiment", "validate", str(output)) == "valid"
+    assert command("experiment", "validate", str(output)).startswith("valid\n")
     copied = output / "images" / digest[7:]
     raw = subprocess.check_output(
         ["skopeo", "inspect", "--raw", f"oci:{copied}:replay"]

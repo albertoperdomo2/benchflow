@@ -110,7 +110,7 @@ the loose weights and the immutable draft commit on each host, so validation
 rejects this profile before submission. Use the profile with ``bflow deploy apply`` on the prepared
 target as described in :doc:`/guides/lifecycle`.
 
-``experiment validate`` can check the structure of an Experiment locally.
+``experiment validate`` checks an Experiment locally and summarizes its runs.
 Resolving an Experiment requires ``skopeo`` and access to the runner image
 so BenchFlow can select its Linux platform and verify the image configuration.
 Serving image tags are also resolved at this point. Model and dataset selection requires access to

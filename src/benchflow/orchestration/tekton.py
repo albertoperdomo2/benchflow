@@ -388,6 +388,17 @@ def render_matrix_pipelinerun(
     }
 
 
+def wait_for_next_poll(poll_interval: float, deadline: float | None) -> bool:
+    """Sleep until the next read. Return False when the deadline has passed."""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        poll_interval = min(poll_interval, remaining)
+    time.sleep(poll_interval)
+    return True
+
+
 def execution_not_found(namespace: str, name: str) -> CommandError:
     return CommandError(
         f"PipelineRun {name} in namespace {namespace} was not found",
@@ -539,18 +550,19 @@ def _pipeline_task_names(pipelinerun: dict[str, Any]) -> list[str]:
     return seen
 
 
-def _task_status_pairs(pipelinerun: dict[str, Any]) -> list[tuple[str, str]]:
+def _task_records(pipelinerun: dict[str, Any]) -> list[dict[str, str]]:
+    """Describe every pipeline task, including those that have not started."""
     metadata = pipelinerun.get("metadata", {}) or {}
     namespace = str(metadata.get("namespace", "") or "").strip()
     pipeline_run_name = str(metadata.get("name", "") or "").strip()
     step_names = _pipeline_task_names(pipelinerun)
-    status_by_step = {name: "Pending" for name in step_names}
+    records = {name: {"name": name, "status": "Pending"} for name in step_names}
 
     skipped = (pipelinerun.get("status", {}) or {}).get("skippedTasks", []) or []
     for item in skipped:
         name = str(item.get("name", "") or "").strip()
         if name:
-            status_by_step[name] = "Skipped"
+            records[name] = {"name": name, "status": "Skipped"}
 
     if namespace and pipeline_run_name:
         for taskrun in _list_taskruns(namespace, pipeline_run_name):
@@ -558,11 +570,25 @@ def _task_status_pairs(pipelinerun: dict[str, Any]) -> list[tuple[str, str]]:
             step_name = str(labels.get("tekton.dev/pipelineTask", "") or "").strip()
             if not step_name:
                 continue
-            status_by_step[step_name] = _taskrun_state(taskrun)
-            if step_name not in step_names:
-                step_names.append(step_name)
+            status = taskrun.get("status", {}) or {}
+            state = _taskrun_state(taskrun)
+            condition = (status.get("conditions") or [{}])[0]
+            record = {
+                "name": step_name,
+                "status": state,
+                "start_time": str(status.get("startTime") or ""),
+                "completion_time": str(status.get("completionTime") or ""),
+                "message": str(condition.get("message") or "")
+                if state == "Failed"
+                else "",
+            }
+            records[step_name] = {k: v for k, v in record.items() if v}
 
-    return [(name, status_by_step.get(name, "Pending")) for name in step_names]
+    return list(records.values())
+
+
+def _task_status_pairs(pipelinerun: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(task["name"], task["status"]) for task in _task_records(pipelinerun)]
 
 
 def _taskruns_for_step(
@@ -801,7 +827,18 @@ class TektonOrchestrator:
             ]
         )
 
-    def follow(self, namespace: str, name: str, *, poll_interval: int = 5) -> bool:
+    def tasks(self, resource: dict[str, Any]) -> list[dict[str, str]]:
+        return _task_records(resource)
+
+    def follow(
+        self,
+        namespace: str,
+        name: str,
+        *,
+        poll_interval: int = 5,
+        deadline: float | None = None,
+    ) -> bool | None:
+        """Return the outcome, or None when the deadline passes first."""
         step(f"Watching PipelineRun {name} in namespace {namespace}")
         interactive = sys.stderr.isatty()
         watch_ui: _TerminalWatchUI | None = _TerminalWatchUI() if interactive else None
@@ -846,7 +883,8 @@ class TektonOrchestrator:
                 if message:
                     detail(message)
                 return succeeded
-            time.sleep(poll_interval)
+            if not wait_for_next_poll(poll_interval, deadline):
+                return None
 
     def list_steps(self, namespace: str, name: str) -> list[str]:
         pipelinerun = _get_pipelinerun(namespace, name)

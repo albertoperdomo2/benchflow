@@ -4,15 +4,15 @@ Troubleshooting
 An experiment is waiting for admission
 --------------------------------------
 
-Run ``bflow experiment list --namespace NAMESPACE`` and inspect the target with
-``bflow cluster status``. Check requested GPUs, execution namespace, target
+Run ``bflow experiment status EXECUTION --namespace NAMESPACE`` for the reason
+and inspect the target with ``bflow cluster status``. Check requested GPUs, execution namespace, target
 capacity and platform setup key. A retained deployment can still own capacity.
 
 A task failed
 -------------
 
-Use ``bflow experiment logs EXECUTION --namespace NAMESPACE`` to list the
-selectable steps. Add ``--step STEP`` to stream logs, and ``--tail N`` to print
+Use ``bflow experiment status EXECUTION --namespace NAMESPACE`` to see which
+task failed and why. ``bflow experiment logs`` lists the selectable steps. Add ``--step STEP`` to stream logs, and ``--tail N`` to print
 the last lines and exit. Check the bundle for partial results and the recorded
 failure before rerunning the workload.
 

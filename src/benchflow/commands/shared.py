@@ -38,6 +38,39 @@ def print_result(data: dict[str, object], text: object, fmt: str) -> None:
     click.echo(dump(data, fmt) if fmt == "json" else text)
 
 
+def format_table(rows: list[dict[str, object]]) -> str:
+    """Align records under one heading per key. Missing values stay blank."""
+    keys = list(dict.fromkeys(key for row in rows for key in row))
+    cells = [[key.upper() for key in keys]] + [
+        [format_value(row.get(key, "")) for key in keys] for row in rows
+    ]
+    widths = [max(map(len, column)) for column in zip(*cells, strict=True)]
+    return "\n".join(
+        "  ".join(
+            cell.ljust(width) for cell, width in zip(line, widths, strict=True)
+        ).rstrip()
+        for line in cells
+    )
+
+
+def format_value(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return " ".join(f"{k}={format_value(v)}" for k, v in value.items())
+    if isinstance(value, list):
+        return ",".join(format_value(item) for item in value)
+    return str(value)
+
+
+def format_fields(data: dict[str, object]) -> str:
+    width = max(map(len, data), default=0)
+    return "\n".join(
+        f"{key.ljust(width)}  {format_value(value)}".rstrip()
+        for key, value in data.items()
+    )
+
+
 def print_path(path: object, fmt: str) -> None:
     print_result({"path": str(path)}, path, fmt)
 

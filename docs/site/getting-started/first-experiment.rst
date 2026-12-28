@@ -30,7 +30,9 @@ direct vLLM deployment and a GuideLLM smoke benchmark.
    bflow experiment resolve smoke.yaml --format json > runplan.json
    bflow experiment render runplan.json > pipelinerun.yaml
 
-Check the namespace, runtime image and GPU requests in the rendered manifest.
+``validate`` prints the settings that every run shares and, for a matrix, one
+row per run with only what differs. Check the GPU count and the offered load
+there, then the namespace and runtime image in the rendered manifest.
 Once the target and namespace are onboarded, submit the experiment from a
 shell with access to the execution cluster. Submitting the Experiment reads
 the onboarded namespace settings. Submitting a saved RunPlan uses the
@@ -42,7 +44,10 @@ for what replay preserves.
    bflow experiment run smoke.yaml
    bflow experiment list --namespace benchflow
 
-Use the execution name printed by ``run`` with ``bflow experiment watch``.
+Use the execution name printed by ``run`` with ``bflow experiment status`` for
+its current state, tasks and suggested next command, or with ``bflow experiment
+watch`` to follow it. Add ``--timeout SECONDS`` to stop watching after a while.
+The execution continues.
 Use :doc:`../reference/troubleshooting` if admission or a step takes longer
 than expected.
 

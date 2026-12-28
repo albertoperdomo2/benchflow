@@ -14,6 +14,8 @@ from ..ui import detail
 from ..ui import error as ui_error
 
 RETRYABLE_CODES = frozenset({"timeout", "unavailable"})
+# The convention of timeout(1), so a script can tell "still running" from "failed".
+TIMEOUT_EXIT_CODE = 124
 _KUBERNETES_REASONS = {
     "notfound": "not_found",
     "forbidden": "forbidden",
@@ -74,4 +76,6 @@ def report_error(exc: Exception, *, as_json: bool) -> int:
         ui_error(str(exc))
         if record["next"]:
             detail(f"Next: {record['next']}")
+    if record["code"] == "timeout":
+        return TIMEOUT_EXIT_CODE
     return getattr(exc, "exit_code", 1)
