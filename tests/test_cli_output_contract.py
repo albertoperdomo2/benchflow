@@ -333,5 +333,4 @@ def test_every_command_with_a_result_offers_json():
         "cluster register",
         "cluster remove",
         "deploy delete",
-        "report compare",
     }

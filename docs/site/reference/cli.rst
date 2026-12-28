@@ -36,6 +36,8 @@ true when the same command can succeed later without a change. ``code`` is one o
    A required executable is not on ``PATH``.
 ``execution_failed``
    A followed execution finished without success.
+``not_comparable``
+   ``report compare`` printed an ``invalid`` verdict.
 ``command_failed``, ``failed``
    The operation or an underlying tool reported a failure.
 ``internal``

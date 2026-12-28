@@ -52,5 +52,6 @@ GPU allocation require evidence from the server that handled the requests.
      - The local publication receipt used for retries.
 
 A partial bundle can describe a failed or cancelled run. Use
+``bflow bundle show DIRECTORY`` for its outcome, measurements and evidence, and
 ``bflow bundle validate DIRECTORY`` to check the manifest and evidence paths.
 Readers also recognize the historical BenchFlow directory layout.

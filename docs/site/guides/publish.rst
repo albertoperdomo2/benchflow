@@ -33,6 +33,33 @@ reports include recorded session and request measurements. Use a report
 metrics profile to place the collected infrastructure panels in the same
 comparison. These panels require matching Prometheus series in the bundles.
 
+For the numbers without a page, use JSON. ``bundle show`` gives the outcome,
+workload, headline measurements at each load and evidence files of one bundle.
+
+.. code-block:: bash
+
+   bflow bundle show ./baseline
+   bflow report compare ./baseline ./candidate --baseline baseline --format json
+
+The comparison judges each run against the baseline. It lists every measured
+point and, where the baseline measured the same load, its ``change_percent``.
+``verdict`` says how far to trust it:
+
+``valid``
+   The runs succeeded with the same workload, loads and recorded hardware.
+``conditional``
+   Changes are stated, but ``reasons`` limits them. Examples are failed
+   requests, an unrecorded outcome, a different GPU count or a load that only
+   one run measured. A run that failed, or that used another workload or tool
+   than the baseline, is named there and not compared.
+``invalid``
+   No change is stated and the command exits ``1``. The baseline failed, no other
+   run can be compared with it, or no load point matches.
+
+``valid`` does not mean that a difference is significant. Repeat the runs to
+measure their variation. Forge results need the HTML report, and an HTML report
+needs the same workload in every run.
+
 When a bundle contains py-spy captures, ``bflow report run`` also writes
 ``reports/py-spy.html``. It shows each pod and process, weighted self and
 inclusive function percentages, and any capture failures. Open a pod's

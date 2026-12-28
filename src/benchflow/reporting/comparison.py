@@ -13,7 +13,10 @@ from .sources import ComparisonRun
 from ..benchmarks.registry import TOOLS
 from ..benchmarks.readers.forge import forge_run_roots
 
-from ..benchmarks.comparability import validate_runs_compatibility
+from ..benchmarks.comparability import (
+    _extract_data_profile_params,
+    validate_runs_compatibility,
+)
 from ..benchmarks.metrics import (
     metric_history_path,
     read_metric_history,
@@ -121,6 +124,25 @@ def _workload_params(root: Path, manifest: BundleManifest) -> list[dict[str, Any
             )
             profiles.append({**_guide_profile(data), "model": model, **params})
     return profiles or [params]
+
+
+def recorded_workload(run: ComparisonRun) -> dict[str, Any]:
+    """Return the model and request shape that every measurement of a run shares."""
+    tool = TOOLS.get(run.manifest.tool)
+    if tool is None or tool.report_kind == "forge":
+        return {}
+    shapes = [
+        {
+            **{k: params[k] for k in ("model", "dataset") if params.get(k)},
+            **_extract_data_profile_params(params),
+        }
+        for params in _workload_params(run.root, run.manifest)
+    ]
+    return {
+        key: value
+        for key, value in shapes[0].items()
+        if all(shape.get(key) == value for shape in shapes)
+    }
 
 
 def _comparison_runs(bundles: tuple[Path, ...]) -> list[ComparisonRun]:

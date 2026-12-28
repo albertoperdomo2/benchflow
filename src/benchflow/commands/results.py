@@ -9,9 +9,18 @@ from pathlib import Path
 import click
 
 from .inputs import profile_option
-from .shared import document_format, dump, print_path, print_result, text_format
+from .shared import (
+    document_format,
+    dump,
+    format_fields,
+    format_table,
+    print_path,
+    print_result,
+    text_format,
+)
 from ..benchmarks.registry import TOOLS
 from ..bundle import import_results, load_bundle
+from ..contracts import ValidationError
 
 
 _DIRECTORY = click.Path(exists=True, file_okay=False, path_type=Path)
@@ -55,6 +64,30 @@ def bundle_group() -> None:
 def bundle_init(raw_output: Path, output: Path, fmt: str, **metadata: object) -> None:
     """Copy raw benchmark output into a layout-v1 bundle."""
     print_path(import_results(raw_output, output, **metadata), fmt)
+
+
+def _format_summary(summary: dict) -> str:
+    fields = {k: v for k, v in summary.items() if k not in {"points", "evidence"}}
+    points = [
+        {**point["load"], **{k: f"{v:.6g}" for k, v in point["metrics"].items()}}
+        for point in summary["points"]
+    ]
+    sections = [
+        format_fields(fields),
+        *(format_table(rows) for rows in (points, summary["evidence"]) if rows),
+    ]
+    return "\n\n".join(sections)
+
+
+@bundle_group.command("show")
+@click.argument("bundle", type=_DIRECTORY)
+@text_format
+def bundle_show(bundle: Path, fmt: str) -> None:
+    """Show the outcome, headline measurements and evidence in a bundle."""
+    from ..reporting.summary import bundle_summary
+
+    summary = bundle_summary(bundle)
+    click.echo(dump(summary, fmt) if fmt == "json" else _format_summary(summary))
 
 
 @bundle_group.command("validate")
@@ -153,7 +186,10 @@ def report_run_command(
 @report_group.command("compare")
 @click.argument("bundles", type=_DIRECTORY, nargs=-1, required=True)
 @click.option(
-    "-o", "--output", type=_FILE_OUTPUT, required=True, help="Output HTML file."
+    "-o",
+    "--output",
+    type=_FILE_OUTPUT,
+    help="Output HTML file. Optional with --format json.",
 )
 @click.option("--forge-workload", help="Workload label for a Forge comparison.")
 @click.option(
@@ -171,19 +207,45 @@ def report_run_command(
     help="Report-metrics profile name or file whose panels appear in the comparison.",
 )
 @profile_option
+@text_format
 def report_compare_command(
     bundles: tuple[Path, ...],
-    output: Path,
+    output: Path | None,
     forge_workload: str | None,
     baseline: str | None,
     profile: str | None,
     profiles_dir: Path | None,
     additional_csv: tuple[Path, ...],
+    fmt: str,
 ) -> None:
-    """Compare local runs from the same benchmark tool."""
+    """Compare local runs from the same benchmark tool.
+
+    With --format json, print a verdict, its reasons and the headline
+    measurements at each load with their change against the baseline. Exits 1
+    when the verdict is invalid.
+    """
     from ..reporting.comparison import report_compare
 
-    click.echo(
+    if output is None:
+        html_only = {
+            "--forge-workload": forge_workload,
+            "--additional-csv": additional_csv,
+            "--profile": profile,
+        }
+        if fmt != "json":
+            raise click.UsageError(
+                "Supply --output for an HTML report or --format json for data."
+            )
+        if unused := [name for name, value in html_only.items() if value]:
+            raise click.UsageError(f"{', '.join(unused)} requires --output.")
+    comparison = None
+    if fmt == "json":
+        from ..reporting.comparison_data import compare_bundles
+
+        comparison = compare_bundles(bundles, baseline=baseline)
+    if output is not None and (
+        comparison is None or comparison["verdict"] != "invalid"
+    ):
         report_compare(
             bundles,
             output,
@@ -192,7 +254,16 @@ def report_compare_command(
             profile=_metrics_profile(profile, profiles_dir),
             additional_csv=additional_csv,
         )
-    )
+        if comparison is None:
+            click.echo(output)
+            return
+        comparison["report"] = str(output)
+    click.echo(dump(comparison, fmt))
+    if comparison["verdict"] == "invalid":
+        raise ValidationError(
+            f"The runs are not comparable: {comparison['reasons'][0]}",
+            code="not_comparable",
+        )
 
 
 @report_group.command("metrics")
@@ -226,7 +297,6 @@ def report_metrics_command(
 
 def _metrics_profile(profile, profiles_dir):
     from ..config.profiles import file_document, named_document
-    from ..contracts import ValidationError
 
     if not profile:
         return None
