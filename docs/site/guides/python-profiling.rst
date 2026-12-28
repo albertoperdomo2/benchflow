@@ -28,7 +28,14 @@ The delay starts when the first main load-generator subprocess launches.
 GuideLLM's separate prewarm runs first. The delay can include initialization,
 dataset preparation, or warmup inside the native client. A GuideLLM sweep
 using distinct commands for each concurrency captures the first command.
-Choose a workload long enough for both the delay and the full capture.
+Choose a workload long enough for both the delay and the full sampling window.
+Exporting the finished capture can continue after the load generator exits.
+
+``duration_seconds`` is wall-clock time from launching py-spy. BenchFlow does not
+use py-spy's ``--duration``, which `counts sampling intervals
+<https://github.com/benfred/py-spy/blob/v0.4.4/src/main.rs#L174-L188>`_ instead of
+elapsed seconds. At the end of the window it sends SIGINT to the profiler and
+allows up to 30 seconds for the export.
 
 Set ``BENCHFLOW_IMAGE`` to a BenchFlow image containing py-spy 0.4.4. The serving pod's init container copies
 the sampler and its Python helper from this image. A sealed RunPlan uses the
@@ -64,9 +71,11 @@ Read the evidence
 -----------------
 
 Before the workload starts, BenchFlow verifies the binary and inspects every
-expected vLLM API, engine, and worker process. Exit before the capture is
-complete, an unavailable replica, a restart, or a missing process sample fails
-the benchmark. Partial captures and the reason are preserved in the bundle.
+expected vLLM API, engine, and worker process. The benchmark fails if the load
+generator or py-spy exits before the window ends, if the export fails or has no
+samples, if a replica is unavailable or restarts, or if a process has no
+samples. Partial captures and the reason are preserved in the bundle.
+Profiling never signals the serving processes.
 Each attempt uses a new directory in each pod, so retained releases can run
 another capture after a failure.
 
@@ -74,7 +83,12 @@ Open the per-pod ``index.html`` beneath ``benchmark/profiling/py-spy/`` in the
 bundle, or under ``profiling/py-spy/`` in MLflow. The directory also contains
 ``capture.speedscope.json``, ``functions.csv``, per-pod summaries, process
 snapshots, and logs. The top-level ``summary.json`` records the timing and result
-for every replica. MLflow tags identify these runs as
+for every replica. Each pod's ``capture.json`` records
+``requested_duration_seconds``, the ``elapsed_seconds`` of the sampling window,
+``interrupt_sent_at``, ``export_elapsed_seconds``, the profiler's ``returncode``
+and ``sample_count``. The export is not part of the window. The sample count is
+the number of recorded thread stacks, not of requests, and it varies between
+equal windows because sampling is randomized. MLflow tags identify these runs as
 ``profiling_backend=py-spy`` and ``profiling_diagnostic=true``.
 Performance comparison reports exclude this diagnostic workload.
 
@@ -91,9 +105,10 @@ waits. Summed thread weights can exceed wall time. For a Python frame around a
 native call, the stack identifies the caller. C++ and GPU kernel execution
 require different instrumentation.
 
-On the H200 smoke run with two tensor-parallel workers, sampling at 100 Hz
-stretched a requested 15-second window to 32 seconds. At 10 Hz it completed
-in about 16 seconds. Check each pod's ``record.log`` for
+Start with 10 Hz for a full process tree. On an H200 with two tensor-parallel
+workers, before BenchFlow controlled the window, 100 Hz fell behind and stretched
+a requested 15 seconds to 32, while 10 Hz took about 16. A sampler that falls
+behind now collects fewer samples in the same window. Check each pod's ``record.log`` for
 ``behind in sampling`` and its ``summary.json`` for failed stack reads.
 
 Verify a serving interpreter locally
