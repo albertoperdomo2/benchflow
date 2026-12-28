@@ -5,6 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+import yaml
 
 from ..loaders import (
     ProfileCatalog,
@@ -24,7 +28,7 @@ from ..contracts.models import (
     resource_name,
     sanitize_name,
 )
-from .profiles import named_document, read_document
+from .profiles import named_document, read_document, read_mapping
 from .schema import patch_spec
 from .targets import default_cluster, default_namespace
 
@@ -132,36 +136,20 @@ def resolve_inputs(
                 "The runner image differs from the sealed RunPlan. Resolve a new Experiment to change it."
             )
         return plans
-    if not isinstance(raw, dict) or raw.get("kind") != "Experiment":
-        raise ValidationError("Expected an Experiment or RunPlan document")
-    spec, metadata = raw.setdefault("spec", {}), raw.setdefault("metadata", {})
-    if not isinstance(spec, dict) or not isinstance(metadata, dict):
-        raise ValidationError("Experiment spec and metadata must be mappings")
-    for field, selected in (
-        ("model", {"name": model} if model else None),
-        ("deployment_profile", deployment_profile),
-        ("benchmark_profile", benchmark_profile),
-        ("metrics_profile", metrics_profile),
-        ("namespace", namespace),
-    ):
-        if selected is not None:
-            spec[field] = selected
-    if name:
-        metadata["name"] = name
-    elif not metadata.get("name") and model:
-        metadata["name"] = sanitize_name(model[0] if isinstance(model, list) else model)
-    if cluster:
-        cluster = resource_name(cluster, "cluster")
-        spec["target_cluster"] = {"kubeconfig_secret": cluster}
-    if priority is not None or timeout is not None:
-        execution = spec.setdefault("execution", {})
-        if not isinstance(execution, dict):
-            raise ValidationError("Experiment execution must be a mapping")
-        if priority is not None:
-            execution["priority"] = priority
-        if timeout is not None:
-            execution["timeout"] = timeout
-    patch_spec(spec, changes)
+    cluster = _apply_selection(
+        raw,
+        model=model,
+        deployment_profile=deployment_profile,
+        benchmark_profile=benchmark_profile,
+        metrics_profile=metrics_profile,
+        name=name,
+        namespace=namespace,
+        cluster=cluster,
+        priority=priority,
+        timeout=timeout,
+        changes=changes,
+    )
+    spec = raw["spec"]
     try:
         experiment = load_experiment_data(raw, source or "CLI experiment")
     except ValidationError:
@@ -196,4 +184,87 @@ def resolve_inputs(
         from ..replay.locking import seal_plans
 
         return seal_plans(plans, benchflow_image=benchflow_image)
+    return plans
+
+
+def _apply_selection(
+    raw: Any,
+    *,
+    model: str | list[str] | None = None,
+    deployment_profile: str | list[str] | None = None,
+    benchmark_profile: str | list[str] | None = None,
+    metrics_profile: str | list[str] | None = None,
+    name: str | None = None,
+    namespace: str | None = None,
+    cluster: str | None = None,
+    priority: int | None = None,
+    timeout: str | None = None,
+    changes: tuple[str, ...] = (),
+) -> str | None:
+    """Write command-line selections into an Experiment and return its cluster."""
+    if not isinstance(raw, dict) or raw.get("kind") != "Experiment":
+        raise ValidationError("Expected an Experiment or RunPlan document")
+    spec, metadata = raw.setdefault("spec", {}), raw.setdefault("metadata", {})
+    if not isinstance(spec, dict) or not isinstance(metadata, dict):
+        raise ValidationError("Experiment spec and metadata must be mappings")
+    for field, selected in (
+        ("model", {"name": model} if model else None),
+        ("deployment_profile", deployment_profile),
+        ("benchmark_profile", benchmark_profile),
+        ("metrics_profile", metrics_profile),
+        ("namespace", namespace),
+    ):
+        if selected is not None:
+            spec[field] = selected
+    if name:
+        metadata["name"] = name
+    elif not metadata.get("name") and model:
+        metadata["name"] = sanitize_name(model[0] if isinstance(model, list) else model)
+    if cluster:
+        cluster = resource_name(cluster, "cluster")
+        spec["target_cluster"] = {"kubeconfig_secret": cluster}
+    if priority is not None or timeout is not None:
+        execution = spec.setdefault("execution", {})
+        if not isinstance(execution, dict):
+            raise ValidationError("Experiment execution must be a mapping")
+        if priority is not None:
+            execution["priority"] = priority
+        if timeout is not None:
+            execution["timeout"] = timeout
+    patch_spec(spec, changes)
+    return cluster
+
+
+def create_experiment(
+    source: Path | None,
+    output: Path,
+    *,
+    profiles_dir: Path | None = None,
+    **selection: Any,
+) -> list[ResolvedRunPlan]:
+    """Write an Experiment that resolves with the given selections."""
+    if output.exists():
+        raise ValidationError(f"{output} already exists", code="conflict")
+    if selection.get("cluster") == "local":
+        raise ValidationError(
+            "An Experiment file names only remote targets. Pass --cluster local to "
+            "bflow experiment run instead."
+        )
+    document = (
+        read_mapping(source)
+        if source is not None
+        else {"apiVersion": "benchflow.io/v1alpha1", "kind": "Experiment"}
+    )
+    if document.get("kind") != "Experiment":
+        raise ValidationError("Start from an Experiment, not a resolved document")
+    document.setdefault("metadata", {})
+    _apply_selection(document, **selection)
+    text = yaml.safe_dump(document, sort_keys=False)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent) as directory:
+        # Resolve the bytes that will be kept, so the file is known to work.
+        candidate = Path(directory) / output.name
+        candidate.write_text(text, encoding="utf-8")
+        plans = resolve_inputs(candidate, profiles_dir=profiles_dir)
+        candidate.replace(output)
     return plans

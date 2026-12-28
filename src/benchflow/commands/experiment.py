@@ -10,7 +10,7 @@ from ..cluster import (
     get_current_namespace,
     transient_retry_limit,
 )
-from ..config.inputs import resolve_inputs
+from ..config.inputs import create_experiment, resolve_inputs
 from ..orchestration import (
     cancel_execution,
     execution_status,
@@ -142,6 +142,27 @@ def _resolve_cancel_targets(
 @click.group("experiment")
 def experiment_group():
     """Resolve profiles into RunPlans and manage their executions."""
+
+
+@experiment_group.command("create")
+@experiment_options
+@click.option(
+    "--output",
+    "-o",
+    required=True,
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="A new Experiment YAML file.",
+)
+@text_format
+def experiment_create(output, fmt, source, profiles_dir, run_plan_json, **selection):
+    """Write an Experiment from options, or from SOURCE with changes.
+
+    The file is written only if it resolves. Comments in SOURCE are not kept.
+    """
+    if run_plan_json is not None:
+        raise click.UsageError("A resolved RunPlan cannot become an Experiment.")
+    plans = create_experiment(source, output, profiles_dir=profiles_dir, **selection)
+    print_result({"path": str(output), **summarize_plans(plans)}, output, fmt)
 
 
 @experiment_group.command("validate")

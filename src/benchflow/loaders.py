@@ -10,7 +10,7 @@ from typing import Any
 
 from .llmd_layout import validate_repo_ref
 from .platforms.options import platform_options
-from .config.schema import validate_experiment_fields
+from .config.schema import REGISTRATION_FIELDS, validate_experiment_fields
 from .config.profiles import (
     AIPERF_REPORT_PROFILE,
     documents,
@@ -939,11 +939,7 @@ def load_experiment_data(raw: dict, path: Path | str = "experiment") -> Experime
 
     validate_experiment_fields(spec)
 
-    if set(spec.get("target_cluster") or {}) & {
-        "name",
-        "coordination_namespace",
-        "grafana_url",
-    }:
+    if REGISTRATION_FIELDS.intersection(spec.get("target_cluster") or {}):
         raise ValidationError(
             "Target registration controls the target name and coordination namespace"
         )

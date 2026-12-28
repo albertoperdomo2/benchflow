@@ -49,6 +49,10 @@ To see where vLLM workers spend time during a GuideLLM, AIPerf or AgentX run, en
 
 Deploy a model with a deployment profile, collect pod logs by label, or query Prometheus for a time range. The results use the same bundle as a managed experiment. A source install picks up the checkout’s `profiles/` overrides. Set `BENCHFLOW_PROFILES_DIR` to your catalog’s absolute path, or use `--profiles-dir` for one command. Hardware-specific tracing and KV fallback studies use an additional catalog. [Commands and required inputs](docs/site/concepts/execution.rst) · [Standalone examples](docs/site/guides/lifecycle.rst) · [Studies](studies/README.md)
 
+## Use it from a script or a coding agent
+
+Add `--format json` to read a result from stdout and a typed error from stderr. `bflow describe` lists every command and what it can change. `bflow skill install` teaches Claude Code and Codex the workflow. [Output, errors and exit codes](docs/site/reference/cli.rst)
+
 ## Documentation and development
 
 From a checkout, install the CLI with `python -m pip install -e .`. To produce a distributable wheel, use `python -m pip wheel --no-deps . -w dist`.

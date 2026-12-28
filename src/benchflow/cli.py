@@ -7,6 +7,7 @@ import click
 
 from .commands.bootstrap import bootstrap_command, cluster_group
 from .commands.errors import json_requested, report_error
+from .commands.describe import describe_command
 from .commands.deployment import deploy_group, platform_group
 from .commands.collection import collect
 from .commands.execution import benchmark
@@ -47,6 +48,7 @@ for group in (
     profiles_group,
     image_group,
     skill_group,
+    describe_command,
     internal_group,
 ):
     cli.add_command(group)

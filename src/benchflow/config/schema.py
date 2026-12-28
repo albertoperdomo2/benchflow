@@ -31,6 +31,9 @@ _PATCH_TYPES = {
     "target": ExperimentTargetSpec,
 }
 
+# Set by target registration, never by an Experiment.
+REGISTRATION_FIELDS = frozenset({"name", "coordination_namespace", "grafana_url"})
+
 
 def _child_type(parent: Any, key: str, path: str) -> Any:
     if parent is ProfilingSpec and key == "profiling_ranges":
@@ -90,6 +93,55 @@ def _check_mapping(
         raise ValidationError(f"Expected a boolean for {path}")
     elif int in candidates and str not in candidates and type(value) is not int:
         raise ValidationError(f"Expected an integer for {path}")
+
+
+def _type_name(expected: Any) -> str:
+    if expected is Any:
+        return "any"
+    if get_origin(expected) is UnionType:
+        names = [_type_name(t) for t in get_args(expected) if t is not type(None)]
+        return " or ".join(names)
+    if get_origin(expected) is list:
+        return f"list of {_type_name(get_args(expected)[0])}"
+    if get_origin(expected) is dict or is_dataclass(expected):
+        return "mapping"
+    return {str: "string", int: "integer", bool: "boolean", float: "number"}.get(
+        expected, getattr(expected, "__name__", str(expected))
+    )
+
+
+def _leaf_fields(expected: Any, path: str) -> dict[str, str]:
+    for candidate in (expected, *get_args(expected)):
+        if is_dataclass(candidate):
+            fields: dict[str, str] = {}
+            for name, child in get_type_hints(candidate).items():
+                if not name.startswith("_"):
+                    fields |= _leaf_fields(child, f"{path}.{name}")
+            return fields
+    if get_origin(expected) is dict:
+        return {f"{path}.NAME": _type_name(get_args(expected)[1])}
+    return {path: _type_name(expected)}
+
+
+_FIELD_NOTES = {
+    "overrides.runtime.vllm_args": "replaces the arguments of the profile",
+    "overrides.runtime.vllm_extra_args": "appended to the arguments of the profile",
+}
+
+
+def settable_fields() -> dict[str, str]:
+    """List the paths that --set accepts with the type of each value."""
+    fields: dict[str, str] = {}
+    for name, expected in _PATCH_TYPES.items():
+        if name == "model_overrides":
+            fields["model_overrides.MODEL"] = "the fields of overrides, for one model"
+        else:
+            fields |= _leaf_fields(expected, name)
+    for name in REGISTRATION_FIELDS:
+        del fields[f"target_cluster.{name}"]
+    for name, note in _FIELD_NOTES.items():
+        fields[name] += f", {note}"
+    return fields
 
 
 def validate_experiment_fields(spec: dict) -> None:

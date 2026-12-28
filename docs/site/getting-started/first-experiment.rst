@@ -30,6 +30,11 @@ direct vLLM deployment and a GuideLLM smoke benchmark.
    bflow experiment resolve smoke.yaml --format json > runplan.json
    bflow experiment render runplan.json > pipelinerun.yaml
 
+``bflow experiment create`` writes a file like this one from the same options as
+``experiment run``, and only if it resolves. Start from an existing Experiment by
+naming it, for example ``bflow experiment create smoke.yaml --name longer --timeout
+2h -o longer.yaml``.
+
 ``validate`` prints the settings that every run shares and, for a matrix, one
 row per run with only what differs. Check the GPU count and the offered load
 there, then the namespace and runtime image in the rendered manifest.

@@ -43,6 +43,14 @@ true when the same command can succeed later without a change. ``code`` is one o
 ``internal``
    BenchFlow has a bug. The traceback precedes the JSON line.
 
+.. rubric:: Discovery
+
+``bflow describe`` lists every command with its effect: ``read-only``,
+``writes-local``, ``changes-remote`` or ``destructive``. Name a command, such as
+``bflow describe experiment run``, for its arguments, options and the
+Experiment fields that ``--set`` accepts. Add ``--format json`` to read either
+from a program.
+
 .. rubric:: Exit codes
 
 ``0`` for success, ``1`` for a failure, ``2`` for wrong arguments, ``124`` when
