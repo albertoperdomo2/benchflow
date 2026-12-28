@@ -11,8 +11,24 @@ if TYPE_CHECKING:
     from .replay import ReplayLock
 
 
-class ValidationError(ValueError):
+class BenchFlowError(Exception):
+    """A failure with a stable code and, when one is known, the command to run next."""
+
+    code = "failed"
+
+    def __init__(
+        self, *args: object, code: str | None = None, next_command: str | None = None
+    ) -> None:
+        super().__init__(*args)
+        if code is not None:
+            self.code = code
+        self.next_command = next_command
+
+
+class ValidationError(BenchFlowError, ValueError):
     """Raised when a config document is malformed."""
+
+    code = "invalid_input"
 
 
 _CALL_RANGE_RE = re.compile(r"^\s*(\d+)\s*-\s*(\d+)\s*$")

@@ -12,6 +12,7 @@ from ..loaders import load_deployment_source
 from ..kube.executors import probe_endpoint
 from ..toolbox.model import download_cached_model, download_local_model
 from .inputs import plan_source_options, single_plan
+from .shared import print_path, text_format
 
 
 def _worker_source(
@@ -73,6 +74,7 @@ def model_group():
     default=True,
     help="Reuse weights already present at the destination.",
 )
+@text_format
 def download_command(
     source,
     run_plan_json,
@@ -86,6 +88,7 @@ def download_command(
     models_storage_path,
     skip_if_exists,
     bundle,
+    fmt,
 ):
     """Download weights to local storage or a target's models claim."""
     if (
@@ -128,23 +131,25 @@ def download_command(
             raise click.UsageError(
                 "Provide --models-storage-path for a local cache or select target storage, for example with --cluster or --models-pvc."
             )
-        click.echo(
+        print_path(
             download_local_model(
                 model,
                 models_storage_path=models_storage_path,
                 skip_if_exists=skip_if_exists,
-            )
+            ),
+            fmt,
         )
         return
     else:
         plan = _worker_source(source, run_plan_json, profiles_dir)
-    click.echo(
+    print_path(
         download_cached_model(
             plan,
             context=ExecutionContext(models_storage_path=models_storage_path),
             skip_if_exists=skip_if_exists,
             bundle=bundle,
-        )
+        ),
+        fmt,
     )
 
 

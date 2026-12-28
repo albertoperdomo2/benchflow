@@ -12,6 +12,7 @@ from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
 from typing import Any
 
+from .contracts.models import BenchFlowError
 from .ui import detail
 
 
@@ -41,8 +42,10 @@ _TRANSIENT_KUBERNETES_ERROR_MARKERS = (
 )
 
 
-class CommandError(RuntimeError):
+class CommandError(BenchFlowError, RuntimeError):
     """Raised when a required external command fails."""
+
+    code = "command_failed"
 
 
 _command_deadline: ContextVar[float | None] = ContextVar(
@@ -133,7 +136,7 @@ def retry_transient_kubernetes_operation(
 
 def require_command(name: str) -> None:
     if shutil.which(name) is None:
-        raise CommandError(f"required command not found: {name}")
+        raise CommandError(f"required command not found: {name}", code="missing_tool")
 
 
 def require_any_command(*names: str) -> str:
@@ -142,7 +145,9 @@ def require_any_command(*names: str) -> str:
         if path is not None:
             return name
     joined = ", ".join(names)
-    raise CommandError(f"none of the required commands are available: {joined}")
+    raise CommandError(
+        f"none of the required commands are available: {joined}", code="missing_tool"
+    )
 
 
 _selected_kubeconfig: ContextVar[str | None] = ContextVar(

@@ -9,6 +9,41 @@ These commands, options and defaults are generated from the installed
 A command's result goes to stdout. Progress, warnings, errors and the output
 of underlying tools go to stderr, so a script can read stdout directly.
 
+Commands that return a result accept ``--format json``. Stdout then holds that
+one JSON document. A result that is a saved input, such as a RunPlan, keeps its
+own schema. If a command fails, the last line of stderr is one JSON object:
+
+.. code-block:: json
+
+   {"error": {"code": "not_found", "message": "PipelineRun smoke-x in namespace team was not found", "retryable": false, "next": "bflow experiment list --namespace team"}}
+
+``next`` is the command that helps to continue, or ``null``. ``retryable`` is
+true when the same command can succeed later without a change. ``code`` is one of:
+
+``usage``
+   The arguments are wrong. The exit code is 2.
+``invalid_input``
+   An Experiment, profile, RunPlan or bundle is malformed.
+``not_found``
+   A named execution, release, profile or file does not exist.
+``conflict``
+   The object's current state does not allow the operation.
+``forbidden``, ``unauthorized``
+   The cluster refused the credentials or their permissions.
+``unavailable``, ``timeout``
+   The cluster could not be reached, or a wait ran out. Both are retryable.
+``missing_tool``
+   A required executable is not on ``PATH``.
+``command_failed``, ``failed``
+   The operation or an underlying tool reported a failure.
+``internal``
+   BenchFlow has a bug. The traceback precedes the JSON line.
+
+.. rubric:: Exit codes
+
+``0`` for success, ``1`` for a failure, ``2`` for wrong arguments and ``130``
+after an interrupt.
+
 .. rubric:: Environment defaults
 
 ``BENCHFLOW_PROFILES_DIR``

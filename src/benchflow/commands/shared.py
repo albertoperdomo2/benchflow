@@ -1,9 +1,10 @@
-"""Text output shared by the experiment and profile commands."""
+"""Result formats shared by every command."""
 
 from __future__ import annotations
 
 import json
 
+import click
 import yaml
 
 
@@ -15,6 +16,30 @@ def dump(data, output_format: str) -> str:
     if output_format == "json":
         return json.dumps(data, indent=2, sort_keys=True)
     return dump_yaml(data)
+
+
+def format_option(*choices: str):
+    """Offer the listed result formats. The first one is the default."""
+    return click.option(
+        "--format",
+        "fmt",
+        type=click.Choice(choices),
+        default=choices[0],
+        help="Result format on stdout. With json, a failure ends stderr with one JSON line.",
+    )
+
+
+text_format = format_option("text", "json")
+document_format = format_option("json", "yaml")
+
+
+def print_result(data: dict[str, object], text: object, fmt: str) -> None:
+    """Print the record a program reads, or the plain value a person or shell uses."""
+    click.echo(dump(data, fmt) if fmt == "json" else text)
+
+
+def print_path(path: object, fmt: str) -> None:
+    print_result({"path": str(path)}, path, fmt)
 
 
 def format_profile_list(entries: list[dict[str, object]]) -> str:

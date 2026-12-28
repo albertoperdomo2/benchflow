@@ -54,6 +54,14 @@ def _merge(parent: dict, child: dict) -> dict:
     return merged
 
 
+def unknown_profile(kind: str | None, name: str) -> ValidationError:
+    return ValidationError(
+        f"Unknown {kind or 'configuration'} profile: {name}",
+        code="not_found",
+        next_command="bflow profiles list" + (f" --kind {kind}" if kind else ""),
+    )
+
+
 @dataclass(frozen=True)
 class ProfileDocument:
     path: Path
@@ -229,7 +237,7 @@ def named_document(
         if doc_name == name
     ]
     if not matches:
-        raise ValidationError(f"Unknown {kind or 'configuration'} profile: {name}")
+        raise unknown_profile(kind, name)
     if len(matches) > 1:
         raise ValidationError(f"Profile {name!r} occurs in several kinds. Use --kind.")
     return matches[0]

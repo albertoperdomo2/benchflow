@@ -360,12 +360,18 @@ def _lookup(reference, namespace):
         ]
         if len(matches) != 1:
             raise ValidationError(
-                f"Expected one deployment named {release!r}, found {len(matches)}. Specify its execution namespace."
+                f"Expected one deployment named {release!r}, found {len(matches)}. Specify its execution namespace.",
+                code="conflict" if matches else "not_found",
+                next_command="bflow deploy list",
             )
         namespace = matches[0]["namespace"]
     owner = _get("configmap", _owner_name(release), namespace)
     if not owner:
-        raise ValidationError(f"Deployment {release!r} has no owner in {namespace!r}")
+        raise ValidationError(
+            f"Deployment {release!r} has no owner in {namespace!r}",
+            code="not_found",
+            next_command=f"bflow deploy list --namespace {namespace}",
+        )
     actual = _ref(owner)
     if snapshot and (
         actual.scope != snapshot.scope or actual.plan_digest != snapshot.plan_digest

@@ -9,6 +9,7 @@ from ..contracts import ResolvedRunPlan
 from ..contracts.deployment import DeploymentRequest
 from ..metrics.request import variables
 from .inputs import step_input, step_plan
+from .shared import print_path, text_format
 
 
 @click.group()
@@ -45,6 +46,7 @@ def _measurement(plan, deployment_ref, bundle):
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="Kubeconfig for collection by selector. Defaults to the current context.",
 )
+@text_format
 def artifacts(
     source,
     profiles_dir,
@@ -57,6 +59,7 @@ def artifacts(
     execution_name,
     selector,
     target_kubeconfig,
+    fmt,
 ):
     """Snapshot workload manifests and logs, or collect an execution's evidence."""
     from ..toolbox.artifacts import (
@@ -107,7 +110,7 @@ def artifacts(
                 benchmark_start_time=start,
                 benchmark_end_time=end,
             )
-    click.echo(result)
+    print_path(result, fmt)
 
 
 def _query_values(entries):
@@ -138,6 +141,7 @@ def _query_values(entries):
     help="Bind a variable used by the profile's PromQL. Repeat for multiple variables.",
 )
 @click.option("--metrics-request-json", hidden=True)
+@text_format
 def metrics(
     source,
     profiles_dir,
@@ -152,6 +156,7 @@ def metrics(
     release,
     query_value,
     metrics_request_json,
+    fmt,
 ):
     """Query Prometheus over an explicit time range or the window recorded in a bundle."""
     from ..config.inputs import resolve_metrics_profile
@@ -176,10 +181,11 @@ def metrics(
             raise click.UsageError(
                 "A target metrics request requires its sealed input and measurement window."
             )
-        click.echo(
+        print_path(
             collect_worker_metrics(
                 metrics_request_json, bundle=bundle, start=start, end=end
-            )
+            ),
+            fmt,
         )
         return
     if (source or run_plan_json is not None) and (custom or namespace):
@@ -194,10 +200,11 @@ def metrics(
     )
     run = _measurement(plan, deployment_ref, bundle)
     if isinstance(run, ResolvedRunPlan) and not custom:
-        click.echo(
+        print_path(
             collect_plan_metrics(
                 run, bundle=bundle, benchmark_start_time=start, benchmark_end_time=end
-            )
+            ),
+            fmt,
         )
         return
     if isinstance(plan, ResolvedRunPlan) and not metrics_profile:
@@ -219,7 +226,7 @@ def metrics(
         and "namespace" in variables(profile.spec.queries)
     ):
         namespace = default_namespace()
-    click.echo(
+    print_path(
         collect_profile_metrics(
             profile,
             bundle=bundle,
@@ -230,5 +237,6 @@ def metrics(
             start=start,
             end=end,
             deployment=plan,
-        )
+        ),
+        fmt,
     )

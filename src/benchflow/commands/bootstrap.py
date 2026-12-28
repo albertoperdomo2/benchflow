@@ -1,6 +1,5 @@
 """Install BenchFlow roles and manage registered targets."""
 
-import json
 from ipaddress import ip_address
 from pathlib import Path
 
@@ -9,6 +8,7 @@ import click
 from .. import bootstrap_roles as roles
 from ..kueue import DEFAULT_CONTROLLER_IMAGE
 from ..contracts.models import NamespaceResources, pvc_name, resource_name
+from .shared import document_format, dump
 
 
 def _control(ctx):
@@ -271,17 +271,19 @@ def register_command(
 
 
 @cluster_group.command("list")
+@document_format
 @click.pass_context
-def list_command(ctx):
+def list_command(ctx, fmt):
     """List target registrations."""
-    click.echo(json.dumps(roles.inventory(_control(ctx)), indent=2))
+    click.echo(dump(roles.inventory(_control(ctx)), fmt))
 
 
 @cluster_group.command("status")
+@document_format
 @click.pass_context
-def status_command(ctx):
+def status_command(ctx, fmt):
     """Show target registrations and reservations across onboarded namespaces."""
-    click.echo(json.dumps(roles.status(_control(ctx)), indent=2))
+    click.echo(dump(roles.status(_control(ctx)), fmt))
 
 
 @cluster_group.command("remove")

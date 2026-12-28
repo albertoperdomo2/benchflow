@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import sys
+import traceback
 
 import click
 
-from .cluster import CommandError
 from .commands.bootstrap import bootstrap_command, cluster_group
+from .commands.errors import json_requested, report_error
 from .commands.deployment import deploy_group, platform_group
 from .commands.collection import collect
 from .commands.execution import benchmark
@@ -16,8 +17,7 @@ from .commands.model import model_group, probe_command
 from .commands.profiles import profiles_group
 from .commands.results import bundle_group, report_group, mlflow_group
 from .commands.skill import skill_group
-from .contracts.models import ValidationError
-from .ui import error as ui_error
+from .contracts.models import BenchFlowError, ValidationError
 
 
 CONTEXT_SETTINGS = {
@@ -65,24 +65,22 @@ def _recorded_worker_plan(namespace: str, name: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     from .contracts.transport import local_worker_args
 
+    argv = sys.argv[1:] if argv is None else argv
+    as_json = json_requested(argv)
     try:
-        args = local_worker_args(
-            sys.argv[1:] if argv is None else argv, _recorded_worker_plan
-        )
+        args = local_worker_args(argv, _recorded_worker_plan)
         result = cli.main(args=args, prog_name="bflow", standalone_mode=False)
     except KeyboardInterrupt:
         return 130
     except click.Abort:
         return 130
-    except click.ClickException as exc:
-        exc.show()
-        return exc.exit_code
-    except FileNotFoundError as exc:
-        ui_error(str(exc))
-        return 1
-    except (CommandError, ValidationError) as exc:
-        ui_error(str(exc))
-        return 1
+    except (click.ClickException, FileNotFoundError, BenchFlowError) as exc:
+        return report_error(exc, as_json=as_json)
+    except Exception as exc:
+        if not as_json:
+            raise
+        traceback.print_exc()
+        return report_error(exc, as_json=True)
     return int(result or 0)
 
 

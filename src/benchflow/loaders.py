@@ -17,6 +17,7 @@ from .config.profiles import (
     file_document,
     named_document,
     read_mapping,
+    unknown_profile,
 )
 from .contracts.deployment import (
     DeploymentRequest,
@@ -1967,16 +1968,16 @@ class ProfileCatalog:
         try:
             return self.deployments[name]
         except KeyError as exc:
-            raise ValidationError(f"unknown deployment profile: {name}") from exc
+            raise unknown_profile("deployment", name) from exc
 
     def require_benchmark(self, name: str) -> BenchmarkProfile:
         try:
             return self.benchmarks[name]
         except KeyError as exc:
-            raise ValidationError(f"unknown benchmark profile: {name}") from exc
+            raise unknown_profile("benchmark", name) from exc
 
     def require_metrics(self, name: str) -> MetricsProfile:
         try:
             return self.metrics[name]
         except KeyError as exc:
-            raise ValidationError(f"unknown metrics profile: {name}") from exc
+            raise unknown_profile("metrics", name) from exc

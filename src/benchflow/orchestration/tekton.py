@@ -388,6 +388,14 @@ def render_matrix_pipelinerun(
     }
 
 
+def execution_not_found(namespace: str, name: str) -> CommandError:
+    return CommandError(
+        f"PipelineRun {name} in namespace {namespace} was not found",
+        code="not_found",
+        next_command=f"bflow experiment list --namespace {namespace}",
+    )
+
+
 def _get_pipelinerun(namespace: str, name: str) -> dict[str, Any] | None:
     client = require_any_command("oc", "kubectl")
 
@@ -803,9 +811,7 @@ class TektonOrchestrator:
         while True:
             payload = _get_pipelinerun(namespace, name)
             if payload is None:
-                raise CommandError(
-                    f"PipelineRun {name} in namespace {namespace} was not found"
-                )
+                raise execution_not_found(namespace, name)
             state = _pipelinerun_state(payload)
             pairs = _task_status_pairs(payload)
             spinner_frame = _SPINNER_FRAMES[spinner_index % len(_SPINNER_FRAMES)]
@@ -845,9 +851,7 @@ class TektonOrchestrator:
     def list_steps(self, namespace: str, name: str) -> list[str]:
         pipelinerun = _get_pipelinerun(namespace, name)
         if pipelinerun is None:
-            raise CommandError(
-                f"PipelineRun {name} in namespace {namespace} was not found"
-            )
+            raise execution_not_found(namespace, name)
         return _pipeline_task_names(pipelinerun)
 
     def logs(
@@ -862,9 +866,7 @@ class TektonOrchestrator:
     ) -> None:
         pipelinerun = _get_pipelinerun(namespace, name)
         if pipelinerun is None:
-            raise CommandError(
-                f"PipelineRun {name} in namespace {namespace} was not found"
-            )
+            raise execution_not_found(namespace, name)
 
         if all_logs:
             if tail is None and shutil.which("tkn") is not None:
@@ -902,7 +904,9 @@ class TektonOrchestrator:
         if step_name not in available_steps:
             choices = ", ".join(available_steps) or "<none>"
             raise ValidationError(
-                f"unknown step {step_name!r} for PipelineRun {name}; available steps: {choices}"
+                f"unknown step {step_name!r} for PipelineRun {name}; available steps: {choices}",
+                code="not_found",
+                next_command=f"bflow experiment logs {name} --namespace {namespace}",
             )
 
         taskruns = _taskruns_for_step(namespace, name, step_name)

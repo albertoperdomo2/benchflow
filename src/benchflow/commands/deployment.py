@@ -1,6 +1,5 @@
 """Public platform and deployment operations."""
 
-import json
 import time
 from pathlib import Path
 
@@ -15,6 +14,7 @@ from ..kube.executors import probe_endpoint
 from ..platforms import platform_for
 from ..platforms.request import request_for_profile, request_for_target
 from .inputs import plan_source_options, single_plan
+from .shared import document_format, dump, print_path, print_result, text_format
 
 
 _deployment_ref = click.option(
@@ -132,10 +132,11 @@ def deploy_group():
     type=click.Path(path_type=Path, file_okay=False),
     help="Directory for the rendered manifests.",
 )
-def deploy_render(output, **source):
+@text_format
+def deploy_render(output, fmt, **source):
     """Render reviewable manifests for a model and deployment profile, Experiment or RunPlan."""
     plan = _serving_input("render", **source)
-    click.echo(lifecycle.render_deployment(plan, output))
+    print_path(lifecycle.render_deployment(plan, output), fmt)
 
 
 @deploy_group.command("apply")
@@ -147,7 +148,8 @@ def deploy_render(output, **source):
     help="Directory for the deployment reference and rendered manifests.",
 )
 @click.option("--execution-name", default="", hidden=True)
-def deploy_apply(bundle, execution_name, **source):
+@text_format
+def deploy_apply(bundle, execution_name, fmt, **source):
     """Acquire capacity and create a separately identifiable deployment."""
     plan = _serving_input("apply", **source)
     if execution_name and isinstance(plan, DeploymentRequest):
@@ -158,7 +160,7 @@ def deploy_apply(bundle, execution_name, **source):
         reference=ref,
         execution_name=execution_name,
     )
-    click.echo(ref)
+    print_path(ref, fmt)
 
 
 def _release_reference(release, deployment_ref):
@@ -179,7 +181,10 @@ def _release_reference(release, deployment_ref):
     default=7200,
     help="Total seconds for readiness and every endpoint probe.",
 )
-def deploy_wait(release, deployment_ref, bundle, run_plan_json, namespace, timeout):
+@text_format
+def deploy_wait(
+    release, deployment_ref, bundle, run_plan_json, namespace, timeout, fmt
+):
     """Wait for Kubernetes readiness and probe the serving endpoint."""
     deadline = time.monotonic() + timeout
     ref = _release_reference(release, deployment_ref)
@@ -201,14 +206,15 @@ def deploy_wait(release, deployment_ref, bundle, run_plan_json, namespace, timeo
     endpoint = probe_endpoint(plan, timeout_seconds=remaining, bundle=bundle)
     if ref:
         lifecycle.confirm_ready(ref, namespace)
-    click.echo(endpoint)
+    print_result({"endpoint": endpoint}, endpoint, fmt)
 
 
 @deploy_group.command("list")
 @click.option("--namespace", default=None, help="Filter by execution namespace.")
-def deploy_list(namespace):
+@document_format
+def deploy_list(namespace, fmt):
     """List deployment references, including partial deployments and held reservations."""
-    click.echo(json.dumps(lifecycle.list_deployments(namespace), indent=2))
+    click.echo(dump(lifecycle.list_deployments(namespace), fmt))
 
 
 @deploy_group.command("delete")
@@ -231,28 +237,26 @@ def platform_group():
 @platform_group.command("status")
 @_installed_platform_options
 @click.option("--deployment-profile", hidden=True)
-def platform_status(**source):
+@document_format
+def platform_status(fmt, **source):
     """Read the installed setup key and confirmed setup state from the target."""
-    click.echo(
-        json.dumps(
-            lifecycle.platform_status(_serving_input("status", **source)), indent=2
-        )
-    )
+    click.echo(dump(lifecycle.platform_status(_serving_input("status", **source)), fmt))
 
 
 @platform_group.command("setup")
 @_serving_options
 @click.option("--execution-name", default="", hidden=True)
-def platform_setup(execution_name, **source):
+@document_format
+def platform_setup(execution_name, fmt, **source):
     """Install or reuse the platform under a setup-key reservation."""
     click.echo(
-        json.dumps(
+        dump(
             lifecycle.platform_operation(
                 _serving_input("setup", **source),
                 "setup",
                 execution_name=execution_name,
             ),
-            indent=2,
+            fmt,
         )
     )
 
@@ -263,13 +267,14 @@ def platform_setup(execution_name, **source):
     "--deployment-profile",
     help="Only remove the platform family selected by this profile.",
 )
-def platform_teardown(**source):
+@document_format
+def platform_teardown(fmt, **source):
     """Drain other reservations and remove the installed platform."""
     click.echo(
-        json.dumps(
+        dump(
             lifecycle.platform_operation(
                 _serving_input("teardown", **source), "teardown"
             ),
-            indent=2,
+            fmt,
         )
     )

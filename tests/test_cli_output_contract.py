@@ -12,7 +12,8 @@ from click.testing import CliRunner
 from benchflow import cluster
 from benchflow.cli import cli, main
 from benchflow.cluster import CommandError
-from benchflow.commands import deployment
+from benchflow.commands import deployment, experiment
+from benchflow.contracts import ValidationError
 from benchflow.orchestration import service, tekton
 from benchflow.orchestration.templates import packaged_pipeline_specs
 from benchflow.ui import detail, step, success
@@ -212,3 +213,127 @@ def test_every_public_option_is_described():
         if isinstance(option, click.Option) and not option.hidden and not option.help
     ]
     assert not missing
+
+
+def _error(capsys, *args, code=1):
+    assert main(list(args)) == code
+    captured = capsys.readouterr()
+    return captured.out, json.loads(captured.err.splitlines()[-1])["error"]
+
+
+def test_a_failure_requested_as_json_names_its_kind_and_the_next_command(
+    monkeypatch, capsys
+):
+    monkeypatch.setattr(tekton, "_get_pipelinerun", lambda *_: None)
+    monkeypatch.setattr(service, "_pending_execution_summary", lambda *_: None)
+    arguments = ("experiment", "logs", "missing", "--namespace", "team")
+    out, error = _error(capsys, *arguments, "--format", "json")
+    assert out == ""
+    assert error == {
+        "code": "not_found",
+        "message": "PipelineRun missing in namespace team was not found",
+        "retryable": False,
+        "next": "bflow experiment list --namespace team",
+    }
+    assert main(list(arguments)) == 1
+    text = capsys.readouterr().err
+    assert "was not found" in text and "Next: bflow experiment list" in text
+
+
+def test_usage_errors_are_typed_even_before_the_format_option_is_parsed(capsys):
+    out, error = _error(capsys, "experiment", "list", "--nope", "--format=json", code=2)
+    assert out == ""
+    assert error["code"] == "usage" and "--nope" in error["message"]
+    assert error["next"] == "bflow experiment list --help"
+
+
+@pytest.mark.parametrize(
+    "failure, code, retryable",
+    [
+        (CommandError("oc: connection refused"), "unavailable", True),
+        (CommandError("timed out waiting for remote job x"), "timeout", True),
+        (
+            CommandError('Error from server (Forbidden): pods is forbidden: User "a"'),
+            "forbidden",
+            False,
+        ),
+        (CommandError("make: *** [all] Error 2"), "command_failed", False),
+        (ValidationError("bad field"), "invalid_input", False),
+        (FileNotFoundError("skopeo"), "not_found", False),
+        (KeyError("surprise"), "internal", False),
+    ],
+)
+def test_failures_have_stable_codes(failure, code, retryable, monkeypatch, capsys):
+    def fail(*_, **__):
+        raise failure
+
+    monkeypatch.setattr(deployment.lifecycle, "list_deployments", fail)
+    out, error = _error(capsys, "deploy", "list", "--format", "json")
+    assert out == ""
+    assert (error["code"], error["retryable"]) == (code, retryable)
+
+
+def test_an_unexpected_exception_keeps_its_traceback(monkeypatch, capsys):
+    def fail(*_, **__):
+        raise KeyError("surprise")
+
+    monkeypatch.setattr(deployment.lifecycle, "list_deployments", fail)
+    with pytest.raises(KeyError):
+        main(["deploy", "list"])
+    assert main(["deploy", "list", "--format", "json"]) == 1
+    assert "Traceback" in capsys.readouterr().err
+
+
+def test_submission_and_cancellation_return_records(monkeypatch, capsys):
+    monkeypatch.setattr(experiment, "render_rerun", lambda *_, **__: {"metadata": {}})
+    monkeypatch.setattr(experiment, "submit_execution_manifest", lambda *_: "run-2")
+    arguments = ["experiment", "rerun", "run", "--namespace", "team"]
+    assert main(arguments) == 0
+    assert capsys.readouterr().out == "run-2\n"
+    assert main([*arguments, "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"name": "run-2", "namespace": "team"}
+
+    monkeypatch.setattr(
+        experiment, "_resolve_cancel_targets", lambda *_, **__: [{"name": "run-2"}]
+    )
+    monkeypatch.setattr(experiment, "cancel_execution", lambda *_: None)
+    assert main(["experiment", "cancel", "x", "--namespace", "team"]) == 0
+    assert capsys.readouterr().out == "run-2\n"
+    assert (
+        main(["experiment", "cancel", "x", "--namespace", "team", "--format=json"]) == 0
+    )
+    assert json.loads(capsys.readouterr().out)["cancelled"] == ["run-2"]
+
+
+def _public_commands(group, prefix=()):
+    for name, command in group.commands.items():
+        if command.hidden:
+            continue
+        if isinstance(command, click.Group):
+            yield from _public_commands(command, (*prefix, name))
+        else:
+            yield " ".join((*prefix, name)), command
+
+
+def test_every_command_with_a_result_offers_json():
+    without = {
+        name
+        for name, command in _public_commands(cli)
+        if not any(
+            option.name == "fmt" and "json" in option.type.choices
+            for option in command.params
+        )
+    }
+    # These act and report only through their exit code.
+    assert without == {
+        "bootstrap control-plane",
+        "bootstrap namespace",
+        "bootstrap target",
+        "cluster register",
+        "cluster remove",
+        "deploy delete",
+        # Replaced by later results in this file as they gain a record.
+        "experiment validate",
+        "experiment watch",
+        "report compare",
+    }

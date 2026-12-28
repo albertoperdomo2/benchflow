@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -10,6 +9,7 @@ from pathlib import Path
 import click
 
 from .inputs import profile_option
+from .shared import document_format, dump, print_path, print_result, text_format
 from ..benchmarks.registry import TOOLS
 from ..bundle import import_results, load_bundle
 
@@ -51,16 +51,18 @@ def bundle_group() -> None:
 @click.option(
     "--tp", type=click.IntRange(min=1), help="Tensor parallelism per replica."
 )
-def bundle_init(raw_output: Path, output: Path, **metadata: object) -> None:
+@text_format
+def bundle_init(raw_output: Path, output: Path, fmt: str, **metadata: object) -> None:
     """Copy raw benchmark output into a layout-v1 bundle."""
-    click.echo(import_results(raw_output, output, **metadata))
+    print_path(import_results(raw_output, output, **metadata), fmt)
 
 
 @bundle_group.command("validate")
 @click.argument("bundle", type=_DIRECTORY)
-def bundle_validate(bundle: Path) -> None:
+@document_format
+def bundle_validate(bundle: Path, fmt: str) -> None:
     """Validate the manifest and evidence, or inspect a legacy results directory."""
-    click.echo(json.dumps(load_bundle(bundle).to_dict(), indent=2))
+    click.echo(dump(load_bundle(bundle).to_dict(), fmt))
 
 
 @bundle_group.command(
@@ -73,7 +75,8 @@ def bundle_validate(bundle: Path) -> None:
     required=True,
     type=click.Path(exists=True, file_okay=False, path_type=Path),
 )
-def bundle_compare_replays_command(directories: tuple[Path, ...]) -> None:
+@document_format
+def bundle_compare_replays_command(directories: tuple[Path, ...], fmt: str) -> None:
     from ..benchmark.replay import compare_replays
 
     try:
@@ -82,7 +85,7 @@ def bundle_compare_replays_command(directories: tuple[Path, ...]) -> None:
         raise click.ClickException(
             f"Replay evidence is missing or malformed: {exc}"
         ) from exc
-    click.echo(json.dumps(result, indent=2))
+    click.echo(dump(result, fmt))
     if not result["valid"]:
         raise click.ClickException("Replay arms are not a valid controlled comparison")
 
@@ -111,6 +114,7 @@ def report_group() -> None:
     "--profile", help="Report-metrics profile name or file for AIPerf/AgentX panels."
 )
 @profile_option
+@text_format
 def report_run_command(
     bundle: Path,
     output: Path | None,
@@ -118,6 +122,7 @@ def report_run_command(
     figures_dir: Path | None,
     profile: str | None,
     profiles_dir: Path | None,
+    fmt: str,
 ) -> None:
     """Plot results and diagnostics from the evidence present in one bundle."""
     from ..reporting.post_run import generate_post_run_reports
@@ -130,13 +135,19 @@ def report_run_command(
         profile=_metrics_profile(profile, profiles_dir),
         profiles_dir=profiles_dir,
     )
-    for result in (reports.benchmark, reports.tracing, reports.profiling):
-        if result is not None:
-            click.echo(result)
+    paths = [
+        path
+        for path in (reports.benchmark, reports.tracing, reports.profiling)
+        if path is not None
+    ]
+    if figures_dir is not None and not reports.errors:
+        paths.append(figures_dir / "figures.pdf")
+    if paths or fmt == "json":
+        print_result(
+            {"paths": [str(path) for path in paths]}, "\n".join(map(str, paths)), fmt
+        )
     if reports.errors:
         raise click.ClickException("\n".join(reports.errors))
-    if figures_dir is not None:
-        click.echo(figures_dir / "figures.pdf")
 
 
 @report_group.command("compare")
@@ -194,17 +205,22 @@ def report_compare_command(
     help="Report-metrics profile name or file. The default plots all archived queries.",
 )
 @profile_option
+@text_format
 def report_metrics_command(
     bundles: tuple[Path, ...],
     output: Path,
     profile: str | None,
     profiles_dir: Path | None,
+    fmt: str,
 ) -> None:
     """Plot collected Prometheus metrics from one or more local bundles."""
     from ..reporting.metrics import report_metrics
 
-    click.echo(
-        report_metrics(bundles, output, profile=_metrics_profile(profile, profiles_dir))
+    print_path(
+        report_metrics(
+            bundles, output, profile=_metrics_profile(profile, profiles_dir)
+        ),
+        fmt,
     )
 
 
@@ -250,7 +266,8 @@ def mlflow_group():
     show_default=True,
     help="MLflow experiment that receives the run.",
 )
-def mlflow_publish(bundle: Path, tracking_uri: str, experiment: str) -> None:
+@text_format
+def mlflow_publish(bundle: Path, tracking_uri: str, experiment: str, fmt: str) -> None:
     """Publish a local bundle and print its MLflow run ID. Rerun to resume."""
     from mlflow.exceptions import MlflowException
 
@@ -264,7 +281,7 @@ def mlflow_publish(bundle: Path, tracking_uri: str, experiment: str) -> None:
             )
     except MlflowException as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(run_id)
+    print_result({"run_id": run_id}, run_id, fmt)
 
 
 @mlflow_group.command("download")
@@ -277,13 +294,14 @@ def mlflow_publish(bundle: Path, tracking_uri: str, experiment: str) -> None:
     help="A new or empty bundle directory.",
 )
 @_tracking_option
-def mlflow_download(run_id: str, output: Path, tracking_uri: str) -> None:
+@text_format
+def mlflow_download(run_id: str, output: Path, tracking_uri: str, fmt: str) -> None:
     """Download a new or historical MLflow run as a local bundle."""
     from mlflow.exceptions import MlflowException
 
     from ..mlflow import download_bundle
 
     try:
-        click.echo(download_bundle(run_id, output, tracking_uri=tracking_uri))
+        print_path(download_bundle(run_id, output, tracking_uri=tracking_uri), fmt)
     except MlflowException as exc:
         raise click.ClickException(str(exc)) from exc

@@ -50,7 +50,12 @@ from .matrix_results import print_matrix_results_summary
 from ..ui import detail, step, success, warning
 from ..contracts.transport import run_plan_argument
 from .templates import recorded_pipeline_name
-from .tekton import TektonOrchestrator, cancellation_requested, pipeline_parameter
+from .tekton import (
+    TektonOrchestrator,
+    cancellation_requested,
+    execution_not_found,
+    pipeline_parameter,
+)
 
 DEFAULT_EXECUTION_NAME = "benchflow-e2e"
 DEFAULT_MATRIX_EXECUTION_NAME = "benchflow-matrix"
@@ -267,15 +272,13 @@ def _ensure_execution_exists(namespace: str, name: str) -> None:
         _TEKTON.get(namespace, name) is None
         and _pending_execution_summary(namespace, name) is None
     ):
-        raise CommandError(
-            f"no BenchFlow execution named {name!r} found in {namespace}"
-        )
+        raise execution_not_found(namespace, name)
 
 
 def get_execution(namespace: str, name: str) -> dict[str, Any]:
     payload = _TEKTON.get(namespace, name)
     if payload is None:
-        raise CommandError(f"PipelineRun {name} in namespace {namespace} was not found")
+        raise execution_not_found(namespace, name)
     return payload
 
 
@@ -286,7 +289,7 @@ def summarize_execution(namespace: str, name: str) -> dict[str, Any]:
     pending = _pending_execution_summary(namespace, name)
     if pending is not None:
         return pending
-    raise CommandError(f"PipelineRun {name} in namespace {namespace} was not found")
+    raise execution_not_found(namespace, name)
 
 
 def cancel_execution(namespace: str, name: str) -> None:
@@ -299,9 +302,7 @@ def cancel_execution(namespace: str, name: str) -> None:
         return
     workload = reservation_workload_by_execution_name(namespace, name)
     if workload is None:
-        raise CommandError(
-            f"no BenchFlow execution named {name!r} found in {namespace}"
-        )
+        raise execution_not_found(namespace, name)
     request_reservation_cancellation(namespace, workload)
 
 
