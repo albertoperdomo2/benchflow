@@ -864,6 +864,64 @@ def test_native_exit_does_not_wait_for_archive_transfer(plan, tmp_path, monkeypa
     )
 
 
+@pytest.mark.parametrize("window_ends_first", [True, False])
+def test_only_the_sampling_window_must_end_before_the_load(
+    plan, tmp_path, monkeypatch, window_ends_first
+):
+    from threading import Event
+
+    import benchflow.profiling.py_spy_report as report
+
+    plan.execution.profiling.start_delay_seconds = 0
+    session = py_spy.PySpySession(plan, tmp_path)
+    target = {
+        "pod": "m",
+        "container": "model",
+        "uid": "1",
+        "ready": True,
+        "restart_count": 0,
+    }
+    session.targets = [target]
+    (session.output / "m").mkdir(parents=True)
+    recording, load_ended = Event(), Event()
+    capture = {}
+
+    def rpc(_target, args, **_):
+        if "record" in args:
+            if window_ends_first:
+                capture["interrupt_sent_at"] = py_spy.now()
+            recording.set()
+            assert load_ended.wait(3)
+            capture.setdefault("interrupt_sent_at", py_spy.now())
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def copy(*_args, **_kwargs):
+        (session.output / "m/capture.json").write_text(json.dumps(capture))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(session, "_exec", rpc)
+    monkeypatch.setattr(session, "_discover", lambda: [target])
+    monkeypatch.setattr(py_spy, "run_command", copy)
+    monkeypatch.setattr(
+        report,
+        "analyze_capture",
+        lambda _: {"started_at": "a", "stopped_at": "b", "processes": [{}]},
+    )
+    session.start()
+    assert recording.wait(3)
+    session.end()
+    load_ended.set()
+    if window_ends_first:
+        session.finish("end")
+    else:
+        with pytest.raises(CommandError, match="capture failed"):
+            session.finish("end")
+    summary = json.loads((session.output / "summary.json").read_text())
+    assert summary["status"] == ("complete" if window_ends_first else "failed")
+    if not window_ends_first:
+        assert "before the sampling window ended" in summary["captures"][0]["error"]
+
+
 def test_capture_discovery_confirms_release_marker_and_pod_readiness(
     plan, tmp_path, monkeypatch
 ):

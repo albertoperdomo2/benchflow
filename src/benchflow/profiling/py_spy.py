@@ -8,6 +8,7 @@ import threading
 import time
 from contextvars import copy_context
 from dataclasses import replace
+from datetime import datetime
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,6 +24,7 @@ from ..cluster import (
 from ..contracts import ResolvedRunPlan, ValidationError
 from ..contracts.deployment import DeploymentSource
 from ..contracts.endpoint import TARGET_SOURCE_TAG, plan_targets_external
+from ..json_io import read_object
 from ..runtime_images import is_inference_sim_image
 from ..ui import detail
 from .py_spy_capture import DATA, now
@@ -343,6 +345,18 @@ class PySpySession:
             f"Scheduled py-spy capture {self.plan.execution.profiling.start_delay_seconds}s after load-generator launch"
         )
 
+    def _window_outlived_load(self, directory: Path) -> bool:
+        """Exporting a finished window may outlive the load. Sampling may not."""
+        if not self.cancel.is_set():
+            return False
+        capture = read_object(directory / "capture.json")
+        window_ended_at = capture.get("interrupt_sent_at")
+        if not window_ended_at or not self.load_ended_at:
+            return True
+        return datetime.fromisoformat(window_ended_at) > datetime.fromisoformat(
+            self.load_ended_at
+        )
+
     def _capture(self, target: dict) -> dict:
         directory = self.output / target["pod"]
         record = {**target, "status": "failed"}
@@ -361,11 +375,7 @@ class PySpySession:
                 ],
                 timeout=spec.duration_seconds + 90,
             )
-            if self.cancel.is_set():
-                record["error"] = (
-                    "load generator exited before py-spy confirmed its complete capture"
-                )
-            elif result.returncode:
+            if result.returncode:
                 record["error"] = "py-spy record failed; see record.log and exec.log"
             (directory / "exec.log").write_text(result.stdout + result.stderr)
         except Exception as exc:
@@ -397,6 +407,10 @@ class PySpySession:
             try:
                 from .py_spy_report import analyze_capture
 
+                if self._window_outlived_load(directory):
+                    raise CommandError(
+                        "load generator exited before the sampling window ended"
+                    )
                 summary = analyze_capture(directory)
                 record.update(
                     {
