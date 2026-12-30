@@ -682,14 +682,24 @@ def _workload_status_summary(workload: dict[str, Any]) -> tuple[str, bool, bool,
             False,
             "Waiting for the BenchFlow target admission check. Refresh the target registration if the ClusterQueue predates zero-GPU checks.",
         )
+    # Kueue explains a wait for GPUs here, before any admission check runs.
+    quota = next(
+        (
+            str(condition.get("message") or "")
+            for condition in status.get("conditions", []) or []
+            if condition.get("type") == "QuotaReserved"
+            and condition.get("status") == "False"
+        ),
+        "",
+    )
     for check_state in status.get("admissionChecks", []) or []:
         state = str(check_state.get("state") or "")
         message = str(check_state.get("message") or "")
         if state == "Rejected":
             return ("Rejected", True, False, message)
         if state in {"Ready", "Retry", "Pending"}:
-            return ("Queued", False, False, message)
-    return ("Queued", False, False, "")
+            return ("Queued", False, False, message or quota)
+    return ("Queued", False, False, quota)
 
 
 def summarize_reservation_workload(workload: dict[str, Any]) -> ExecutionSummary:

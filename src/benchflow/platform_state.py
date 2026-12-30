@@ -156,6 +156,24 @@ def validate_teardown_ownership(state: dict) -> None:
                 invalid(field)
 
 
+def records_ownership(state: dict[str, Any]) -> bool:
+    """Whether a setup created anything that a resume or a teardown must handle."""
+    return any(
+        value
+        for field, value in state.items()
+        if field.endswith("_managed")
+        or field
+        in {
+            "operator_namespace_created",
+            "gateway_crds_created",
+            "patched_istio_crds",
+            "restorable_manifests",
+            "shared_services",
+            "lmcache",
+        }
+    )
+
+
 def teardown_state_digest(record: dict) -> str:
     """Pin the recorded ownership that a target-only teardown may remove."""
     state = record.get("setup_state") or {}

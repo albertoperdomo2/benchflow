@@ -117,7 +117,12 @@ class BootstrapContext:
             output = (result.stderr or result.stdout or "").strip()
             last_output = output
 
-            if retry and self._is_connectivity_error(output) and attempt < attempts:
+            # Concurrent onboardings can create the same shared object between the
+            # read and the write of an apply. Applying again updates it.
+            transient = self._is_connectivity_error(output) or (
+                "apply" in argv and "(AlreadyExists)" in output
+            )
+            if retry and transient and attempt < attempts:
                 current = description or "running command"
                 warning(
                     f"Transient cluster API error while {current}; retrying ({attempt}/{attempts})..."

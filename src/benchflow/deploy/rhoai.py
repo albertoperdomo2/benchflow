@@ -87,7 +87,11 @@ def _status_snapshot(payload: dict[str, object]) -> tuple[bool, str, str]:
             if condition.get("type") != "Ready":
                 continue
             ready = str(condition.get("status", "")).lower() == "true"
-            reason = str(condition.get("reason") or condition.get("message") or "")
+            reason = ": ".join(
+                str(condition[field])
+                for field in ("reason", "message")
+                if condition.get(field)
+            )
             break
     return ready, url, reason
 

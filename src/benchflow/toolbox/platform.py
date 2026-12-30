@@ -15,6 +15,7 @@ from ..platform_state import (
     load_cluster_platform_state,
     persist_cluster_platform_state,
     platform_prepare_lock,
+    records_ownership,
     setup_key_for_plan,
     teardown_state_digest,
     validate_teardown_ownership,
@@ -189,6 +190,12 @@ def setup_platform(
                 )
                 installed_key = str(cluster_state.get("installed_key") or "").strip()
                 installed_setup_state = dict(cluster_state.get("setup_state") or {})
+                if installed_setup_state.get("installing") and not records_ownership(
+                    installed_setup_state
+                ):
+                    # The setup failed before it changed the cluster. It must not
+                    # block the runs of other teams.
+                    installed_setup_state = {}
 
                 if (
                     plan.deployment.platform == "llm-d"

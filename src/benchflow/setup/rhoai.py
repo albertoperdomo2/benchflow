@@ -931,7 +931,8 @@ def teardown_rhoai(plan: ResolvedRunPlan | None, state: dict[str, Any]) -> None:
         )
 
     csv_name = str(state.get("operator_csv_name") or "").strip()
-    if csv_name:
+    # Earlier versions also recorded the CSV of an operator they did not install.
+    if csv_name and state.get("operator_subscription_managed"):
         step(f"Removing CSV {csv_name}")
         run_command(
             [

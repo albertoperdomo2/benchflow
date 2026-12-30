@@ -95,7 +95,15 @@ class GpuUsage:
 
 def _pod_release(pod):
     meta = pod["metadata"]
-    release = meta.get("labels", {}).get(POD_RELEASE)
+    labels = meta.get("labels", {})
+    release = labels.get(POD_RELEASE)
+    if not release:
+        # RHOAI creates these pods itself and names them after its own resource,
+        # which BenchFlow names after the release.
+        if labels.get("app.kubernetes.io/part-of") == "llminferenceservice":
+            release = labels.get("app.kubernetes.io/name")
+        else:
+            release = labels.get("serving.kserve.io/inferenceservice")
     return (meta["namespace"], release) if release else None
 
 

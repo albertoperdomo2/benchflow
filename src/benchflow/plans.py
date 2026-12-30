@@ -309,6 +309,21 @@ def _validate_runtime_volume_mounts(runtime: RuntimeSpec) -> None:
         mount_paths[mount_path] = source
 
 
+def _release_max_length(plan: DeploymentSource) -> int:
+    """Longest scoped release name that the platform can serve in this namespace."""
+    limit = _MATRIX_RELEASE_MAX_LENGTH
+    if plan.deployment.target.resource_kind == "InferenceService":
+        # KServe publishes the DNS label RELEASE-predictor-NAMESPACE.
+        namespace = plan.deployment.namespace
+        limit = min(limit, 63 - len(f"-predictor-{namespace}"))
+        if limit < 16:
+            raise ValidationError(
+                f"Workload namespace {namespace!r} is too long for an RHOAI "
+                "InferenceService; use at most 36 characters"
+            )
+    return limit
+
+
 def _release_name_for(experiment: Experiment) -> str:
     child_index = str(
         (experiment.metadata.labels or {}).get(_MATRIX_CHILD_INDEX_LABEL) or ""
@@ -514,7 +529,7 @@ def scope_matrix_child_release(
     suffix = f"-{scope}"
     prefix = sanitize_name(
         previous_release,
-        max_length=max(1, _MATRIX_RELEASE_MAX_LENGTH - len(suffix)),
+        max_length=_release_max_length(plan) - len(suffix),
     )
     release_name = f"{prefix}{suffix}"
     scoped_target = deployment_target(
@@ -569,7 +584,7 @@ def scope_execution_release(
     suffix = f"-{scope}"
     prefix = sanitize_name(
         base_release,
-        max_length=max(1, _MATRIX_RELEASE_MAX_LENGTH - len(suffix)),
+        max_length=_release_max_length(plan) - len(suffix),
     )
     release_name = f"{prefix}{suffix}"
     scoped_target = deployment_target(
@@ -1097,7 +1112,7 @@ def validate_serving_instrumentation(
             ):
                 raise ValidationError(
                     "RHOAI tracing is currently supported only by deployment "
-                    "profile rhoai-distributed-default-tracing"
+                    "profile rhoai-distributed-default-tracing on RHOAI-3.5.0"
                 )
     if metrics.tracing.enabled() and existing_target:
         raise ValidationError(
