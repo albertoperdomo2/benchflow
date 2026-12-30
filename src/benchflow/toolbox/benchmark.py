@@ -250,13 +250,12 @@ def run_plan_benchmark(
         if isinstance(plan, EndpointBenchmark):
             result = local(plan)
         else:
-            from ..kube.executors import select_executor
+            from ..kube.executors import select_endpoint_executor
             from ..remote_jobs import remote_run_plan_json
 
-            executor = select_executor(
+            executor = select_endpoint_executor(
                 plan,
                 require_replay_cache=True,
-                network=True,
                 endpoint=(None if sealed and not claim else target_url or None),
                 target_api=_requires_target_capture(plan),
             )

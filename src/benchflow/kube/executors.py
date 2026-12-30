@@ -445,6 +445,28 @@ def select_executor(
     )
 
 
+def select_endpoint_executor(
+    plan: DeploymentSource, *, endpoint: str | None = None, **options
+) -> LocalExecutor | TargetJobExecutor:
+    """Choose where the serving endpoint is reachable, discovering it when needed."""
+    executor = select_executor(plan, network=True, endpoint=endpoint, **options)
+    on_target = select_executor(
+        plan, network=True, endpoint="http://service.namespace.svc", **options
+    )
+    if (
+        endpoint
+        or plan.deployment.target.discovery == "static"
+        or not isinstance(on_target, TargetJobExecutor)
+        or isinstance(executor, TargetJobExecutor)
+    ):
+        return executor
+    with target_plan(plan) as scoped:
+        discovered = resolve_target_base_url(
+            scoped.deployment.target, scoped.deployment.namespace
+        )
+    return on_target if endpoint_is_internal(plan, discovered) else executor
+
+
 def probe_endpoint(
     plan: DeploymentSource,
     *,
@@ -462,6 +484,9 @@ def probe_endpoint(
         url = resolve_target_base_url(
             scoped.deployment.target, scoped.deployment.namespace
         )
+        # The platform can publish an address that exists only on the target.
+        if endpoint_is_internal(plan, url):
+            executor = select_executor(plan, network=True, endpoint=url)
 
         def local(scoped):
             deadline = time.monotonic() + timeout_seconds
