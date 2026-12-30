@@ -7,7 +7,8 @@ spec:
   inference_perf:
     config:
       api:
-        type: chat
+        # Synthetic data has no chat form in inference-perf.
+        type: completion
         streaming: true
       load:
         type: constant

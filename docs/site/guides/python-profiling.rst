@@ -29,6 +29,8 @@ GuideLLM's separate prewarm runs first. The delay can include initialization,
 dataset preparation, or warmup inside the native client. A GuideLLM sweep
 using distinct commands for each concurrency captures the first command.
 Choose a workload long enough for both the delay and the full sampling window.
+A GuideLLM load whose ``max_seconds`` is shorter than that is refused before the
+run starts.
 Exporting the finished capture can continue after the load generator exits.
 
 ``duration_seconds`` is wall-clock time from launching py-spy. BenchFlow does not

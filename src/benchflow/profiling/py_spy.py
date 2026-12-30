@@ -61,6 +61,7 @@ def validate(plan: DeploymentSource) -> None:
             raise ValidationError(
                 "py-spy requires an owned deployment configured for profiling; use its deployment reference"
             )
+        _validate_window(plan)
     if is_inference_sim_image(runtime.image):
         raise ValidationError("py-spy requires a real vLLM runtime, not inference-sim")
     if (plan.deployment.options.get("distributed") or {}).get(
@@ -88,6 +89,34 @@ def validate(plan: DeploymentSource) -> None:
             raise ValidationError(
                 "py-spy currently requires DP1; tensor parallel workers are supported"
             )
+
+
+def _validate_window(plan: ResolvedRunPlan) -> None:
+    """Refuse a sampling window that ends after a load of known duration."""
+    if plan.benchmark.tool != "guidellm" or plan.benchmark.guidellm.replay:
+        return
+    from ..benchmark.runtime import guidellm_constraints, guidellm_load_values
+
+    args = plan.benchmark.guidellm.args
+    limits = [
+        item["seconds"]
+        for item in guidellm_constraints(args)
+        if isinstance(item, dict)
+        and item.get("kind") == "max_duration"
+        and isinstance(item.get("seconds"), (int, float))
+    ]
+    if not limits:
+        return
+    load_seconds = min(limits) * max(1, len(guidellm_load_values(args)))
+    profiling = plan.execution.profiling
+    window_end = profiling.start_delay_seconds + profiling.duration_seconds
+    if window_end > load_seconds:
+        raise ValidationError(
+            f"The py-spy window ends {window_end}s after the load starts "
+            f"(start_delay_seconds {profiling.start_delay_seconds} + duration_seconds "
+            f"{profiling.duration_seconds}), but the load lasts {load_seconds:g}s. "
+            "Shorten the window or raise max_seconds."
+        )
 
 
 def bind_runner_platform(plan: ResolvedRunPlan, platform: str) -> ResolvedRunPlan:

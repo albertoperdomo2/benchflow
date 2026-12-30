@@ -95,8 +95,8 @@ def test_native_clients_use_prefixed_root_and_callers_tokenizer_cache(
 
     def inference_process(command, *, env, **_):
         config = yaml.safe_load(Path(command[-1]).read_text())
-        assert config["api"]["type"] == "chat"
-        observe(config["server"]["base_url"], "/v1/chat/completions", env)
+        assert config["api"]["type"] == "completion"
+        observe(config["server"]["base_url"], "/v1/completions", env)
         destination = Path(config["storage"]["local_storage"]["path"])
         destination.mkdir()
         (destination / "summary_lifecycle_metrics.json").write_text(
@@ -109,4 +109,5 @@ def test_native_clients_use_prefixed_root_and_callers_tokenizer_cache(
     monkeypatch.setattr(inference_perf, "require_command", lambda *_: None)
     monkeypatch.setattr(inference_perf, "_run_command", inference_process)
     run_benchmark(plan=plan, target=plan.endpoint, output_dir=tmp_path)
-    assert resolved == [f"{base}/v1/chat/completions"]
+    path = "completions" if "inference-perf" in profile else "chat/completions"
+    assert resolved == [f"{base}/v1/{path}"]

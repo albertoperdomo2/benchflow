@@ -151,7 +151,7 @@ def instrument(
         "original_home=${HOME:-/tmp}; original_tmp=${TMPDIR:-/tmp}; original_cache=${XDG_CACHE_HOME:-/tmp}\n"
         f'exec env HOME="$BENCHFLOW_NSYS_DIR/state/home" TMPDIR="$BENCHFLOW_NSYS_DIR/state/tmp" '
         f"{BINARY} launch --session-new={SESSION} --trace={TRACE} "
-        "--sample=none --cpuctxsw=none --cuda-graph-trace=node --wait=all --show-output=true "
+        "--cuda-graph-trace=node --wait=all --show-output=true "
         'env HOME="$original_home" TMPDIR="$original_tmp" XDG_CACHE_HOME="$original_cache" "$@"',
         "benchflow-nsys",
         *argv,
@@ -360,6 +360,9 @@ class NsysSession:
                     "start",
                     f"--session={SESSION}",
                     f"--output={target['directory']}/report/capture",
+                    # The launch command rejects these two switches.
+                    "--sample=none",
+                    "--cpuctxsw=none",
                     "--export=sqlite",
                     "--force-overwrite=true",
                 ],

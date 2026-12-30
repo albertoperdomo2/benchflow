@@ -107,7 +107,9 @@ def engine(tmp_path, monkeypatch):
         from pathlib import Path
         args=sys.argv[1:]
         assert os.environ["BENCHFLOW_RUNNER_IMAGE"].startswith("registry.invalid:5443/team/runner:dev@sha256:")
-        assert json.loads((Path(args[args.index("--tokenizer")+1])/"tokenizer.json").read_text())=={"immutable":True}
+        from huggingface_hub import snapshot_download
+        tokenizer=snapshot_download(args[args.index("--tokenizer")+1], local_files_only=True)
+        assert json.loads((Path(tokenizer)/"tokenizer.json").read_text())=={"immutable":True}
         out=Path(args[args.index("--artifact-dir")+1])
         (out/"observed.json").write_text(json.dumps({"endpoint":args[args.index("--url")+1],"model":args[args.index("--model")+1]}))
         if os.environ.get("TEST_NATIVE_FAIL"):
@@ -264,6 +266,7 @@ def test_verified_archived_image_import_checks_the_local_config_id(
 def test_discovery_occurs_on_the_caller_and_must_match_an_explicit_override(
     saved, engine, tmp_path, monkeypatch
 ):
+    from benchflow.kube import executors
     from benchflow.toolbox import platform
 
     file, _ = saved
@@ -275,6 +278,11 @@ def test_discovery_occurs_on_the_caller_and_must_match_an_explicit_override(
         return "https://discovered.invalid/from-host", "/v1/models"
 
     monkeypatch.setattr(platform, "resolve_target_url", discover)
+    monkeypatch.setattr(
+        executors,
+        "resolve_target_base_url",
+        lambda *_: "https://discovered.invalid/from-host",
+    )
     root = tmp_path / "discovered"
     result = CliRunner().invoke(
         cli,

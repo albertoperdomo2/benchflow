@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from huggingface_hub import snapshot_download
 
 from benchflow.benchmark import run_benchmark
 from benchflow.benchmarks import runners
@@ -179,7 +180,12 @@ def test_workers_receive_a_verified_tokenizer_and_the_original_model_id(
             else:
                 native = getattr(spec, tool).args
                 result["seed"] = native["random_seed"]
-                path = native["tokenizer"]
+                # AIPerf looks the name up in the offline hub cache.
+                path = snapshot_download(
+                    native["tokenizer"],
+                    cache_dir=spec.env["HF_HUB_CACHE"],
+                    local_files_only=True,
+                )
             assert spec.env["HF_HUB_OFFLINE"] == "1"
             result["tokenizer"] = (Path(path) / "tokenizer.json").read_bytes()
 

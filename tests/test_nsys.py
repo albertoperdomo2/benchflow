@@ -135,7 +135,9 @@ def test_matrix_keeps_nsys_configuration():
 def _assert_instrumented(container, spec):
     assert container["command"] == ["/bin/sh", "-ec"]
     assert "--trace=cuda,nvtx,osrt,nccl" in container["args"][0]
-    assert "--sample=none --cpuctxsw=none" in container["args"][0]
+    # nsys launch exits when it sees these; they belong to nsys start.
+    assert "--sample" not in container["args"][0]
+    assert "--cpuctxsw" not in container["args"][0]
     assert "--trace-fork-before-exec=true" not in container["args"][0]
     assert "--kill" not in container["args"][0]
     assert any(item["name"] == "BENCHFLOW_NSYS_RELEASE" for item in container["env"])
@@ -430,13 +432,14 @@ def test_capture_preserves_partial_files_and_stops_on_early_end(
         session,
         "_exec",
         lambda _, args, **kw: (
-            calls.append(args[0]) or subprocess.CompletedProcess(args, 0, "", "")
+            calls.append(args) or subprocess.CompletedProcess(args, 0, "", "")
         ),
     )
     monkeypatch.setattr(session.cancel, "wait", lambda *_: True)
     monkeypatch.setattr(session, "_copy", lambda _, directory: _database(directory, 4))
     record = session._capture(target)
-    assert calls == ["start", "stop"]
+    assert [args[0] for args in calls] == ["start", "stop"]
+    assert {"--sample=none", "--cpuctxsw=none"} <= set(calls[0])
     assert record["status"] == "failed"
     assert "full Nsight measurement window" in record["error"]
     assert (session.output / "serving-0/vllm/capture.nsys-rep").exists()

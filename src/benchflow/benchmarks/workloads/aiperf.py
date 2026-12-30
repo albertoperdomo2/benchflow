@@ -103,9 +103,26 @@ def _offline_weka(source, snapshot: Path, cache: Path):
     builder.download_and_prepare(output_dir=str(out))
 
 
+def _cached_tokenizer(path: Path, cache: Path) -> str:
+    """Offer the sealed tokenizer under a repository name in the worker's hub cache.
+
+    Offline, AIPerf looks a tokenizer up in that cache and rejects a directory.
+    """
+    owner, name = "benchflow", "sealed-tokenizer"
+    repository = cache / "hub" / f"models--{owner}--{name}"
+    commit = "0" * 40
+    (repository / "refs").mkdir(parents=True)
+    (repository / "refs" / "main").write_text(commit, encoding="utf-8")
+    (repository / "snapshots").mkdir()
+    (repository / "snapshots" / commit).symlink_to(path, target_is_directory=True)
+    return f"{owner}/{name}"
+
+
 def bind(profile, *, paths, sources, seed, cache):
     native = getattr(profile, profile.tool)
-    native.args.update(tokenizer=str(paths["tokenizer"]), random_seed=seed)
+    native.args.update(
+        tokenizer=_cached_tokenizer(paths["tokenizer"], cache), random_seed=seed
+    )
     native.args.pop("hf_tokenizer_revision", None)
     native.args.pop("tokenizer_revision", None)
     if "data" in paths:

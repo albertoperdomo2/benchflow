@@ -200,8 +200,8 @@ def test_process_tree_requires_engine_and_every_worker(monkeypatch):
 
 def test_end_before_delay_never_records_an_idle_capture(plan, tmp_path, monkeypatch):
     monkeypatch.setattr(py_spy, "require_any_command", lambda *_: "oc")
-    plan.execution.profiling.start_delay_seconds = 600
     session = py_spy.PySpySession(plan, tmp_path)
+    plan.execution.profiling.start_delay_seconds = 600
     session.targets = [{"pod": "model", "container": "vllm"}]
     calls = []
     monkeypatch.setattr(session, "_exec", lambda target, args, **kw: calls.append(args))
