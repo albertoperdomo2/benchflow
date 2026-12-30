@@ -318,6 +318,17 @@ def test_partial_results_remain_available_and_empty_evidence_round_trips(
     assert (recovered / "metrics").is_dir()
 
 
+def test_a_refused_destination_does_not_claim_the_bundle(store, bundle, monkeypatch):
+    uri, client, _ = store
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "team")
+    with pytest.raises(ValidationError, match="requires an HTTP"):
+        publish_bundle(bundle, tracking_uri=uri, experiment="test")
+    assert not (bundle / "publish.json").exists()
+    monkeypatch.delenv("MLFLOW_WORKSPACE")
+    run_id = publish_bundle(bundle, tracking_uri=uri, experiment="test")
+    assert client.get_run(run_id).info.status == "FAILED"
+
+
 def test_aiperf_metric_series_and_destinations(store, tmp_path):
     uri, client, _ = store
     root = tmp_path / "source"

@@ -25,7 +25,7 @@ from ..bundle.manifest import locked_bundle, read_publication_receipt, write_man
 from ..json_io import write_object
 from ..contracts import ValidationError
 from ..contracts.bundle import FINALIZED_AT_TAG
-from ..mlflow_compat import create_mlflow_client
+from ..mlflow_compat import configure_mlflow_tracking, create_mlflow_client
 from .artifacts import (
     _configure_resilient_artifact_uploads,
     _run_artifact_sizes,
@@ -214,6 +214,8 @@ def _publish(root: Path, *, tracking_uri: str, experiment: str, scratch: Path) -
     )
     hashes = _fingerprints(files)
     if state is None:
+        # A misconfigured destination must not claim the bundle.
+        configure_mlflow_tracking(tracking_uri)
         state = _receipt(receipt_path, tracking_uri, experiment, run_start)
     if run_start is not None and run_start != state["start_time"]:
         raise ValidationError(
