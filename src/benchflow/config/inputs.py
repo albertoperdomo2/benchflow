@@ -21,6 +21,7 @@ from ..matrix import resolve_experiment_matrix
 from ..contracts.benchmark import EndpointBenchmark
 from ..contracts.models import (
     BenchmarkProfile,
+    Experiment,
     MetricsProfile,
     ModelSpec,
     ResolvedRunPlan,
@@ -28,8 +29,9 @@ from ..contracts.models import (
     resource_name,
     sanitize_name,
 )
+from ..plans import require_effective_overrides
 from .profiles import named_document, read_document, read_mapping
-from .schema import patch_spec
+from .schema import change_path, patch_spec
 from .targets import default_cluster, default_namespace
 
 
@@ -150,12 +152,7 @@ def resolve_inputs(
         changes=changes,
     )
     spec = raw["spec"]
-    try:
-        experiment = load_experiment_data(raw, source or "CLI experiment")
-    except ValidationError:
-        raise
-    except (ValueError, TypeError, AttributeError) as exc:
-        raise ValidationError(f"Invalid experiment field: {exc}") from exc
+    experiment = _load_experiment(raw, source or "CLI experiment", changes)
     execution = experiment.spec.execution
     if not execution._namespace_explicit and (
         selected_namespace := default_namespace()
@@ -185,6 +182,19 @@ def resolve_inputs(
 
         return seal_plans(plans, benchflow_image=benchflow_image)
     return plans
+
+
+def _load_experiment(
+    raw: dict, source: Path | str, changes: tuple[str, ...]
+) -> Experiment:
+    try:
+        experiment = load_experiment_data(raw, source)
+    except ValidationError:
+        raise
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValidationError(f"Invalid experiment field: {exc}") from exc
+    require_effective_overrides(experiment, [change_path(item) for item in changes])
+    return experiment
 
 
 def _apply_selection(
@@ -260,6 +270,8 @@ def create_experiment(
     document.setdefault("metadata", {})
     _apply_selection(document, **selection)
     text = yaml.safe_dump(document, sort_keys=False)
+    # The written file no longer tells which values came from --set.
+    _load_experiment(document, output, selection.get("changes", ()))
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as directory:
         # Resolve the bytes that will be kept, so the file is known to work.

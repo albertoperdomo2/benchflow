@@ -9,6 +9,7 @@ from typing import Callable
 from ..cluster import CommandError, command_deadline
 from ..contracts import ResolvedRunPlan
 from ..contracts.bundle import FINALIZED_AT_TAG
+from ..contracts.models import duration_ns
 from ..mlflow import publish_bundle
 from ..reporting import report_run
 from ..reporting.tracing import generate_trace_distribution_report
@@ -19,7 +20,6 @@ from ..ui import detail, warning
 from .matrix_results import publish_matrix_result
 from .tekton import (
     TektonOrchestrator,
-    _duration_ns,
     _execution_timeouts,
     _taskruns_for_step,
     cancellation_requested,
@@ -49,7 +49,7 @@ def finalize(
 
     # All recovery and collection share a budget. Keep the remaining finalizer
     # time for releasing the reservation, recording the outcome and publication.
-    final_ns = _duration_ns(_execution_timeouts(plan.execution.timeout)["finally"])
+    final_ns = duration_ns(_execution_timeouts(plan.execution.timeout)["finally"])
     evidence_deadline = time.monotonic() + (final_ns / 2e9 if final_ns else 900)
 
     def attempt(label: str, action: Callable, *, evidence: bool = False):

@@ -607,12 +607,12 @@ def test_recovery_continues_after_one_unavailable_job_and_skips_foreign_records(
 
 
 def test_fractional_task_and_final_deadlines_fit_inside_the_pipeline():
-    from benchflow.orchestration.tekton import _duration_ns
+    from benchflow.contracts.models import duration_ns
 
     value = _execution_timeouts("3.5s")
-    assert _duration_ns(value["tasks"]) + _duration_ns(
-        value["finally"]
-    ) == _duration_ns("3.5s")
+    assert duration_ns(value["tasks"]) + duration_ns(value["finally"]) == duration_ns(
+        "3.5s"
+    )
     assert _execution_timeouts("0s") == {
         "pipeline": "0s",
         "tasks": "0s",

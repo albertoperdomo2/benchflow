@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 import hashlib
+from typing import Any
 
 from .contracts.deployment import DeploymentSource, ServingInstrumentation
 from .contracts.endpoint import TARGET_SOURCE_TAG, plan_targets_external
@@ -968,6 +969,68 @@ def _merge_model_override(
             ),
         ),
     )
+
+
+def _override_value(node: Any, path: list[str]) -> Any:
+    for name in path:
+        node = node.get(name) if isinstance(node, dict) else getattr(node, name, None)
+    return node
+
+
+def _replaced_override(
+    requested: Any, merged: Any, path: list[str]
+) -> tuple[list[str], Any, Any] | None:
+    """Find a requested value that differs after model_overrides are applied."""
+    if requested is None or path[-1] == "vllm_extra_args":  # Appended, not replaced.
+        return None
+    if is_dataclass(requested) and is_dataclass(merged):
+        children = {
+            field.name: value
+            for field in fields(requested)
+            if (value := getattr(requested, field.name)) not in (None, "", [], {})
+        }
+    elif isinstance(requested, dict) and isinstance(merged, dict):
+        children = requested
+    else:
+        return None if requested == merged else (path, requested, merged)
+    for name, value in children.items():
+        kept = _override_value(merged, [name])
+        if found := _replaced_override(value, kept, [*path, name]):
+            return found
+    return None
+
+
+def require_effective_overrides(experiment: Experiment, paths: list[list[str]]) -> None:
+    """Refuse command-line overrides that model_overrides would silently replace."""
+    base = experiment.spec.overrides
+    for model in normalize_model_names(experiment.spec.model.name, "spec.model.name"):
+        merged = _merge_model_override(base, experiment.spec.model_overrides.get(model))
+        for path in (path[1:] for path in paths if path[0] == "overrides"):
+            replaced = _replaced_override(
+                _override_value(base, path), _override_value(merged, path), path
+            )
+            if replaced is None:
+                continue
+            path, requested, used = replaced
+            reason = (
+                f"replaces {'.'.join(path[:2])}"
+                if used is None
+                else f"sets {'.'.join(path)} to {used}"
+            )
+            flag = ".".join(
+                part.replace(".", "\\.") for part in ("model_overrides", model, *path)
+            )
+            # model_overrides cannot hold a matrix axis, so remove its value instead.
+            is_axis = isinstance(requested, list) and not isinstance(used, list)
+            fix = (
+                f"To vary it, add --set '{flag}=null'"
+                if is_axis
+                else f"To change it, use --set '{flag}=VALUE'"
+            )
+            raise ValidationError(
+                f"overrides.{'.'.join(path)} has no effect on {model} because "
+                f"model_overrides {reason} for that model. {fix}."
+            )
 
 
 def _resolve_runtime_resources(

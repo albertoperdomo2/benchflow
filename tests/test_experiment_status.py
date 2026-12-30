@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from benchflow import cluster
 from benchflow.cli import main
@@ -283,8 +284,6 @@ UNPINNED = (
 @pytest.mark.parametrize(
     "args, identical",
     [
-        # model_overrides pins this field, so the list in overrides has no effect.
-        ((PINNED, "--set=overrides.scale.tensor_parallelism=[1, 2]"), "1, 2"),
         ((*UNPINNED, "--set=overrides.scale.replicas=[1, 2, 1, 2]"), "1, 3; 2, 4"),
         ((*UNPINNED, "--set=overrides.scale.replicas=[1, 2]"), ""),
         ((PINNED,), ""),
@@ -302,6 +301,15 @@ def test_validate_warns_about_identical_runs(args, identical, capsys):
     captured = capsys.readouterr()
     assert captured.out.startswith("valid\n") and "Identical" not in captured.out
     assert "Identical runs" in " ".join(captured.err.split())
+
+
+def test_validate_warns_when_a_file_pins_a_field_it_also_varies(tmp_path, capsys):
+    document = yaml.safe_load(PINNED.read_text())
+    document["spec"]["overrides"] = {"scale": {"tensor_parallelism": [1, 2]}}
+    path = tmp_path / "pinned.yaml"
+    path.write_text(yaml.safe_dump(document))
+    (message,) = _validate(capsys, path)["warnings"]
+    assert "Identical runs: 1, 2. " in message
 
 
 def test_validate_describes_a_single_run_without_a_matrix(capsys):

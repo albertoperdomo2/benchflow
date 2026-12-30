@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 
@@ -33,6 +34,27 @@ class ValidationError(BenchFlowError, ValueError):
 
 _CALL_RANGE_RE = re.compile(r"^\s*(\d+)\s*-\s*(\d+)\s*$")
 _CALL_COUNT_RE = re.compile(r"^\s*(\d+)\s*$")
+_DURATION_PART_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|us|µs|ns|h|m|s)")
+
+
+def duration_ns(value: str) -> int:
+    """Return the nanoseconds in an execution timeout such as 90m or 1h30m."""
+    cleaned = str(value).strip().lower()
+    parts = list(_DURATION_PART_RE.finditer(cleaned))
+    if not parts or "".join(part.group() for part in parts) != cleaned:
+        raise ValidationError(
+            f"Invalid execution timeout: {value!r}. Use a duration such as 90m or 2h."
+        )
+    scales = {
+        "h": 3_600_000_000_000,
+        "m": 60_000_000_000,
+        "s": 1_000_000_000,
+        "ms": 1_000_000,
+        "us": 1000,
+        "µs": 1000,
+        "ns": 1,
+    }
+    return int(sum(Decimal(part["value"]) * scales[part["unit"]] for part in parts))
 
 
 def _require(value: Any, field_name: str) -> Any:
@@ -409,8 +431,7 @@ class ExecutionSpec:
         if mode not in {"parallel", "sequential"}:
             raise ValidationError("execution.mode must be one of: parallel, sequential")
         timeout = str(raw.get("timeout", "3h") or "3h").strip()
-        if not timeout:
-            raise ValidationError("execution.timeout must not be empty")
+        duration_ns(timeout)
         priority_raw = raw.get("priority", 0)
         if isinstance(priority_raw, bool) or not isinstance(priority_raw, (int, str)):
             raise ValidationError("execution.priority must be a non-negative integer")

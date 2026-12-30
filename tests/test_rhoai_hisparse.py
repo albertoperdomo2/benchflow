@@ -67,7 +67,7 @@ def test_readiness_and_task_budgets_outlive_hisparse_startup(
     from benchflow.cli import cli
     from benchflow.commands import deployment
     from benchflow.orchestration.service import render_execution_manifest
-    from benchflow.orchestration.tekton import _duration_ns
+    from benchflow.contracts.models import duration_ns
 
     plan, *_ = resolve_experiment_matrix(
         load_experiment(
@@ -83,13 +83,13 @@ def test_readiness_and_task_budgets_outlive_hisparse_startup(
         "startupProbe"
     ]
     startup_seconds = startup["failureThreshold"] * startup["periodSeconds"]
-    assert _duration_ns(tasks["deploy"]["timeout"]) >= _duration_ns("2h")
+    assert duration_ns(tasks["deploy"]["timeout"]) >= duration_ns("2h")
     assert (
-        _duration_ns(budgets["tasks"])
-        >= _duration_ns(tasks["wait"]["timeout"])
+        duration_ns(budgets["tasks"])
+        >= duration_ns(tasks["wait"]["timeout"])
         > startup_seconds * 1_000_000_000
     )
-    assert _duration_ns(budgets["finally"]) > 0
+    assert duration_ns(budgets["finally"]) > 0
     reference = tmp_path / "deployment-ref.json"
     reference.write_text("{}")
     monkeypatch.setattr(

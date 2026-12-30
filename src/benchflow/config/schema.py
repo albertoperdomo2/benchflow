@@ -134,7 +134,9 @@ def settable_fields() -> dict[str, str]:
     fields: dict[str, str] = {}
     for name, expected in _PATCH_TYPES.items():
         if name == "model_overrides":
-            fields["model_overrides.MODEL"] = "the fields of overrides, for one model"
+            fields["model_overrides.MODEL"] = (
+                "the fields of overrides, for one model. Write a dot in its name as \\."
+            )
         else:
             fields |= _leaf_fields(expected, name)
     for name in REGISTRATION_FIELDS:
@@ -154,10 +156,16 @@ def validate_experiment_fields(spec: dict) -> None:
         _check_mapping(value, field_type, f"spec.{key}", names_only=True)
 
 
+def change_path(change: str) -> list[str]:
+    """Split the path of a --set change. A backslash escapes a dot in a key."""
+    key = change.partition("=")[0]
+    return [part.replace("\\.", ".") for part in re.split(r"(?<!\\)\.", key)]
+
+
 def patch_spec(spec: dict, changes: tuple[str, ...]) -> None:
     for change in changes:
         key, sep, raw_value = change.partition("=")
-        parts = [part.replace("\\.", ".") for part in re.split(r"(?<!\\)\.", key)]
+        parts = change_path(change)
         if (
             not sep
             or not all(parts)

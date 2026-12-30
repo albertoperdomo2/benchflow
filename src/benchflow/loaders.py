@@ -142,14 +142,16 @@ def _int_or_list(raw: Any, field_name: str) -> int | list[int] | None:
         ) from exc
 
 
-def _positive_int_or_list(raw: Any, field_name: str) -> int | list[int] | None:
+def _positive_int_or_list(
+    raw: Any, field_name: str, *, allow_repeats: bool = False
+) -> int | list[int] | None:
     value = _int_or_list(raw, field_name)
     if value is None:
         return None
     values = value if isinstance(value, list) else [value]
     if any(item <= 0 for item in values):
         raise ValidationError(f"{field_name} must contain only positive integers")
-    if len(values) != len(set(values)):
+    if not allow_repeats and len(values) != len(set(values)):
         raise ValidationError(f"{field_name} must not contain duplicate values")
     return value
 
@@ -601,12 +603,15 @@ def _overrides_from_dict(
             ),
         ),
         scale=OverrideScaleSpec(
-            replicas=_int_or_list(
-                scale.get("replicas"), f"{field_name}.scale.replicas"
+            replicas=_positive_int_or_list(
+                scale.get("replicas"),
+                f"{field_name}.scale.replicas",
+                allow_repeats=True,
             ),
-            tensor_parallelism=_int_or_list(
+            tensor_parallelism=_positive_int_or_list(
                 scale.get("tensor_parallelism"),
                 f"{field_name}.scale.tensor_parallelism",
+                allow_repeats=True,
             ),
         ),
         runtime=OverrideRuntimeSpec(
@@ -820,8 +825,13 @@ def _runtime_from_dict(raw: dict[str, Any] | None) -> RuntimeSpec:
         image_pull_secrets = raw.get("imagePullSecrets")
     return RuntimeSpec(
         image=str(raw.get("image", "")),
-        replicas=int(raw.get("replicas", 1)),
-        tensor_parallelism=int(raw.get("tensor_parallelism", 1)),
+        replicas=_positive_int(raw.get("replicas", 1), "spec.runtime.replicas") or 1,
+        tensor_parallelism=(
+            _positive_int(
+                raw.get("tensor_parallelism", 1), "spec.runtime.tensor_parallelism"
+            )
+            or 1
+        ),
         pipeline_parallelism=(
             _positive_int(
                 raw.get("pipeline_parallelism", 1),

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-from decimal import Decimal
-import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +16,7 @@ from ..cluster import (
 )
 from ..contracts.replay import bind_wire_digest
 from ..contracts import ExecutionSummary, ResolvedRunPlan, ValidationError
+from ..contracts.models import duration_ns
 from ..contracts.transport import run_plan_argument
 from ..kube import MOUNTED_TARGET_KUBECONFIG
 from ..kueue import execution_labels_for_matrix, execution_labels_for_plan
@@ -41,7 +40,6 @@ _ANSI_DIM = "\033[2m"
 _ANSI_GREEN = "\033[32m"
 _ANSI_RED = "\033[31m"
 _ANSI_CYAN = "\033[36m"
-_DURATION_PART_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|us|µs|ns|h|m|s)")
 
 
 def pipeline_parameter(payload: dict[str, object], param_name: str) -> str:
@@ -117,23 +115,6 @@ def _task_run_template(plan, *, children=()):
     return template
 
 
-def _duration_ns(value: str) -> int:
-    cleaned = str(value).strip().lower()
-    parts = list(_DURATION_PART_RE.finditer(cleaned))
-    if not parts or "".join(part.group() for part in parts) != cleaned:
-        raise ValidationError(f"Invalid execution timeout: {value!r}")
-    scales = {
-        "h": 3_600_000_000_000,
-        "m": 60_000_000_000,
-        "s": 1_000_000_000,
-        "ms": 1_000_000,
-        "us": 1000,
-        "µs": 1000,
-        "ns": 1,
-    }
-    return int(sum(Decimal(part["value"]) * scales[part["unit"]] for part in parts))
-
-
 def _format_duration(seconds: int) -> str:
     remaining = max(1, int(seconds))
     hours, remaining = divmod(remaining, 3600)
@@ -161,7 +142,7 @@ def cancellation_requested(run: dict | None) -> bool:
 
 
 def _execution_timeouts(duration: str) -> dict[str, str]:
-    total = _duration_ns(duration)
+    total = duration_ns(duration)
     if total == 0:
         return {"pipeline": duration, "tasks": "0s", "finally": "0s"}
     if total < 2:
@@ -183,7 +164,7 @@ def _execution_timeouts(duration: str) -> dict[str, str]:
 
 
 def _matrix_timeout(plans: list[ResolvedRunPlan]) -> str:
-    budgets = [_duration_ns(plan.execution.timeout) for plan in plans]
+    budgets = [duration_ns(plan.execution.timeout) for plan in plans]
     if 0 in budgets:
         return "0s"
     total_seconds = (sum(budgets) + 999_999_999) // 1_000_000_000

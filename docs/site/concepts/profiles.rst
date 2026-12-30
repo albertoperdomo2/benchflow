@@ -59,6 +59,18 @@ Saved RunPlans use the profiles recorded at resolution.
 literal dot in a mapping key with a backslash. Apply these overrides to the
 Experiment before saving its RunPlan.
 
+A value in ``model_overrides`` replaces the same field in ``overrides`` for that
+model. BenchFlow refuses a ``--set overrides`` value that this would discard.
+Several smoke Experiments set the scale of their model this way. Change it there
+instead.
+
+.. code-block:: bash
+
+   bflow experiment validate experiments/smoke/qwen3-06b-llm-d-smoke.yaml --set 'model_overrides.Qwen/Qwen3-0\.6B.scale.replicas=2'
+
+``model_overrides`` holds one value per field. To vary such a field in a matrix,
+set it to ``null`` there and give the list in ``overrides``.
+
 For the repository's EPP tracing and KV fallback campaigns, pass
 ``--profiles-dir studies/profiles`` when resolving their experiments.
 

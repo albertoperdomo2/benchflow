@@ -7,6 +7,7 @@ import yaml
 
 from benchflow.cli import cli, main
 from benchflow.commands.describe import COMMAND_EFFECTS, EFFECTS, public_commands
+from benchflow.config.inputs import resolve_inputs
 from benchflow.config.schema import patch_spec, settable_fields
 
 SELECTION = (
@@ -91,6 +92,105 @@ def test_a_missing_tool_is_not_reported_as_bad_input(tmp_path, monkeypatch, caps
     monkeypatch.setenv("PATH", str(tmp_path))
     error = _json(capsys, "experiment", "resolve", path, code=1)
     assert error["code"] == "missing_tool" and "skopeo" in error["message"]
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ("execution.timeout=soon", "Invalid execution timeout: 'soon'"),
+        ("execution.timeout=3600", "Invalid execution timeout: '3600'"),
+        ("overrides.scale.replicas=-1", "only positive integers"),
+        ("overrides.scale.replicas=[1, 0]", "only positive integers"),
+        ("overrides.scale.tensor_parallelism=0", "only positive integers"),
+    ],
+)
+def test_validate_refuses_values_that_cannot_run(change, message, capsys):
+    arguments = ("experiment", "validate", *SELECTION, "--set", change)
+    error = _json(capsys, *arguments, code=1)
+    assert error["code"] == "invalid_input" and message in error["message"]
+
+
+@pytest.fixture
+def pinned(tmp_path):
+    """An Experiment whose model_overrides set fields for one of its two models."""
+    path = tmp_path / "pinned.yaml"
+    assert main(["experiment", "create", *SELECTION, "-o", str(path)]) == 0
+    document = yaml.safe_load(path.read_text())
+    document["spec"]["model"]["name"] = ["Qwen/Qwen3-1.7B", "Qwen/Qwen3-0.6B"]
+    document["spec"]["model_overrides"] = {
+        "Qwen/Qwen3-0.6B": {
+            "scale": {"replicas": 1},
+            "runtime": {
+                "env": {"LEVEL": "info"},
+                "vllm_extra_args": ["--model-flag"],
+                "resources": {"limits": {"memory": "8Gi"}},
+            },
+        }
+    }
+    path.write_text(yaml.safe_dump(document))
+    return path
+
+
+@pytest.mark.parametrize(
+    "change, reason, fix",
+    [
+        ("scale.replicas=2", "sets scale.replicas to 1", "scale.replicas=VALUE"),
+        ("scale.replicas=[1, 2]", "sets scale.replicas to 1", "scale.replicas=null"),
+        ("scale={replicas: 2}", "sets scale.replicas to 1", "scale.replicas=VALUE"),
+        (
+            "runtime.env={LEVEL: debug, OTHER: a}",
+            "sets runtime.env.LEVEL to info",
+            "runtime.env.LEVEL=VALUE",
+        ),
+        (
+            r"runtime.resources.limits.nvidia\.com/gpu=2",
+            "replaces runtime.resources",
+            r"runtime.resources.limits.nvidia\.com/gpu=VALUE",
+        ),
+    ],
+)
+@pytest.mark.parametrize("command", ["validate", "create"])
+def test_an_override_that_a_model_replaces_is_refused(
+    command, change, reason, fix, pinned, tmp_path, capsys
+):
+    output = tmp_path / "derived.yaml"
+    written = ("-o", output) if command == "create" else ()
+    capsys.readouterr()
+    arguments = ("experiment", command, pinned, "--set", f"overrides.{change}")
+    error = _json(capsys, *arguments, *written, code=1)
+    assert error["code"] == "invalid_input"
+    expected = f"no effect on Qwen/Qwen3-0.6B because model_overrides {reason} "
+    assert expected in error["message"]
+    assert rf"'model_overrides.Qwen/Qwen3-0\.6B.{fix}'" in error["message"]
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "options, replicas",
+    [
+        # The suggested changes work.
+        ([r"--set=model_overrides.Qwen/Qwen3-0\.6B.scale.replicas=2"], [8, 2]),
+        (
+            [
+                r"--set=model_overrides.Qwen/Qwen3-0\.6B.scale.replicas=null",
+                "--set=overrides.scale.replicas=[1, 2]",
+            ],
+            [1, 2, 1, 2],
+        ),
+        # These reach every model.
+        (["--set=overrides.scale.replicas=1"], [1, 1]),
+        (["--set=overrides.scale.tensor_parallelism=1"], [8, 1]),
+        (["--set=overrides.runtime.env.OTHER=a"], [8, 1]),
+        (["--set=overrides.runtime.vllm_extra_args=[--shared-flag]"], [8, 1]),
+        # The model with its own values is not selected.
+        (["--model=Qwen/Qwen3-1.7B", "--set=overrides.scale.replicas=2"], [2]),
+    ],
+)
+def test_overrides_that_take_effect_are_accepted(options, replicas, pinned):
+    changes = tuple(o.removeprefix("--set=") for o in options if "--set=" in o)
+    models = [o.removeprefix("--model=") for o in options if "--model=" in o]
+    plans = resolve_inputs(pinned, changes=changes, model=models or None)
+    assert [plan.deployment.runtime.replicas for plan in plans] == replicas
 
 
 def test_create_never_replaces_a_file(tmp_path, capsys):
