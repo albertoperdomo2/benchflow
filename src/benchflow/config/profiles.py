@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from copy import deepcopy
 from dataclasses import dataclass
@@ -26,10 +27,14 @@ KINDS = {
 
 def read_document(path: Path) -> Any:
     try:
-        return yaml.load(
-            path.read_text(encoding="utf-8"),
-            Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
-        )
+        text = path.read_text(encoding="utf-8")
+        if text.lstrip()[:1] in ("{", "["):
+            # YAML reads a JSON number such as 1e-09 as a string.
+            try:
+                return json.loads(text)
+            except ValueError:
+                pass
+        return yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ValidationError(f"Cannot read {path}: {exc}") from exc
 

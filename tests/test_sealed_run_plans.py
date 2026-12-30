@@ -136,6 +136,21 @@ def test_sealed_plan_outlives_catalog_and_registry(
         load_run_plan_data({k: v for k, v in original.items() if k != "replay"})
 
 
+def test_a_saved_plan_with_report_panels_loads_again(tmp_path, replay_origins):
+    source = experiment(tmp_path)
+    document = yaml.safe_load(source.read_text())
+    document["spec"]["benchmark_profile"] = "aiperf-smoke"
+    source.write_text(yaml.safe_dump(document))
+    for fmt in ("json", "yaml"):
+        text = command("experiment", "resolve", str(source), "--format", fmt)
+        saved = tmp_path / f"plan.{fmt}"
+        saved.write_text(text)
+        if fmt == "json":
+            assert '"scale": 1e-09' in text
+        (plan,) = resolve_inputs(saved)
+        assert plan.replay and plan.report_metrics
+
+
 def test_old_plan_stays_readable_without_inventing_pins(tmp_path):
     (old,) = resolve_inputs(experiment(tmp_path))
     (result,) = resolve_inputs(run_plan_json=json.dumps(old.to_dict()), seal=True)
