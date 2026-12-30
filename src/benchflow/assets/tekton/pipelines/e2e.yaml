@@ -26,7 +26,6 @@ spec:
       default: mlflow-s3-secret
   workspaces:
     - name: results
-    - name: models-storage
     - name: target-kubeconfig
       optional: true
   tasks:
@@ -82,8 +81,6 @@ spec:
         - name: bundle
           workspace: results
           subPath: $(context.pipelineRun.name)
-        - name: models-storage
-          workspace: models-storage
         - name: target-kubeconfig
           workspace: target-kubeconfig
     - name: deploy
@@ -161,8 +158,6 @@ spec:
         - name: bundle
           workspace: results
           subPath: $(context.pipelineRun.name)
-        - name: models-storage
-          workspace: models-storage
         - name: target-kubeconfig
           workspace: target-kubeconfig
     - name: collect-artifacts

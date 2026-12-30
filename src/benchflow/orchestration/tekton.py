@@ -210,16 +210,16 @@ def render_pipelinerun(
             "name": "results",
             "persistentVolumeClaim": {"claimName": plan.resources.results_pvc},
         },
-        {
-            "name": "models-storage",
-            ("emptyDir" if models_remote else "persistentVolumeClaim"): (
-                {}
-                if models_remote
-                else {"claimName": plan.deployment.model_storage.pvc_name}
-            ),
-        },
         {"name": "target-kubeconfig", "emptyDir": {}},
     ]
+    models_storage = {
+        "name": "models-storage",
+        ("emptyDir" if models_remote else "persistentVolumeClaim"): (
+            {}
+            if models_remote
+            else {"claimName": plan.deployment.model_storage.pvc_name}
+        ),
+    }
     if plan.target_cluster.kubeconfig_secret:
         workspaces[-1] = {
             "name": "target-kubeconfig",
@@ -242,6 +242,13 @@ def render_pipelinerun(
         "spec": {
             **binding,
             "taskRunTemplate": _task_run_template(plan),
+            "taskRunSpecs": [
+                {
+                    "pipelineTaskName": task,
+                    "podTemplate": {"volumes": [models_storage]},
+                }
+                for task in ("download-model", "benchmark")
+            ],
             "ttlSecondsAfterFinished": plan.ttl_seconds_after_finished,
             "timeouts": _execution_timeouts(plan.execution.timeout),
             "params": [

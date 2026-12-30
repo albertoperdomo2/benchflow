@@ -19,8 +19,6 @@ spec:
       default: huggingface-token
   workspaces:
     - name: bundle
-    - name: models-storage
-      description: Shared model cache for same-cluster execution.
     - name: target-kubeconfig
       description: Optional kubeconfig for remote target-cluster operations
       optional: true
@@ -28,9 +26,13 @@ spec:
     - name: download-model
       image: $(params.IMAGE)
       imagePullPolicy: Always
+      # The PipelineRun supplies this volume. Tekton allows only one claim as a workspace.
+      volumeMounts:
+        - name: models-storage
+          mountPath: /models-storage
       env:
         - name: BENCHFLOW_REPLAY_CACHE
-          value: $(workspaces.models-storage.path)/.benchflow-replay
+          value: /models-storage/.benchflow-replay
         - name: HF_TOKEN
           valueFrom:
             secretKeyRef:
@@ -59,6 +61,6 @@ spec:
         - --run-plan-json
         - $(params.RUN_PLAN)
         - --models-storage-path
-        - $(workspaces.models-storage.path)
+        - /models-storage
         - --bundle
         - $(workspaces.bundle.path)

@@ -76,7 +76,9 @@ def test_local_cluster_namespaces_have_separate_run_and_target_claims(
     assert run["spec"]["taskRunTemplate"]["serviceAccountName"] == "tekton-runner"
     workspaces = {w["name"]: w for w in run["spec"]["workspaces"]}
     assert workspaces["results"]["persistentVolumeClaim"]["claimName"] == "run-data"
-    assert "emptyDir" in workspaces["models-storage"]
+    for spec in run["spec"]["taskRunSpecs"]:
+        (volume,) = spec["podTemplate"]["volumes"]
+        assert volume["name"] == "models-storage" and "emptyDir" in volume
     monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "test")
     monkeypatch.delenv("BENCHFLOW_TARGET_JOB", raising=False)
 

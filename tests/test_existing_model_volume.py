@@ -309,9 +309,10 @@ def test_public_commands_use_onboarded_claim_and_verify_preloaded_model(
     spec = runs[0]["spec"]
     workspaces = {w["name"]: w for w in spec["workspaces"]}
     assert workspaces["results"]["persistentVolumeClaim"]["claimName"] == "team.outputs"
-    assert (
-        "emptyDir" in workspaces["models-storage"]
-    )  # A foreign claim cannot be mounted on management.
+    # A foreign claim cannot be mounted on management.
+    assert all(
+        "emptyDir" in task["podTemplate"]["volumes"][0] for task in spec["taskRunSpecs"]
+    )
     raw = unpack_run_plan(
         json.loads(next(p["value"] for p in spec["params"] if p["name"] == "RUN_PLAN"))
     )

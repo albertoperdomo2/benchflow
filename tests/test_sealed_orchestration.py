@@ -67,20 +67,17 @@ def test_frozen_single_survives_archive_scoping_and_runner_drift(
     )
     for task in pipeline["tasks"]:
         if task["name"] in {"platform-setup", "deploy", "download-model", "benchmark"}:
-            management = task["name"] in {"platform-setup", "deploy"}
-            workspace = "replay-cache" if management else "models-storage"
-            assert {
-                "name": workspace,
-                "workspace": "results" if management else "models-storage",
-            } in task["workspaces"]
-            env = {
-                item["name"]: item.get("value")
-                for item in task["taskSpec"]["steps"][0]["env"]
-            }
-            assert (
-                env["BENCHFLOW_REPLAY_CACHE"]
-                == f"$(workspaces.{workspace}.path)/.benchflow-replay"
-            )
+            (step,) = task["taskSpec"]["steps"]
+            if task["name"] in {"platform-setup", "deploy"}:
+                root = "$(workspaces.replay-cache.path)"
+                replay_cache = {"name": "replay-cache", "workspace": "results"}
+                assert replay_cache in task["workspaces"]
+            else:
+                root = "/models-storage"
+                mount = {"name": "models-storage", "mountPath": root}
+                assert mount in step["volumeMounts"]
+            env = {item["name"]: item.get("value") for item in step["env"]}
+            assert env["BENCHFLOW_REPLAY_CACHE"] == f"{root}/.benchflow-replay"
     assert "pipelineRef" not in start["spec"]
     assert (
         tekton.pipeline_parameter(start, "BENCHFLOW_IMAGE")
