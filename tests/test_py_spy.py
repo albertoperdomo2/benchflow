@@ -396,7 +396,8 @@ def fake_py_spy(tmp_path):
     def create(mode="normal"):
         path = tmp_path / "fake-py-spy"
         path.write_text(
-            f"#!{sys.executable}\n"
+            # Isolated and without site packages, to be ready before the window ends.
+            f"#!{sys.executable} -IS\n"
             f"mode = {mode!r}\n"
             + dedent(
                 """\
