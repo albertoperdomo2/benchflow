@@ -30,21 +30,30 @@ CONFLICT = (
     "Error from server (AlreadyExists): error when creating "
     '"STDIN": clusterroles.rbac.authorization.k8s.io "shared" already exists'
 )
+TIMEOUT = (
+    "Error from server (Timeout): the server was unable to return a response in "
+    "the time allotted, but may still be processing the request"
+)
 
 
-def run_installer_command(monkeypatch, argv, results):
+def installer_with(monkeypatch, results, error):
     calls = []
 
     def run(command, **_):
         calls.append(command)
         code = results.pop(0)
-        return CompletedProcess(command, code, "", CONFLICT if code else "")
+        return CompletedProcess(command, code, "" if code else "{}", error)
 
     monkeypatch.setattr(install.subprocess, "run", run)
     monkeypatch.setattr(install.time, "sleep", lambda _: None)
     installer = object.__new__(install.BootstrapContext)
     installer.repo_root = "."
     installer.options = SimpleNamespace(target_kubeconfig=None)
+    return installer, calls
+
+
+def run_installer_command(monkeypatch, argv, results):
+    installer, calls = installer_with(monkeypatch, results, CONFLICT)
     installer._run(argv, retry=True, description="applying")
     return calls
 
@@ -56,6 +65,20 @@ def test_apply_retries_when_another_onboarding_created_the_object_first(monkeypa
 def test_create_still_reports_an_object_that_already_exists(monkeypatch):
     with pytest.raises(CommandError, match="already exists"):
         run_installer_command(monkeypatch, ["oc", "create"], [1, 0])
+
+
+def test_bootstrap_reads_survive_a_slow_api_server(monkeypatch):
+    installer, calls = installer_with(monkeypatch, [1, 0], TIMEOUT)
+    assert installer._oc_json("get", "deployment", "controller") == {}
+    assert len(calls) == 2
+
+
+def test_a_slow_api_server_does_not_make_a_resource_look_missing(monkeypatch):
+    installer, _ = installer_with(monkeypatch, [1, 0], TIMEOUT)
+    assert installer._resource_exists("get", "crd", "shared")
+    installer, _ = installer_with(monkeypatch, [1] * 5, TIMEOUT)
+    with pytest.raises(CommandError, match="unreachable"):
+        installer._resource_exists("get", "crd", "shared")
 
 
 @pytest.mark.parametrize("managed", [False, True])

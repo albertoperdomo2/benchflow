@@ -16,7 +16,6 @@ def discover_grafana_route_host(ctx: BootstrapContext) -> str | None:
         "route",
         "-n",
         ctx.grafana_namespace,
-        retry=True,
         description="reading routes",
     )
     for item in routes.get("items", []):
@@ -51,7 +50,6 @@ def wait_for_grafana_ready(ctx: BootstrapContext, timeout_seconds: int) -> None:
             "grafana",
             "-n",
             ctx.grafana_namespace,
-            retry=True,
             description="reading deployment/grafana",
         )
         status = deployment.get("status", {}) or {}

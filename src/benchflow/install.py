@@ -11,24 +11,24 @@ from typing import Any
 import yaml
 
 from .assets import asset_text, render_yaml_documents
-from .cluster import CommandError, TARGET_KUBECONFIG_HOST_ALIASES_ANNOTATION
+from .cluster import (
+    CommandError,
+    TARGET_KUBECONFIG_HOST_ALIASES_ANNOTATION,
+    is_transient_kubernetes_error,
+)
 from .kueue import DEFAULT_CONTROLLER_IMAGE, KUEUE_NAMESPACE
 from .ui import detail, emit, warning
 
 
+# In addition to the API failures that every BenchFlow command retries.
 CONNECTIVITY_MARKERS = (
     "Unable to connect to the server",
     "no such host",
     "dial tcp",
-    "i/o timeout",
-    "context deadline exceeded",
     "http2: client connection lost",
-    "TLS handshake timeout",
     "Client.Timeout exceeded while awaiting headers",
     "server closed idle connection",
     "the server is currently unable to handle the request",
-    "ServiceUnavailable",
-    "connection refused",
     "EOF",
 )
 
@@ -76,7 +76,9 @@ class BootstrapContext:
         return f"{self.options.namespace}-grafana"
 
     def _is_connectivity_error(self, output: str) -> bool:
-        return any(marker in output for marker in CONNECTIVITY_MARKERS)
+        return is_transient_kubernetes_error(output) or any(
+            marker in output for marker in CONNECTIVITY_MARKERS
+        )
 
     def _run(
         self,
@@ -162,14 +164,20 @@ class BootstrapContext:
             check=check,
         )
 
-    def _oc_json(
-        self, *args: str, retry: bool = False, description: str | None = None
-    ) -> Any:
-        result = self._oc(*args, "-o", "json", retry=retry, description=description)
+    def _oc_json(self, *args: str, description: str | None = None) -> Any:
+        result = self._oc(
+            *args,
+            "-o",
+            "json",
+            retry=True,
+            description=description or "reading the cluster",
+        )
         return json.loads(result.stdout or "{}")
 
     def _resource_exists(self, *args: str) -> bool:
-        result = self._oc(*args, check=False)
+        result = self._oc(
+            *args, check=False, retry=True, description="reading the cluster"
+        )
         output = (result.stderr or result.stdout or "").strip()
         if result.returncode != 0 and self._is_connectivity_error(output):
             raise CommandError(
@@ -249,7 +257,6 @@ class BootstrapContext:
                 self.options.namespace,
                 "-l",
                 "benchflow.io/secret-kind=target-kubeconfig",
-                retry=True,
                 description="reading target kubeconfig Secrets",
             )
         except CommandError:
@@ -306,7 +313,6 @@ class BootstrapContext:
                     name,
                     "-n",
                     namespace,
-                    retry=True,
                     description=f"reading secret/{name}",
                 )
             except CommandError:
@@ -323,7 +329,7 @@ class BootstrapContext:
         kind, meta = document["kind"], document["metadata"]
         namespace = ["-n", meta["namespace"]] if meta.get("namespace") else []
         query = ["get", kind, meta["name"], *namespace, "--ignore-not-found"]
-        existing = self._oc_json(*query, retry=True)
+        existing = self._oc_json(*query)
         if existing:
             return existing
         if before_create:
@@ -343,7 +349,7 @@ class BootstrapContext:
             return json.loads(result.stdout)
         error = result.stderr or result.stdout or ""
         if "alreadyexists" in error.lower() or "already exists" in error.lower():
-            raced = self._oc_json(*query, retry=True)
+            raced = self._oc_json(*query)
             if raced:
                 return raced
         raise CommandError(f"Could not create {kind}/{meta['name']}: {error.strip()}")
@@ -374,7 +380,6 @@ class BootstrapContext:
         storage_classes = self._oc_json(
             "get",
             "storageclass",
-            retry=True,
             description="discovering the default StorageClass",
         )
         for item in storage_classes.get("items", []):

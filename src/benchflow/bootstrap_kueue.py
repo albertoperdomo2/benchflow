@@ -38,7 +38,6 @@ def kueue_ready(ctx: BootstrapContext) -> bool:
         "kueue-controller-manager",
         "-n",
         ctx.kueue_namespace,
-        retry=True,
         description="reading deployment/kueue-controller-manager",
     )
     status = deployment.get("status", {}) or {}
@@ -131,7 +130,6 @@ def wait_for_kueue_support_ready(ctx: BootstrapContext, timeout_seconds: int) ->
             REMOTE_CAPACITY_CONTROLLER_DEPLOYMENT,
             "-n",
             ctx.options.namespace,
-            retry=True,
             description=f"reading deployment/{REMOTE_CAPACITY_CONTROLLER_DEPLOYMENT}",
         )
         status = deployment.get("status", {}) or {}

@@ -53,7 +53,6 @@ def wait_for_subscription_current_csv(
                 subscription_name,
                 "-n",
                 namespace,
-                retry=True,
                 description=f"reading subscription/{subscription_name}",
             )
         except CommandError:
@@ -96,7 +95,6 @@ def get_subscription(
         subscription_name,
         "-n",
         namespace,
-        retry=True,
         description=description or f"reading subscription/{subscription_name}",
     )
 
@@ -108,7 +106,6 @@ def get_packagemanifest(ctx: BootstrapContext, package_name: str) -> dict[str, A
         package_name,
         "-n",
         "openshift-marketplace",
-        retry=True,
         description=f"reading packagemanifest/{package_name}",
     )
 
@@ -145,7 +142,6 @@ def operatorgroups_in_namespace(
         "operatorgroup",
         "-n",
         namespace,
-        retry=True,
         description=f"reading operatorgroups in namespace {namespace}",
     )
     return list(operatorgroups.get("items", []))
@@ -255,7 +251,6 @@ def approve_pending_installplan(
         subscription_name,
         "-n",
         namespace,
-        retry=True,
         description=f"checking InstallPlan state for subscription/{subscription_name}",
     )
     conditions = subscription.get("status", {}).get("conditions", [])
@@ -286,7 +281,6 @@ def approve_pending_installplan(
         installplan_name,
         "-n",
         namespace,
-        retry=True,
         description=f"reading installplan/{installplan_name}",
     )
     csv_names = installplan.get("spec", {}).get("clusterServiceVersionNames", [])
@@ -359,7 +353,6 @@ def wait_for_csv_succeeded(
                 csv_name,
                 "-n",
                 namespace,
-                retry=True,
                 description=f"reading csv/{csv_name}",
             )
         except CommandError:
@@ -404,7 +397,6 @@ def gpu_operator_ready(ctx: BootstrapContext) -> bool:
         "get",
         "clusterpolicy.nvidia.com",
         "gpu-cluster-policy",
-        retry=True,
         description="reading ClusterPolicy/gpu-cluster-policy",
     )
     status = str(cluster_policy.get("status", {}).get("state", ""))

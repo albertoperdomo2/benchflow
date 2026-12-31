@@ -120,7 +120,6 @@ def apply_cluster_monitoring_config(ctx: BootstrapContext) -> None:
             "cluster-monitoring-config",
             "-n",
             "openshift-monitoring",
-            retry=True,
             description="reading cluster monitoring config",
         )
         data = dict(configmap.get("data") or {})
@@ -190,7 +189,6 @@ def _ensure_dcgm_exporter_metrics_enabled(ctx: BootstrapContext) -> bool:
         "get",
         "clusterpolicy.nvidia.com",
         "gpu-cluster-policy",
-        retry=True,
         description="reading NVIDIA GPU ClusterPolicy",
     )
     if _dcgm_exporter_metrics_enabled(cluster_policy):
