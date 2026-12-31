@@ -17,7 +17,6 @@ class ExecutionContext:
 
 @dataclass(frozen=True, slots=True)
 class BenchmarkOutcome:
-    run_id: str
     start_time: str
     end_time: str
 

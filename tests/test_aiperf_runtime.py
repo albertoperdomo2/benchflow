@@ -82,11 +82,13 @@ def test_aiperf_subprocess_uses_private_writable_working_directory() -> None:
         argv: list[str],
         *,
         env: dict[str, str],
+        stdout: int,
         text: bool,
         check: bool,
         cwd: str,
     ) -> subprocess.CompletedProcess[str]:
         nonlocal observed_work_dir
+        assert stdout == 2  # The bundle path is the command's only stdout.
         observed_work_dir = Path(cwd)
         assert observed_work_dir.is_dir()
         (observed_work_dir / ".cache").mkdir()

@@ -37,10 +37,7 @@ def test_simulator_selects_released_cpu_overlay(tmp_path, nested):
     overlay = backend / "base" if nested else backend
     overlay.mkdir(parents=True)
     (overlay / "patch-vllm.yaml").write_text("kind: Deployment\n")
-    assert (
-        _llmd_recipe_modelserver_overlay_dir(tmp_path, plan, router_chart=True)
-        == overlay
-    )
+    assert _llmd_recipe_modelserver_overlay_dir(tmp_path, plan) == overlay
 
 
 def _simulator_tracing_plan(tmp_path: Path):
@@ -99,8 +96,6 @@ def test_inference_sim_supports_epp_only_tracing(tmp_path: Path) -> None:
     _patch_scheduler_values(
         plan,
         values_path,
-        recipe_layout=True,
-        router_chart=True,
     )
 
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))
@@ -187,7 +182,7 @@ spec:
         encoding="utf-8",
     )
 
-    _patch_recipe_modelserver_overlay(plan, overlay_dir, router_chart=True)
+    _patch_recipe_modelserver_overlay(plan, overlay_dir)
 
     patch = yaml.safe_load(
         (overlay_dir / "patch-vllm.yaml").read_text(encoding="utf-8")

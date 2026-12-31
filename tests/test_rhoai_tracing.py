@@ -18,7 +18,8 @@ TRACING_SMOKE = (
     / "experiments/smoke/qwen3-06b-rhoai-distributed-default-tracing-smoke.yaml"
 )
 TRACE_REPRODUCTION = (
-    REPO_ROOT / "experiments/rhoai/tracing/qwen36-35b-vllm-027-traces-70pct.yaml"
+    REPO_ROOT
+    / "studies/experiments/rhoai/tracing/qwen36-35b-vllm-027-traces-70pct.yaml"
 )
 
 
@@ -109,8 +110,11 @@ def test_rhoai_tracing_instruments_vllm_model_server(tracing_plan) -> None:
     assert env["OTEL_TRACES_SAMPLER_ARG"] == "1.0"
 
 
-def test_rhoai_trace_reproduction_matches_source_run(catalog: ProfileCatalog) -> None:
-    plan = resolve_experiment_matrix(load_experiment(TRACE_REPRODUCTION), catalog)[0]
+def test_rhoai_trace_reproduction_uses_the_untraced_control() -> None:
+    plan = resolve_experiment_matrix(
+        load_experiment(TRACE_REPRODUCTION),
+        ProfileCatalog.load(REPO_ROOT / "studies/profiles"),
+    )[0]
     manifest = render_rhoai_manifest(plan)
     model_server = manifest["spec"]["template"]["containers"][0]
 
@@ -122,16 +126,32 @@ def test_rhoai_trace_reproduction_matches_source_run(catalog: ProfileCatalog) ->
     assert plan.target_cluster.kubeconfig_secret == "psap-h200-fire-athena"
     assert plan.benchmark.aiperf.args["concurrency"] == 32
     assert plan.benchmark.aiperf.args["benchmark_duration"] == 900
-    assert plan.metrics.tracing.sample_ratio == 0.7
+    assert plan.metrics.tracing.mode == "off"
+    assert plan.mlflow.tags["trace_sampling_rate"] == "none"
     assert "--gpu-memory-utilization=0.55" in model_server["args"]
     assert "--max-num-seqs=256" in model_server["args"]
     assert "--max-model-len=131072" in model_server["args"]
-    assert "--collect-detailed-traces=all" in model_server["args"]
+    assert not any("traces" in arg for arg in model_server["args"])
     assert not any(
         arg.startswith("--kv-transfer-config") for arg in model_server["args"]
     )
-    env = {entry["name"]: entry["value"] for entry in model_server["env"]}
-    assert env["OTEL_TRACES_SAMPLER_ARG"] == "0.7"
+    epp = manifest["spec"]["router"]["scheduler"]["template"]["containers"][0]
+    assert "--tracing=true" not in epp["args"]
+    for container in (model_server, epp):
+        assert not any(
+            entry["name"].startswith("OTEL_") for entry in container.get("env", [])
+        )
+
+
+def test_rhoai_detailed_tracing_propagates_the_sampling_ratio(tracing_plan) -> None:
+    tracing_plan.metrics.tracing.sample_ratio = 0.7
+    spec = render_rhoai_manifest(tracing_plan)["spec"]
+    model_server = spec["template"]["containers"][0]
+    epp = spec["router"]["scheduler"]["template"]["containers"][0]
+
+    for container in (model_server, epp):
+        env = {entry["name"]: entry["value"] for entry in container["env"]}
+        assert env["OTEL_TRACES_SAMPLER_ARG"] == "0.7"
 
 
 @pytest.mark.parametrize(
@@ -174,25 +194,30 @@ def test_ordinary_rhoai_profile_remains_uninstrumented(catalog: ProfileCatalog) 
 def test_rhoai_platform_reset_removes_shared_tracing_plane(
     monkeypatch, tracing_plan
 ) -> None:
+    monkeypatch.setattr(platform, "persist_cluster_platform_state", lambda *_: None)
     resets: list[str] = []
     removals: list[tuple[str, str]] = []
     cache_removals: list[tuple[str, str]] = []
-    monkeypatch.setattr(platform, "release_lmcache_gpu_access", lambda *_: None)
     monkeypatch.setattr(
-        platform, "remove_lmcache", lambda cmd, ns: cache_removals.append((cmd, ns))
+        "benchflow.lmcache_gpu.release_lmcache_gpu_access", lambda *_: None
+    )
+    monkeypatch.setattr(
+        "benchflow.lmcache.remove_lmcache",
+        lambda cmd, ns: cache_removals.append((cmd, ns)),
     )
 
     monkeypatch.setattr(
-        platform, "reset_rhoai_platform", lambda: resets.append("rhoai")
+        "benchflow.setup.teardown_rhoai", lambda *_: resets.append("rhoai")
     )
     monkeypatch.setattr(platform, "require_any_command", lambda *_commands: "oc")
     monkeypatch.setattr(
-        platform,
-        "remove_tracing_plane",
+        "benchflow.tracing.remove_tracing_plane",
         lambda command, namespace: removals.append((command, namespace)),
     )
 
-    platform._reset_platform_for_state(tracing_plan, {"platform": "rhoai"})
+    platform._reset_platform_for_state(
+        tracing_plan, {"platform": "rhoai", "shared_services": ["lmcache", "tracing"]}
+    )
     assert cache_removals == [("oc", "benchflow")]
 
     assert resets == ["rhoai"]

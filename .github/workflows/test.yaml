@@ -1,0 +1,88 @@
+name: BenchFlow checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ruff
+      - run: ruff check src tests
+      - run: shellcheck build/check-image.sh
+      - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+
+  functional:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install local replay tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          curl -fsSL https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.4.3/kustomize_v5.4.3_linux_amd64.tar.gz |
+            tar -xz -C "$RUNNER_TEMP" kustomize
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          helm version --short
+          kubectl version --client
+          google-chrome --version
+      - name: Install BenchFlow and an isolated GuideLLM runtime
+        run: |
+          python -m pip install '.[figures]' pytest
+          python -m venv "$RUNNER_TEMP/guidellm"
+          "$RUNNER_TEMP/guidellm/bin/python" -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/guidellm/bin/python" -m pip install guidellm==0.7.3
+      - name: Run unit, compatibility, replay and integration tests
+        env:
+          KUBECONFIG: /dev/null
+          HF_HUB_OFFLINE: "1"
+          HF_DATASETS_OFFLINE: "1"
+          AWS_EC2_METADATA_DISABLED: "true"
+          BENCHFLOW_GUIDELLM_REPLAY_PYTHON: ${{ runner.temp }}/guidellm/bin/python
+          BENCHFLOW_TEST_STATIC_FIGURES: "1"
+        run: |
+          kustomize version
+          python -m pytest -q -rs
+
+  native:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify the native runtime locally
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman
+          podman build --file build/Containerfile --tag localhost/benchflow:check .
+          podman run --rm --network=none --entrypoint /bin/sh localhost/benchflow:check \
+            /usr/local/share/benchflow/check-image.sh "${{ matrix.arch }}"

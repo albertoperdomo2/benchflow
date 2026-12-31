@@ -13,7 +13,7 @@ from typing import Any
 
 from ..cluster import CommandError, require_any_command, run_json_command
 from ..gpu_resources import gpu_count_per_pod
-from ..models import ResolvedRunPlan, ValidationError
+from ..contracts.models import ResolvedRunPlan, ValidationError
 from ..runtime_images import is_inference_sim_image
 from .nsys_report import analyze_capture, write_report
 
@@ -35,8 +35,8 @@ def enabled(plan: ResolvedRunPlan) -> bool:
 def validate(plan: ResolvedRunPlan) -> None:
     if not enabled(plan):
         return
-    if plan.deployment.platform not in {"rhaiis", "llm-d", "rhoai"}:
-        raise ValidationError("nsys profiling supports rhaiis, llm-d and rhoai")
+    if plan.deployment.platform not in {"vllm", "llm-d", "rhoai"}:
+        raise ValidationError("nsys profiling supports vllm, llm-d and rhoai")
     if plan.benchmark.tool != "guidellm":
         raise ValidationError(
             "nsys currently requires GuideLLM's explicit post-warmup measurement hook; "
@@ -151,7 +151,7 @@ def instrument(
         "original_home=${HOME:-/tmp}; original_tmp=${TMPDIR:-/tmp}; original_cache=${XDG_CACHE_HOME:-/tmp}\n"
         f'exec env HOME="$BENCHFLOW_NSYS_DIR/state/home" TMPDIR="$BENCHFLOW_NSYS_DIR/state/tmp" '
         f"{BINARY} launch --session-new={SESSION} --trace={TRACE} "
-        "--sample=none --cpuctxsw=none --cuda-graph-trace=node --wait=all --show-output=true "
+        "--cuda-graph-trace=node --wait=all --show-output=true "
         'env HOME="$original_home" TMPDIR="$original_tmp" XDG_CACHE_HOME="$original_cache" "$@"',
         "benchflow-nsys",
         *argv,
@@ -171,7 +171,7 @@ def _expected_workers(plan: ResolvedRunPlan) -> int:
         if token == "--data-parallel-size":
             dp = int(tokens[index + 1])
     world = runtime.tensor_parallelism * runtime.pipeline_parallelism * dp
-    if plan.deployment.platform == "rhaiis" and (
+    if plan.deployment.platform == "vllm" and (
         plan.deployment.options.get("distributed") or {}
     ).get("enabled"):
         world //= runtime.replicas
@@ -360,6 +360,9 @@ class NsysSession:
                     "start",
                     f"--session={SESSION}",
                     f"--output={target['directory']}/report/capture",
+                    # The launch command rejects these two switches.
+                    "--sample=none",
+                    "--cpuctxsw=none",
                     "--export=sqlite",
                     "--force-overwrite=true",
                 ],

@@ -1,0 +1,237 @@
+apiVersion: benchflow.io/v1alpha1
+kind: MetricsProfile
+metadata:
+  name: kv-block-fallback-v2
+spec:
+  prometheus_url: https://thanos-querier.openshift-monitoring.svc:9091
+  query_step: 15s
+  query_timeout: 30s
+  verify_tls: false
+  queries:
+    prompt_tokens_total: '{__name__=~"(vllm|kserve_vllm):prompt_tokens_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    generation_tokens_total: '{__name__=~"(vllm|kserve_vllm):generation_tokens_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    prompt_tokens_rate_by_source: sum by (pod, source) (rate({__name__=~"(vllm|kserve_vllm):prompt_tokens_by_source_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex", source=~"local_compute|local_cache_hit|external_kv_transfer"}[5m]))
+    generation_token_rate_sum_per_second: sum(rate({__name__=~"(vllm|kserve_vllm):generation_tokens_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}[5m]))
+    request_success_rate_by_pod: sum by (pod) (rate({__name__=~"(vllm|kserve_vllm):request_success_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex", finished_reason!~"abort|error"}[5m]))
+    num_requests_running: '{__name__=~"(vllm|kserve_vllm):num_requests_running", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    num_requests_waiting: '{__name__=~"(vllm|kserve_vllm):num_requests_waiting", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    ttft_p50_seconds: histogram_quantile(0.5, sum(rate({__name__=~"(vllm|kserve_vllm):time_to_first_token_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) by (le))
+    ttft_p90_seconds: histogram_quantile(0.9, sum(rate({__name__=~"(vllm|kserve_vllm):time_to_first_token_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) by (le))
+    ttft_p99_seconds: histogram_quantile(0.99, sum(rate({__name__=~"(vllm|kserve_vllm):time_to_first_token_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) by (le))
+    e2e_request_latency_p50_seconds: histogram_quantile(0.5, sum(rate({__name__=~"(vllm|kserve_vllm):e2e_request_latency_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) by (le))
+    e2e_request_latency_p99_seconds: histogram_quantile(0.99, sum(rate({__name__=~"(vllm|kserve_vllm):e2e_request_latency_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) by (le))
+    tpot_p50_seconds: histogram_quantile(0.5, sum(rate({__name__=~"(vllm|kserve_vllm):request_time_per_output_token_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) by (le))
+    tpot_p99_seconds: histogram_quantile(0.99, sum(rate({__name__=~"(vllm|kserve_vllm):request_time_per_output_token_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) by (le))
+    kv_cache_usage_percent: '{__name__=~"(vllm|kserve_vllm):kv_cache_usage_perc", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    prefix_cache_hit_rate: sum(rate({__name__=~"(vllm|kserve_vllm):prefix_cache_hits(_total)?", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}[5m])) / clamp_min(sum(rate({__name__=~"(vllm|kserve_vllm):prefix_cache_queries(_total)?",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])), 1)
+    kv_offload_bytes_total_by_pod: "sum by (pod, transfer_type) (\n  label_replace({__name__=~\"(vllm|kserve_vllm):kv_offload_load_bytes_total\"\
+      , namespace=\"$namespace\", pod=~\"$modelserver_pod_regex\"}, \"transfer_type\", \"CPU_to_GPU\", \"__name__\"\
+      , \".*\")\n  or label_replace({__name__=~\"(vllm|kserve_vllm):kv_offload_store_bytes_total\", namespace=\"\
+      $namespace\", pod=~\"$modelserver_pod_regex\"}, \"transfer_type\", \"GPU_to_CPU\", \"__name__\", \".*\")\n\
+      )"
+    kv_offload_bytes_rate_by_pod: "sum by (pod, transfer_type) (\n  label_replace(rate({__name__=~\"(vllm|kserve_vllm):kv_offload_load_bytes_total\"\
+      , namespace=\"$namespace\", pod=~\"$modelserver_pod_regex\"}[5m]), \"transfer_type\", \"CPU_to_GPU\", \"__name__\"\
+      , \".*\")\n  or label_replace(rate({__name__=~\"(vllm|kserve_vllm):kv_offload_store_bytes_total\", namespace=\"\
+      $namespace\", pod=~\"$modelserver_pod_regex\"}[5m]), \"transfer_type\", \"GPU_to_CPU\", \"__name__\", \".*\"\
+      )\n)"
+    kv_offload_transfer_bandwidth_by_engine: "sum by (pod, engine, transfer_type) (\n  label_replace(rate({__name__=~\"\
+      (vllm|kserve_vllm):kv_offload_load_bytes_total\", namespace=\"$namespace\", pod=~\"$modelserver_pod_regex\"\
+      }[5m]), \"transfer_type\", \"CPU_to_GPU\", \"__name__\", \".*\")\n  or label_replace(rate({__name__=~\"(vllm|kserve_vllm):kv_offload_store_bytes_total\"\
+      , namespace=\"$namespace\", pod=~\"$modelserver_pod_regex\"}[5m]), \"transfer_type\", \"GPU_to_CPU\", \"__name__\"\
+      , \".*\")\n) / clamp_min(sum by (pod, engine, transfer_type) (\n  label_replace(rate({__name__=~\"(vllm|kserve_vllm):kv_offload_load_time_total\"\
+      , namespace=\"$namespace\", pod=~\"$modelserver_pod_regex\"}[5m]), \"transfer_type\", \"CPU_to_GPU\", \"__name__\"\
+      , \".*\")\n  or label_replace(rate({__name__=~\"(vllm|kserve_vllm):kv_offload_store_time_total\", namespace=\"\
+      $namespace\", pod=~\"$modelserver_pod_regex\"}[5m]), \"transfer_type\", \"GPU_to_CPU\", \"__name__\", \".*\"\
+      )\n), 0.001)"
+    kv_offload_transfer_mean_seconds_by_engine: "sum by (pod, engine, transfer_type) (\n  label_replace(rate({__name__=~\"\
+      (vllm|kserve_vllm):kv_offload_load_time_total\", namespace=\"$namespace\", pod=~\"$modelserver_pod_regex\"\
+      }[5m]), \"transfer_type\", \"CPU_to_GPU\", \"__name__\", \".*\")\n  or label_replace(rate({__name__=~\"(vllm|kserve_vllm):kv_offload_store_time_total\"\
+      , namespace=\"$namespace\", pod=~\"$modelserver_pod_regex\"}[5m]), \"transfer_type\", \"GPU_to_CPU\", \"__name__\"\
+      , \".*\")\n) / clamp_min(sum by (pod, engine, transfer_type) (\n  label_replace(rate({__name__=~\"(vllm|kserve_vllm):kv_offload_load_size_count\"\
+      , namespace=\"$namespace\", pod=~\"$modelserver_pod_regex\"}[5m]), \"transfer_type\", \"CPU_to_GPU\", \"__name__\"\
+      , \".*\")\n  or label_replace(rate({__name__=~\"(vllm|kserve_vllm):kv_offload_store_size_count\", namespace=\"\
+      $namespace\", pod=~\"$modelserver_pod_regex\"}[5m]), \"transfer_type\", \"GPU_to_CPU\", \"__name__\", \".*\"\
+      )\n), 0.001)"
+    kv_offload_load_to_store_byte_ratio_by_engine: sum by (pod, engine) (increase({__name__=~"(vllm|kserve_vllm):kv_offload_load_bytes_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) / clamp_min(sum by (pod, engine) (increase({__name__=~"(vllm|kserve_vllm):kv_offload_store_bytes_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])), 1)
+    kv_offload_lookup_sync_p99_seconds_by_engine: histogram_quantile(0.99, sum by (pod, engine, le) (rate({__name__=~"(vllm|kserve_vllm):kv_offload_lookup_sync_delay_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])))
+    kv_offload_lookup_async_mean_seconds_by_engine: sum by (pod, engine) (rate({__name__=~"(vllm|kserve_vllm):kv_offload_lookup_async_delay_seconds_sum",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) / clamp_min(sum by (pod, engine) (rate({__name__=~"(vllm|kserve_vllm):kv_offload_lookup_async_delay_seconds_count",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])), 0.001)
+    kv_offload_cpu_cache_usage_by_engine: "sum by (pod, engine, state) (\n  label_replace({__name__=~\"(vllm|kserve_vllm):kv_offload_cpu_cache_usage_perc\"\
+      , namespace=\"$namespace\", pod=~\"$modelserver_pod_regex\"}, \"state\", \"occupied\", \"__name__\", \".*\"\
+      )\n  or label_replace({__name__=~\"(vllm|kserve_vllm):kv_offload_cpu_cache_read_usage_perc\", namespace=\"\
+      $namespace\", pod=~\"$modelserver_pod_regex\"}, \"state\", \"read_pinned\", \"__name__\", \".*\")\n  or label_replace({__name__=~\"\
+      (vllm|kserve_vllm):kv_offload_cpu_cache_write_usage_perc\", namespace=\"$namespace\", pod=~\"$modelserver_pod_regex\"\
+      }, \"state\", \"write_pinned\", \"__name__\", \".*\")\n)"
+    kv_offload_allocation_failures_rate_by_engine: sum by (pod, engine) (rate({__name__=~"(vllm|kserve_vllm):kv_offload_allocation_failure_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m]))
+    external_prefix_cache_hit_rate_by_engine: sum by (pod, engine) (rate({__name__=~"(vllm|kserve_vllm):external_prefix_cache_hits(_total)?",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) / clamp_min(sum by (pod, engine) (rate({__name__=~"(vllm|kserve_vllm):external_prefix_cache_queries(_total)?",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])), 1)
+    external_kv_transfer_prompt_token_share_by_engine: sum by (pod, engine) (rate({__name__=~"(vllm|kserve_vllm):prompt_tokens_by_source_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex", source="external_kv_transfer"}[5m])) / clamp_min(sum
+      by (pod, engine) (rate({__name__=~"(vllm|kserve_vllm):prompt_tokens_by_source_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}[5m])), 1)
+    model_memory_working_set_bytes_by_pod: container_memory_working_set_bytes{namespace="$namespace", pod=~"$modelserver_pod_regex",
+      container!="POD", container!=""}
+    model_memory_rss_bytes_by_pod: container_memory_rss{namespace="$namespace", pod=~"$modelserver_pod_regex", container!="POD",
+      container!=""}
+    num_preemptions_rate: rate({__name__=~"(vllm|kserve_vllm):num_preemptions_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])
+    avg_gpu_utilization: avg(DCGM_FI_DEV_GPU_UTIL{exported_namespace="$namespace", exported_pod=~".*$release.*"})
+    gpu_memory_used_by_pod: DCGM_FI_DEV_FB_USED{exported_namespace="$namespace", exported_pod=~".*$release.*"}
+    raw_prompt_tokens_by_source_total: '{__name__="vllm:prompt_tokens_by_source_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_success_total: '{__name__="vllm:request_success_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_num_preemptions_total: '{__name__="vllm:num_preemptions_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_load_bytes_total: '{__name__="vllm:kv_offload_load_bytes_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_store_bytes_total: '{__name__="vllm:kv_offload_store_bytes_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_load_time_total: '{__name__="vllm:kv_offload_load_time_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_store_time_total: '{__name__="vllm:kv_offload_store_time_total", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_allocation_failure_total: '{__name__="vllm:kv_offload_allocation_failure_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_lookup_sync_delay_seconds_bucket: '{__name__="vllm:kv_offload_lookup_sync_delay_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_lookup_sync_delay_seconds_sum: '{__name__="vllm:kv_offload_lookup_sync_delay_seconds_sum", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_lookup_sync_delay_seconds_count: '{__name__="vllm:kv_offload_lookup_sync_delay_seconds_count",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_lookup_async_delay_seconds_bucket: '{__name__="vllm:kv_offload_lookup_async_delay_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_lookup_async_delay_seconds_sum: '{__name__="vllm:kv_offload_lookup_async_delay_seconds_sum",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_lookup_async_delay_seconds_count: '{__name__="vllm:kv_offload_lookup_async_delay_seconds_count",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_load_size_bucket: '{__name__="vllm:kv_offload_load_size_bucket", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_store_size_bucket: '{__name__="vllm:kv_offload_store_size_bucket", namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    model_cpu_usage_seconds_total: container_cpu_usage_seconds_total{namespace="$namespace", pod=~"$modelserver_pod_regex",
+      container!="POD", container!=""}
+    raw_kv_offload_member_index_chunks: '{__name__="vllm:kv_offload_member_index_chunks", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_member_index_members: '{__name__="vllm:kv_offload_member_index_members", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_member_index_references: '{__name__="vllm:kv_offload_member_index_references", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_member_index_insertions_total: '{__name__="vllm:kv_offload_member_index_insertions_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_member_index_removals_total: '{__name__="vllm:kv_offload_member_index_removals_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_member_index_maintenance_seconds_total: '{__name__="vllm:kv_offload_member_index_maintenance_seconds_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_block_fallback_attempts_total: '{__name__="vllm:kv_offload_block_fallback_attempts_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_block_fallback_probes_total: '{__name__="vllm:kv_offload_block_fallback_probes_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_block_fallback_hits_total: '{__name__="vllm:kv_offload_block_fallback_hits_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_block_fallback_matched_tokens_total: '{__name__="vllm:kv_offload_block_fallback_matched_tokens_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_block_fallback_loaded_tokens_total: '{__name__="vllm:kv_offload_block_fallback_loaded_tokens_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_block_fallback_seconds_total: '{__name__="vllm:kv_offload_block_fallback_seconds_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    kv_offload_member_index_reference_changes_per_second_by_engine: label_replace(sum by (pod, engine) (rate({__name__="vllm:kv_offload_member_index_insertions_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])), "operation", "insertions", "__name__", ".*")
+      or label_replace(sum by (pod, engine) (rate({__name__="vllm:kv_offload_member_index_removals_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}[5m])), "operation", "removals", "__name__", ".*")
+    kv_offload_member_index_maintenance_seconds_per_second_by_engine: sum by (pod, engine) (rate({__name__="vllm:kv_offload_member_index_maintenance_seconds_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m]))
+    kv_offload_block_fallback_attempts_per_second_by_engine: sum by (pod, engine) (rate({__name__="vllm:kv_offload_block_fallback_attempts_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m]))
+    kv_offload_block_fallback_hit_ratio_by_engine: sum by (pod, engine) (rate({__name__="vllm:kv_offload_block_fallback_hits_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) / (sum by (pod, engine) (rate({__name__="vllm:kv_offload_block_fallback_attempts_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) > 0)
+    kv_offload_block_fallback_probes_per_attempt_by_engine: sum by (pod, engine) (rate({__name__="vllm:kv_offload_block_fallback_probes_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) / (sum by (pod, engine) (rate({__name__="vllm:kv_offload_block_fallback_attempts_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) > 0)
+    kv_offload_block_fallback_matched_tokens_per_second_by_engine: sum by (pod, engine) (rate({__name__="vllm:kv_offload_block_fallback_matched_tokens_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m]))
+    kv_offload_block_fallback_loaded_tokens_per_second_by_engine: sum by (pod, engine) (rate({__name__="vllm:kv_offload_block_fallback_loaded_tokens_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m]))
+    kv_offload_block_fallback_mean_seconds_per_attempt_by_engine: sum by (pod, engine) (rate({__name__="vllm:kv_offload_block_fallback_seconds_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) / (sum by (pod, engine) (rate({__name__="vllm:kv_offload_block_fallback_attempts_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) > 0)
+    kv_offload_block_fallback_seconds_per_second_by_engine: sum by (pod, engine) (rate({__name__="vllm:kv_offload_block_fallback_seconds_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m]))
+    model_cpu_cores_by_container: sum by (pod, container) (rate(container_cpu_usage_seconds_total{namespace="$namespace",
+      pod=~"$modelserver_pod_regex", container!="POD", container!=""}[5m]))
+    raw_container_cpu_cfs_periods_total: container_cpu_cfs_periods_total{namespace="$namespace", pod=~"$modelserver_pod_regex",
+      container!="POD", container!=""}
+    raw_container_cpu_cfs_throttled_periods_total: container_cpu_cfs_throttled_periods_total{namespace="$namespace",
+      pod=~"$modelserver_pod_regex", container!="POD", container!=""}
+    model_cpu_throttled_period_ratio_by_container: sum by (pod, container) (rate(container_cpu_cfs_throttled_periods_total{namespace="$namespace",
+      pod=~"$modelserver_pod_regex", container!="POD", container!=""}[5m])) / (sum by (pod, container) (rate(container_cpu_cfs_periods_total{namespace="$namespace",
+      pod=~"$modelserver_pod_regex", container!="POD", container!=""}[5m])) > 0)
+    raw_kv_offload_lookup_deferred_total: '{__name__="vllm:kv_offload_lookup_deferred_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_block_fallback_busy_skips_total: '{__name__="vllm:kv_offload_block_fallback_busy_skips_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_block_fallback_alternate_backings_total: '{__name__="vllm:kv_offload_block_fallback_alternate_backings_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_load_completed_total: '{__name__="vllm:kv_offload_load_completed_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_load_completed_tokens_total: '{__name__="vllm:kv_offload_load_completed_tokens_total", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_load_completion_seconds_bucket: '{__name__="vllm:kv_offload_load_completion_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_load_completion_seconds_sum: '{__name__="vllm:kv_offload_load_completion_seconds_sum", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_kv_offload_load_completion_seconds_count: '{__name__="vllm:kv_offload_load_completion_seconds_count", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_time_to_first_token_seconds_bucket: '{__name__="vllm:time_to_first_token_seconds_bucket", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_time_to_first_token_seconds_sum: '{__name__="vllm:time_to_first_token_seconds_sum", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_time_to_first_token_seconds_count: '{__name__="vllm:time_to_first_token_seconds_count", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_queue_time_seconds_bucket: '{__name__="vllm:request_queue_time_seconds_bucket", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_queue_time_seconds_sum: '{__name__="vllm:request_queue_time_seconds_sum", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_queue_time_seconds_count: '{__name__="vllm:request_queue_time_seconds_count", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_prefill_time_seconds_bucket: '{__name__="vllm:request_prefill_time_seconds_bucket", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_prefill_time_seconds_sum: '{__name__="vllm:request_prefill_time_seconds_sum", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_prefill_time_seconds_count: '{__name__="vllm:request_prefill_time_seconds_count", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_decode_time_seconds_bucket: '{__name__="vllm:request_decode_time_seconds_bucket", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_decode_time_seconds_sum: '{__name__="vllm:request_decode_time_seconds_sum", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_decode_time_seconds_count: '{__name__="vllm:request_decode_time_seconds_count", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_inference_time_seconds_bucket: '{__name__="vllm:request_inference_time_seconds_bucket", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_inference_time_seconds_sum: '{__name__="vllm:request_inference_time_seconds_sum", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    raw_request_inference_time_seconds_count: '{__name__="vllm:request_inference_time_seconds_count", namespace="$namespace",
+      pod=~"$modelserver_pod_regex"}'
+    ttft_p95_seconds: histogram_quantile(0.95, sum by (le) (rate({__name__="vllm:time_to_first_token_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])))
+    kv_offload_deferred_rate_by_reason: sum by (pod, engine, reason) (rate({__name__="vllm:kv_offload_lookup_deferred_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m]))
+    kv_offload_load_completion_mean_seconds_by_kind: sum by (pod, engine, kind) (rate({__name__="vllm:kv_offload_load_completion_seconds_sum",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])) / sum by (pod, engine, kind) (rate({__name__="vllm:kv_offload_load_completion_seconds_count",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m]))
+    kv_offload_load_completion_p99_seconds_by_kind: histogram_quantile(0.99, sum by (pod, engine, kind, le) (rate({__name__="vllm:kv_offload_load_completion_seconds_bucket",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m])))
+    kv_offload_completed_load_rate_by_kind: sum by (pod, engine, kind) (rate({__name__="vllm:kv_offload_load_completed_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m]))
+    kv_offload_completed_load_tokens_rate_by_kind: sum by (pod, engine, kind) (rate({__name__="vllm:kv_offload_load_completed_tokens_total",
+      namespace="$namespace", pod=~"$modelserver_pod_regex"}[5m]))

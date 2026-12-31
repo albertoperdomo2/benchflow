@@ -1,0 +1,48 @@
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: nemotron253-kv-block-fallback-pilot
+spec:
+  model:
+    name: nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8
+  deployment_profile: llm-d-kv-blocks-nemotron253-cpu-k4
+  benchmark_profile: kv-block-fallback-nemotron128k-agentx-pilot-s42
+  overrides:
+    runtime:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchFields:
+                  - key: metadata.name
+                    operator: In
+                    values:
+                      - psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+  metrics_profile: kv-block-fallback
+  namespace: benchflow
+  target:
+    endpoint_scope: external
+  stages:
+    download: true
+    deploy: true
+    benchmark: true
+    collect: true
+    cleanup: true
+  mlflow:
+    experiment: kv-block-fallback-nemotron253
+    tags:
+      study: kv-block-fallback
+      stage: pilot
+      baseline_kind: released-chunk-lookup
+      vllm_release: v0.32.0
+      vllm_source_commit: 5df63a7203cdb9328d824a27b682e77c7b9928be
+      llm_d_release: v0.9.0
+      logical_block_tokens: '64'
+      calibration_status: provisional
+      workload_family: agentx
+      placement_policy: sequential-pinned-h200-node
+      target_node: psap-fire-athena-bnfx9-worker-gpu-h200-66lrw
+  execution:
+    mode: sequential
+    timeout: 8h
+    verify_completions: true

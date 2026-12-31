@@ -1,116 +1,109 @@
 from __future__ import annotations
 
 import shlex
-import time
+from hashlib import sha256
 
-from ..cluster import CommandError, require_any_command, run_command, run_json_command
-from ..models import ResolvedRunPlan
-from ..renderers.deployment import rhoai_profiler_configmap_name
+from ..cluster import CommandError, run_json_command
+from ..contracts.models import ResolvedRunPlan
 from ..rhoai_mooncake import (
-    mooncake_configmap_name,
-    mooncake_master_name,
-    mooncake_master_service_name,
-    mooncake_nvme_release_directory,
+    mooncake_store_release_directory,
     rhoai_mooncake_spec,
 )
-from ..rhoai_gateway import RHOAI_GATEWAY_NAMESPACE, rhoai_release_gateway_name
 from ..ui import detail
 from .retry import run_cleanup_command_with_retry
 
 
-def _deployment_kind(plan: ResolvedRunPlan) -> str:
-    return str(plan.deployment.target.resource_kind or "LLMInferenceService").strip()
+def dra_scratch_jobs(plan, nodes: list[str], owner_uid: str) -> list[dict]:
+    """Clean private native/Mooncake directories after the model pods have gone."""
+    from ..contracts.models import resource_name
+    from ..platforms.rhoai_dra import HOSTNAME, validate_selected_nodes
+    from ..remote_jobs import _remote_image
 
-
-def _deployment_resource(plan: ResolvedRunPlan) -> str:
-    return _deployment_kind(plan).lower()
-
-
-def _delete_profiler_configmap(
-    plan: ResolvedRunPlan, *, kubectl_cmd: str, namespace: str
-) -> None:
-    if not plan.execution.profiling.enabled:
-        return
-    run_command(
-        [
-            kubectl_cmd,
-            "delete",
-            "configmap",
-            rhoai_profiler_configmap_name(plan),
-            "-n",
-            namespace,
-            "--ignore-not-found",
-        ],
-        check=False,
-    )
-
-
-def _delete_runtime_pvcs(
-    plan: ResolvedRunPlan, *, kubectl_cmd: str, namespace: str
-) -> None:
-    for pvc_mount in plan.deployment.runtime.pvc_mounts:
-        if not pvc_mount.create:
-            continue
-        run_command(
-            [
-                kubectl_cmd,
-                "delete",
-                "pvc",
-                pvc_mount.claim_name,
-                "-n",
-                namespace,
-                "--ignore-not-found",
-            ],
-            check=False,
+    release = resource_name(plan.deployment.release_name, "release")
+    runtime = plan.deployment.runtime
+    mooncake = rhoai_mooncake_spec(plan)
+    paths = [
+        mount
+        for mount in runtime.host_paths
+        if not mount.read_only
+        and (
+            mount.cleanup
+            or (
+                mooncake
+                and mooncake.is_standalone
+                and mount.name == mooncake.volume_name
+            )
         )
-
-
-def _delete_release_gateway(plan: ResolvedRunPlan, *, kubectl_cmd: str) -> None:
-    if _deployment_kind(plan) != "LLMInferenceService":
-        return
-    run_command(
-        [
-            kubectl_cmd,
-            "delete",
-            "gateway",
-            rhoai_release_gateway_name(plan),
-            "-n",
-            RHOAI_GATEWAY_NAMESPACE,
-            "--ignore-not-found",
+    ]
+    if not paths:
+        return []
+    validate_selected_nodes(plan, nodes)
+    # Each mount exposes only the same release subdirectory used by the model.
+    # Repeating this job, even after an interrupted delete, cannot erase a sibling.
+    container = {
+        "name": "clean",
+        "image": runtime.image or _remote_image(plan),
+        "command": [
+            "sh",
+            "-ec",
+            'for dir in "$@"; do find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; done',
+            "clean",
         ],
-        check=False,
-    )
-
-
-def _delete_mooncake_resources(
-    plan: ResolvedRunPlan, *, kubectl_cmd: str, namespace: str
-) -> None:
-    if rhoai_mooncake_spec(plan) is None:
-        return
-    for resource, name in (
-        ("deployment", mooncake_master_name(plan)),
-        ("service", mooncake_master_service_name(plan)),
-        ("configmap", mooncake_configmap_name(plan)),
-        ("podmonitor", mooncake_master_name(plan)),
-    ):
-        run_command(
-            [
-                kubectl_cmd,
-                "delete",
-                resource,
-                name,
-                "-n",
-                namespace,
-                "--ignore-not-found",
+        "args": [f"/scratch/{path.name}" for path in paths],
+        "volumeMounts": [
+            {
+                "name": path.name,
+                "mountPath": f"/scratch/{path.name}",
+                "subPath": release,
+            }
+            for path in paths
+        ],
+    }
+    jobs = []
+    for node in nodes:
+        # A retry recognizes the job by owner and node, even after losing its first API response.
+        identity = sha256(f"{owner_uid}/{node}".encode()).hexdigest()[:20]
+        pod = {
+            "restartPolicy": "Never",
+            "nodeSelector": {HOSTNAME: node},
+            "serviceAccountName": runtime.service_account_name
+            or plan.resources.target_service_account,
+            "automountServiceAccountToken": False,
+            "containers": [container],
+            "volumes": [
+                {
+                    "name": path.name,
+                    "hostPath": {"path": path.host_path, "type": path.type},
+                }
+                for path in paths
             ],
-            check=False,
+        }
+        if runtime.tolerations:
+            pod["tolerations"] = runtime.tolerations
+        jobs.append(
+            {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": f"bflow-clean-{identity}",
+                    "namespace": plan.deployment.namespace,
+                    "labels": {"benchflow.io/owner-uid": owner_uid},
+                },
+                "spec": {
+                    "backoffLimit": 1,
+                    "activeDeadlineSeconds": 600,
+                    "ttlSecondsAfterFinished": 600,
+                    "template": {"spec": pod},
+                },
+            }
         )
+    return jobs
 
 
-def _clean_mooncake_nvme_store(
+def _clean_mooncake_store(
     plan: ResolvedRunPlan, *, kubectl_cmd: str, namespace: str
 ) -> None:
-    release_dir = mooncake_nvme_release_directory(plan)
+    release_dir = mooncake_store_release_directory(plan)
     if release_dir is None:
         return
     payload = run_json_command(
@@ -147,15 +140,15 @@ def _clean_mooncake_nvme_store(
                 "-ec",
                 f"rm -rf -- {target}",
             ],
-            description=(f"cleaning rhoai Mooncake NVMe cache through pod {pod_name}"),
+            description=(f"cleaning rhoai Mooncake store cache through pod {pod_name}"),
         )
         if result.returncode != 0:
             detail(
-                "Failed to delete Mooncake NVMe cache from "
+                "Failed to delete Mooncake store cache from "
                 f"{pod_name}: {str(result.stderr or result.stdout or '').strip()}"
             )
             continue
-        detail(f"Deleted Mooncake NVMe cache from {pod_name}")
+        detail(f"Deleted Mooncake store cache from {pod_name}")
 
 
 def _runtime_container_with_host_path(pod: dict, host_path_name: str) -> str:
@@ -264,97 +257,4 @@ def _clean_runtime_host_path_contents(
     detail(
         "Deleted rhoai runtime hostPath contents on node(s): "
         + ", ".join(sorted(cleaned_nodes))
-    )
-
-
-def cleanup_rhoai(
-    plan: ResolvedRunPlan,
-    *,
-    wait_for_deletion: bool = True,
-    timeout_seconds: int = 300,
-    skip_if_not_exists: bool = True,
-) -> None:
-    kubectl_cmd = require_any_command("oc", "kubectl")
-    namespace = plan.deployment.namespace
-    release_name = plan.deployment.release_name
-    resource = _deployment_resource(plan)
-    resource_kind = _deployment_kind(plan)
-
-    exists = run_command(
-        [
-            kubectl_cmd,
-            "get",
-            resource,
-            release_name,
-            "-n",
-            namespace,
-            "-o",
-            "name",
-        ],
-        capture_output=True,
-        check=False,
-    )
-    if exists.returncode != 0:
-        _delete_profiler_configmap(plan, kubectl_cmd=kubectl_cmd, namespace=namespace)
-        _delete_runtime_pvcs(plan, kubectl_cmd=kubectl_cmd, namespace=namespace)
-        _delete_release_gateway(plan, kubectl_cmd=kubectl_cmd)
-        _delete_mooncake_resources(plan, kubectl_cmd=kubectl_cmd, namespace=namespace)
-        if skip_if_not_exists:
-            return
-        raise CommandError(
-            f"{resource_kind} {release_name} not found in namespace {namespace}"
-        )
-
-    _clean_mooncake_nvme_store(plan, kubectl_cmd=kubectl_cmd, namespace=namespace)
-    _clean_runtime_host_path_contents(
-        plan, kubectl_cmd=kubectl_cmd, namespace=namespace
-    )
-    run_command(
-        [
-            kubectl_cmd,
-            "delete",
-            resource,
-            release_name,
-            "-n",
-            namespace,
-        ]
-    )
-
-    if not wait_for_deletion:
-        _delete_profiler_configmap(plan, kubectl_cmd=kubectl_cmd, namespace=namespace)
-        _delete_runtime_pvcs(plan, kubectl_cmd=kubectl_cmd, namespace=namespace)
-        _delete_release_gateway(plan, kubectl_cmd=kubectl_cmd)
-        _delete_mooncake_resources(plan, kubectl_cmd=kubectl_cmd, namespace=namespace)
-        return
-
-    deadline = time.time() + timeout_seconds
-    while time.time() < deadline:
-        current = run_command(
-            [
-                kubectl_cmd,
-                "get",
-                resource,
-                release_name,
-                "-n",
-                namespace,
-                "-o",
-                "name",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        if current.returncode != 0:
-            _delete_profiler_configmap(
-                plan, kubectl_cmd=kubectl_cmd, namespace=namespace
-            )
-            _delete_runtime_pvcs(plan, kubectl_cmd=kubectl_cmd, namespace=namespace)
-            _delete_release_gateway(plan, kubectl_cmd=kubectl_cmd)
-            _delete_mooncake_resources(
-                plan, kubectl_cmd=kubectl_cmd, namespace=namespace
-            )
-            return
-        time.sleep(5)
-
-    raise CommandError(
-        f"timed out waiting for {resource_kind} deletion: {release_name}"
     )

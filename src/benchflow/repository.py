@@ -17,6 +17,10 @@ def clone_repo(
     if delete_existing and output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
+    from .replay.git import COMMIT, checkout_commit
+
+    if COMMIT.fullmatch(revision):
+        return checkout_commit(url, revision, output_dir)
     run_command(["git", "clone", url, str(output_dir)])
     run_command(["git", "checkout", revision], cwd=output_dir)
     result = run_command(

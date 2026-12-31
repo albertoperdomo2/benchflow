@@ -1,0 +1,51 @@
+apiVersion: benchflow.io/v1alpha1
+kind: DeploymentProfile
+metadata:
+  name: rhoai-mooncake-cephfs-nemotron253-multinode
+extends: rhoai-hbm-nemotron253-multinode
+spec:
+  runtime:
+    env:
+      MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER: '1048576'
+      MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER: '1048576'
+      MC_TCP_ADMISSION_TIMEOUT_MS: '60000'
+      VLLM_MOONCAKE_STORE_TIER_LOG: '1'
+      MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS: '60000'
+    vllm_args:
+    - --max-model-len=131072
+    - --max-num-seqs=256
+    - --gpu-memory-utilization=0.8
+    - --kv-cache-dtype=auto
+    - --seed=0
+    - --trust-remote-code
+    - --no-enable-log-requests
+    - --enable-prefix-caching
+    - --enable-prompt-tokens-details
+    - --kv-transfer-config={"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}
+    pvc_mounts:
+    - name: cephfs-kv-cache
+      claim_name: nemotron-mooncake-multinode-kv-cache
+      mount_path: /mnt/cephfs-kv-cache
+      create: true
+      storage_class_name: rook-cephfs-fast
+      size: 6Ti
+      access_modes:
+      - ReadWriteMany
+  options:
+    mooncake_store:
+      mode: standalone-store
+      kv_lease_ttl_ms: 60000
+      local_buffer_size: 4GB
+      offload_local_buffer_size_bytes: 68719476736
+      store_global_segment_size: 256GB
+      protocol: tcp
+      device_name: ''
+      offload_path: /mnt/cephfs-kv-cache
+      offload_size_limit_bytes: '3298534883328'
+      resources:
+        requests:
+          cpu: '8'
+          memory: 336Gi
+        limits:
+          memory: 368Gi
+      volume_name: cephfs-kv-cache

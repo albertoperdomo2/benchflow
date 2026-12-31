@@ -48,6 +48,5 @@ spec:
       cache_state: fresh-release-and-empty-scratch-or-new-PVC-per-cell
       rerun_of_matrix: nemotron253-native-fs-multinode-matrix-9d9367
       rerun_reason: external-50s-idle-timeout-and-new-node-pool
-      study_runtime_sha256: 99dbee1578434e2ebf4c5356b0f25e7fc825ae067067a48cfa6a31d74d44e9fd
       gpu_nodes: diadochos-hqxzk-gpu-h100-mt46x,diadochos-hqxzk-gpu-h100-gjfjh
       benchmark_transport: external-gateway-with-EPP

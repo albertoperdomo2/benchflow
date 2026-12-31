@@ -1,11 +1,5 @@
-from .prometheus import collect_metrics
-from .viewer import (
-    generate_mlflow_metrics_dashboard_report,
-    serve_mlflow_metrics_dashboard,
-)
+"""Collect cluster Prometheus samples for a local run bundle."""
 
-__all__ = [
-    "collect_metrics",
-    "generate_mlflow_metrics_dashboard_report",
-    "serve_mlflow_metrics_dashboard",
-]
+from .prometheus import collect_metrics
+
+__all__ = ["collect_metrics"]

@@ -1,50 +1,61 @@
-from __future__ import annotations
+"""Experiment resolution and execution commands."""
 
-import argparse
-import json
 from pathlib import Path
-
+import os
 import click
 
 from ..cluster import (
+    INTERACTIVE_RETRY_SECONDS,
     CommandError,
     get_current_namespace,
-    require_any_command,
-    use_kubeconfig,
+    transient_retry_limit,
 )
-from ..contracts import StageSpec
-from ..loaders import load_run_plan_data
+from ..config.inputs import create_experiment, resolve_inputs
 from ..orchestration import (
-    MATRIX_PARENT_EXECUTION_LABEL,
     cancel_execution,
+    execution_status,
     follow_execution,
     list_benchflow_executions,
-    list_execution_payloads,
+    list_execution_steps,
     render_execution_manifest,
     render_matrix_execution_manifest,
+    stream_execution_logs,
     submit_execution_manifest,
     summarize_execution,
-    get_execution,
 )
-from ..plans import reset_matrix_child_release_for_rerun
-from ..renderers.deployment import write_deployment_assets
-from ..rhoai_gateway import (
-    load_rhoai_gateway_configuration,
-    render_rhoai_release_gateway,
-)
-from ..ui import detail, step, success
+from ..orchestration.rerun import render_rerun
+from ..orchestration.results import fetch_execution_results
+from ..plan_summary import summarize_plans
+from ..ui import detail, warning
+from .inputs import experiment_options
 from .shared import (
     dump,
     dump_yaml,
-    experiment_input_options,
     format_experiment_list,
-    invoke_handler,
-    load_plan,
-    load_plans,
+    format_fields,
+    format_option,
+    format_table,
+    print_path,
+    print_result,
+    text_format,
 )
 
+_execution_namespace = click.option(
+    "--namespace",
+    help="Execution namespace. Defaults to BENCHFLOW_NAMESPACE, then the current context.",
+)
+_follow = click.option(
+    "--follow",
+    is_flag=True,
+    help="Wait for completion. Exits 1 when the execution fails.",
+)
+_manifest_output = click.option(
+    "--output",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Also write the submitted PipelineRun to this YAML file.",
+)
+_plan_format = format_option("yaml", "json")
 
-TARGET_KUBECONFIG_SECRET_LABEL = "benchflow.io/target-kubeconfig-secret"
 LIST_STATUS_CHOICES = (
     "all",
     "active",
@@ -55,36 +66,6 @@ LIST_STATUS_CHOICES = (
     "succeeded",
     "failed",
 )
-
-
-def _namespace_from_args(args: argparse.Namespace) -> str:
-    return args.namespace or get_current_namespace()
-
-
-def cmd_validate(args: argparse.Namespace) -> int:
-    load_plans(args)
-    print("valid")
-    return 0
-
-
-def cmd_list(args: argparse.Namespace) -> int:
-    namespace = _namespace_from_args(args)
-    all_entries = list_benchflow_executions(namespace, include_completed=True)
-    entries = [
-        entry for entry in all_entries if _list_status_matches(entry, args.status)
-    ]
-    if args.format == "json":
-        print(dump(entries, "json"))
-        return 0
-    if args.format == "yaml":
-        print(dump(entries, "yaml"))
-        return 0
-    if not entries:
-        print("No BenchFlow experiments found.")
-        return 0
-    entries = _list_entries_with_matrix_context(all_entries, entries)
-    print(format_experiment_list(entries))
-    return 0
 
 
 def _list_status_matches(summary: dict[str, object], status: str) -> bool:
@@ -131,564 +112,418 @@ def _resolve_cancel_targets(
     else:
         if not exact.get("experiment"):
             raise CommandError(
-                f"execution {identifier} exists in {namespace} but is not a BenchFlow experiment"
+                f"execution {identifier} exists in {namespace} but is not a BenchFlow experiment",
+                code="conflict",
             )
         if exact.get("finished"):
-            raise CommandError(f"execution {identifier} is already finished")
+            raise CommandError(
+                f"execution {identifier} is already finished", code="conflict"
+            )
         return [exact]
 
     entries = list_benchflow_executions(namespace, include_completed=False)
     matches = [entry for entry in entries if entry.get("experiment") == identifier]
     if not matches:
         raise CommandError(
-            f"no active BenchFlow experiment found for {identifier!r} in namespace {namespace}"
+            f"no active BenchFlow experiment found for {identifier!r} in namespace {namespace}",
+            code="not_found",
+            next_command=f"bflow experiment list --namespace {namespace} --status active",
         )
     if len(matches) > 1 and not cancel_all:
         names = ", ".join(str(entry["name"]) for entry in matches)
         raise CommandError(
             f"multiple active executions match experiment {identifier!r}: {names}; "
-            "use the execution name or pass --all"
+            "use the execution name or pass --all",
+            code="conflict",
         )
     return matches if cancel_all else [matches[0]]
 
 
-def cmd_cancel(args: argparse.Namespace) -> int:
-    namespace = _namespace_from_args(args)
-    targets = _resolve_cancel_targets(
-        namespace,
-        args.identifier,
-        cancel_all=args.all_matches,
-    )
-    step(
-        f"Cancelling {len(targets)} BenchFlow execution"
-        f"{'' if len(targets) == 1 else 's'} in namespace {namespace}"
-    )
-    for target in targets:
-        name = str(target["name"])
-        detail(f"{name} (experiment={target['experiment']}, status={target['status']})")
-        cancel_execution(namespace, name)
-        success(f"Cancellation requested for {name}")
-    return 0
+@click.group("experiment")
+def experiment_group():
+    """Resolve profiles into RunPlans and manage their executions."""
 
 
-def cmd_resolve(args: argparse.Namespace) -> int:
-    plans = load_plans(args)
-    payload: object
-    if len(plans) == 1:
-        payload = plans[0].to_dict()
-    else:
-        payload = [plan.to_dict() for plan in plans]
-    print(dump(payload, args.format))
-    return 0
-
-
-def cmd_render_pipelinerun(args: argparse.Namespace) -> int:
-    plans = load_plans(args)
-    if len(plans) == 1:
-        manifest = render_execution_manifest(
-            plans[0],
-            execution_name=args.pipeline_name,
-            benchflow_image=args.benchflow_image,
-        )
-    else:
-        manifest = render_matrix_execution_manifest(
-            plans,
-            child_execution_name=args.pipeline_name,
-            benchflow_image=args.benchflow_image,
-        )
-    print(dump_yaml(manifest))
-    return 0
-
-
-def cmd_render_deployment(args: argparse.Namespace) -> int:
-    plan = load_plan(args)
-    output_dir = Path(args.output_dir).resolve()
-    rhoai_release_gateway = None
-    if (
-        plan.deployment.platform == "rhoai"
-        and plan.deployment.target.resource_kind != "InferenceService"
-    ):
-        if plan.target_cluster.kubeconfig_secret and not plan.target_cluster.kubeconfig:
-            raise CommandError(
-                "render-deployment for a remote RHOAI LLMInferenceService requires "
-                "--target-kubeconfig so BenchFlow can render and validate its "
-                "release-scoped Gateway."
-            )
-        with use_kubeconfig(plan.target_cluster.kubeconfig):
-            kubectl_cmd = require_any_command("oc", "kubectl")
-            config = load_rhoai_gateway_configuration(kubectl_cmd)
-            rhoai_release_gateway = render_rhoai_release_gateway(plan, config)
-    written = write_deployment_assets(
-        plan,
-        output_dir,
-        rhoai_release_gateway=rhoai_release_gateway,
-    )
-    for path in written:
-        print(path)
-    return 0
-
-
-def _pipeline_param_value(payload: dict[str, object], param_name: str) -> str:
-    params = (payload.get("spec", {}) or {}).get("params", []) or []
-    for param in params:
-        if str((param or {}).get("name") or "").strip() != param_name:
-            continue
-        return str((param or {}).get("value") or "").strip()
-    return ""
-
-
-def _pipeline_ref_name(payload: dict[str, object]) -> str:
-    spec = payload.get("spec", {}) or {}
-    pipeline_ref = spec.get("pipelineRef", {}) or {}
-    return str(pipeline_ref.get("name") or "").strip()
-
-
-def _execution_status_matches(summary: dict[str, object], status: str) -> bool:
-    if not bool(summary.get("finished")):
-        return False
-    if status == "all":
-        return True
-    succeeded = bool(summary.get("succeeded"))
-    if status == "failed":
-        return not succeeded
-    if status == "succeeded":
-        return succeeded
-    raise CommandError(f"unsupported status selector: {status}")
-
-
-def _execution_run_plan(namespace: str, execution_name: str):
-    payload = get_execution(namespace, execution_name)
-    run_plan_json = _pipeline_param_value(payload, "RUN_PLAN")
-    if not run_plan_json:
-        raise CommandError(
-            f"execution {execution_name} in {namespace} does not expose a RUN_PLAN param"
-        )
-    try:
-        run_plan_payload = json.loads(run_plan_json)
-    except json.JSONDecodeError as exc:
-        raise CommandError(
-            f"execution {execution_name} in {namespace} has an invalid RUN_PLAN payload"
-        ) from exc
-    return load_run_plan_data(run_plan_payload)
-
-
-def _rerun_target_kubeconfig_secret(
-    args: argparse.Namespace, parent_labels: dict[str, object]
-) -> str:
-    cluster_name = str(getattr(args, "cluster_name", "") or "").strip()
-    target_kubeconfig_secret = str(
-        getattr(args, "target_kubeconfig_secret", "") or ""
-    ).strip()
-    target_kubeconfig = getattr(args, "target_kubeconfig", None)
-    if cluster_name and (target_kubeconfig or target_kubeconfig_secret):
-        raise CommandError(
-            "--cluster-name cannot be combined with --target-kubeconfig or "
-            "--target-kubeconfig-secret"
-        )
-    if cluster_name:
-        return cluster_name
-    if target_kubeconfig_secret:
-        return target_kubeconfig_secret
-    return str(parent_labels.get(TARGET_KUBECONFIG_SECRET_LABEL) or "").strip()
-
-
-def _apply_rerun_target_cluster(plan, target_kubeconfig_secret: str) -> None:
-    if not target_kubeconfig_secret:
-        return
-    plan.target_cluster.kubeconfig = ""
-    plan.target_cluster.kubeconfig_secret = target_kubeconfig_secret
-
-
-def _rerun_execution(args: argparse.Namespace) -> int:
-    namespace = _namespace_from_args(args)
-    execution_ref = str(args.experiment or "").strip()
-    if not execution_ref:
-        raise CommandError("execution name is required when using --status")
-
-    summary = summarize_execution(namespace, execution_ref)
-    if not summary.get("finished"):
-        raise CommandError(f"execution {execution_ref} is not finished yet")
-
-    payload = get_execution(namespace, execution_ref)
-    labels = (payload.get("metadata", {}) or {}).get("labels", {}) or {}
-    target_kubeconfig_secret = _rerun_target_kubeconfig_secret(args, labels)
-    is_matrix = (
-        str(labels.get("benchflow.io/platform") or "").strip() == "matrix"
-        and str(labels.get("benchflow.io/mode") or "").strip() == "matrix"
-    )
-
-    if not is_matrix:
-        if not _execution_status_matches(summary, args.status):
-            raise CommandError(
-                f"execution {execution_ref} does not match --status {args.status}"
-            )
-        plan = _execution_run_plan(namespace, execution_ref)
-        _apply_rerun_target_cluster(plan, target_kubeconfig_secret)
-        manifest = render_execution_manifest(
-            plan,
-            execution_name=_pipeline_ref_name(payload) or args.pipeline_name,
-            benchflow_image=args.benchflow_image,
-        )
-        if args.output:
-            Path(args.output).resolve().write_text(
-                dump_yaml(manifest), encoding="utf-8"
-            )
-        name = submit_execution_manifest(manifest, namespace)
-        print(name)
-        if args.follow:
-            return 0 if follow_execution(namespace, name) else 1
-        return 0
-
-    child_payloads = list_execution_payloads(
-        namespace,
-        label_selector=f"{MATRIX_PARENT_EXECUTION_LABEL}={execution_ref}",
-    )
-    if not child_payloads:
-        raise CommandError(
-            f"matrix execution {execution_ref} has no linked child executions; "
-            "only matrix runs submitted after parent-child linkage support can be rerun this way"
-        )
-
-    matching_children: list[tuple[str, object]] = []
-    for child_payload in child_payloads:
-        child_name = str(
-            ((child_payload.get("metadata", {}) or {}).get("name") or "")
-        ).strip()
-        if not child_name:
-            continue
-        child_summary = summarize_execution(namespace, child_name)
-        if _execution_status_matches(child_summary, args.status):
-            matching_children.append(
-                (child_name, _execution_run_plan(namespace, child_name))
-            )
-
-    if not matching_children:
-        raise CommandError(
-            f"matrix execution {execution_ref} has no child executions matching --status {args.status}"
-        )
-
-    child_pipeline_name = (
-        _pipeline_param_value(payload, "CHILD_PIPELINE_NAME") or "benchflow-e2e"
-    )
-    plans = [
-        reset_matrix_child_release_for_rerun(plan) for _, plan in matching_children
-    ]
-    for plan in plans:
-        _apply_rerun_target_cluster(plan, target_kubeconfig_secret)
-    if len(plans) == 1:
-        manifest = render_execution_manifest(
-            plans[0],
-            execution_name=child_pipeline_name,
-            benchflow_image=args.benchflow_image,
-        )
-    else:
-        manifest = render_matrix_execution_manifest(
-            plans,
-            child_execution_name=child_pipeline_name,
-            benchflow_image=args.benchflow_image,
-        )
-    if args.output:
-        Path(args.output).resolve().write_text(dump_yaml(manifest), encoding="utf-8")
-    name = submit_execution_manifest(manifest, namespace)
-    print(name)
-    if args.follow:
-        return 0 if follow_execution(namespace, name) else 1
-    return 0
-
-
-def _render_manifest_yaml(
-    args: argparse.Namespace, *, cleanup_only: bool = False
-) -> tuple[object, str, str]:
-    plans = load_plans(args)
-    if cleanup_only and len(plans) != 1:
-        raise CommandError(
-            "cleanup only supports a single profile combination; "
-            "use a single-profile experiment or override the profiles on the CLI"
-        )
-    plan = plans[0]
-    if cleanup_only:
-        plan.stages = StageSpec(
-            download=False,
-            deploy=False,
-            benchmark=False,
-            collect=False,
-            cleanup=True,
-        )
-
-    if len(plans) == 1:
-        manifest = render_execution_manifest(
-            plan,
-            execution_name=args.pipeline_name,
-            benchflow_image=args.benchflow_image,
-        )
-        namespace = plan.deployment.namespace
-    else:
-        manifest = render_matrix_execution_manifest(
-            plans,
-            child_execution_name=args.pipeline_name,
-            benchflow_image=args.benchflow_image,
-        )
-        namespace = plan.deployment.namespace
-    manifest_yaml = dump_yaml(manifest)
-    return plans if len(plans) > 1 else plan, manifest_yaml, namespace
-
-
-def cmd_run(args: argparse.Namespace) -> int:
-    if args.status:
-        experiment_arg = getattr(args, "experiment", None)
-        if experiment_arg is not None and Path(experiment_arg).exists():
-            raise CommandError(
-                "--status only applies when the positional argument is an execution name, not an experiment file"
-            )
-        return _rerun_execution(args)
-
-    plan_or_plans, manifest_yaml, namespace = _render_manifest_yaml(args)
-
-    if args.output:
-        Path(args.output).resolve().write_text(manifest_yaml, encoding="utf-8")
-
-    name = submit_execution_manifest(
-        render_execution_manifest(
-            plan_or_plans,
-            execution_name=args.pipeline_name,
-            benchflow_image=args.benchflow_image,
-        )
-        if hasattr(plan_or_plans, "execution")
-        else render_matrix_execution_manifest(
-            plan_or_plans,
-            child_execution_name=args.pipeline_name,
-            benchflow_image=args.benchflow_image,
-        ),
-        namespace,
-    )
-    print(name)
-
-    if args.follow:
-        return 0 if follow_execution(namespace, name) else 1
-    return 0
-
-
-def cmd_cleanup(args: argparse.Namespace) -> int:
-    plan_or_plans, manifest_yaml, namespace = _render_manifest_yaml(
-        args, cleanup_only=True
-    )
-
-    if args.output:
-        Path(args.output).resolve().write_text(manifest_yaml, encoding="utf-8")
-
-    name = submit_execution_manifest(
-        render_execution_manifest(
-            plan_or_plans,
-            execution_name=args.pipeline_name,
-            benchflow_image=args.benchflow_image,
-        ),
-        namespace,
-    )
-    print(name)
-
-    if args.follow:
-        return 0 if follow_execution(namespace, name) else 1
-    return 0
-
-
-@click.group(
-    "experiment",
-    help="Validate, resolve, render, submit, or cancel BenchFlow experiments.",
-    short_help="Work with experiment definitions",
-)
-def experiment_group() -> None:
-    pass
-
-
-@experiment_group.command(
-    "list",
-    help="List BenchFlow executions in a namespace. Finished runs are shown by default.",
-    short_help="List experiments in the cluster",
-)
+@experiment_group.command("create")
+@experiment_options
 @click.option(
-    "--namespace",
-    help="Namespace to inspect. Defaults to the current oc project.",
+    "--output",
+    "-o",
+    required=True,
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="A new Experiment YAML file.",
 )
+@text_format
+def experiment_create(output, fmt, source, profiles_dir, run_plan_json, **selection):
+    """Write an Experiment from options, or from SOURCE with changes.
+
+    The file is written only if it resolves. Comments in SOURCE are not kept.
+    """
+    if run_plan_json is not None:
+        raise click.UsageError("A resolved RunPlan cannot become an Experiment.")
+    plans = create_experiment(source, output, profiles_dir=profiles_dir, **selection)
+    print_result({"path": str(output), **summarize_plans(plans)}, output, fmt)
+
+
+@experiment_group.command("validate")
+@experiment_options
+@text_format
+def experiment_validate(fmt, **selection):
+    """Check all inputs offline and summarize the runs they expand to.
+
+    The summary lists shared settings once and only the differences for each run
+    of a matrix, and warns about runs that are identical. Images are not resolved.
+    """
+    summary = {"valid": True, **summarize_plans(resolve_inputs(**selection))}
+    if fmt == "json":
+        click.echo(dump(summary, fmt))
+        return
+    click.echo("valid")
+    click.echo(
+        format_fields(
+            {"name": summary["name"], "runs": summary["runs"], **summary["shared"]}
+        )
+    )
+    if "matrix" in summary:
+        click.echo(f"\n{format_table(summary['matrix'])}")
+    for message in summary.get("warnings", []):
+        warning(message)
+
+
+@experiment_group.command("resolve")
+@experiment_options
+@click.option(
+    "--benchflow-image", help="Runner image to lock when resolving a new Experiment."
+)
+@_plan_format
+def experiment_resolve(fmt, benchflow_image, **selection):
+    """Print an immutable RunPlan or an array of matrix plans.
+
+    Sealing a new Experiment needs skopeo and access to its image registries and
+    Hugging Face repositories.
+    """
+    plans = [
+        plan.to_dict()
+        for plan in resolve_inputs(
+            seal=True, benchflow_image=benchflow_image, **selection
+        )
+    ]
+    click.echo(dump(plans[0] if len(plans) == 1 else plans, fmt))
+
+
+@experiment_group.command("pack")
+@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "--output",
+    "-o",
+    required=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Directory for the offline pack.",
+)
+@text_format
+def experiment_pack(source, output, fmt):
+    """Export a saved RunPlan and its verified images, sources and workload bytes."""
+    from ..replay.pack import write_pack
+
+    write_pack(resolve_inputs(source), output)
+    print_path(output, fmt)
+
+
+def _manifest(plans, image):
+    image = None if plans[0].replay else image or os.environ.get("BENCHFLOW_IMAGE")
+    if len(plans) == 1:
+        return render_execution_manifest(plans[0], benchflow_image=image)
+    return render_matrix_execution_manifest(plans, benchflow_image=image)
+
+
+@experiment_group.command("render")
+@experiment_options
+@click.option("--benchflow-image", help="Runner image to lock for a new Experiment.")
+@_plan_format
+def experiment_render(benchflow_image, fmt, **selection):
+    """Print the Tekton PipelineRun without submitting it.
+
+    A saved RunPlan renders offline. A new Experiment is sealed first, which
+    needs skopeo, as in resolve.
+    """
+    plans = resolve_inputs(seal=True, benchflow_image=benchflow_image, **selection)
+    click.echo(dump(_manifest(plans, benchflow_image), fmt))
+
+
+def _submit(manifest, namespace, follow, output, fmt):
+    if output:
+        output.write_text(dump_yaml(manifest), encoding="utf-8")
+    name = submit_execution_manifest(manifest, namespace)
+    print_result({"name": name, "namespace": namespace}, name, fmt)
+    if follow and not follow_execution(namespace, name):
+        raise _execution_failed(namespace, name)
+
+
+def _execution_failed(namespace, name, status=None):
+    if status is None:
+        with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+            status = execution_status(namespace, name)
+    reason = f": {status['message']}" if status.get("message") else ""
+    return CommandError(
+        f"Execution {name} ended with status {status['status']}{reason}",
+        code="execution_failed",
+        next_command=status.get("next"),
+    )
+
+
+@experiment_group.command("run")
+@experiment_options
+@click.option("--benchflow-image", help="Runner image to lock for a new Experiment.")
+@_follow
+@_manifest_output
+@text_format
+def experiment_run(benchflow_image, follow, output, fmt, **selection):
+    """Submit one execution or a matrix supervisor.
+
+    A new Experiment is sealed first, which needs skopeo, as in resolve.
+    """
+    from ..replay.inputs import require_portable_submission
+
+    plans = resolve_inputs(
+        configure=True, seal=True, benchflow_image=benchflow_image, **selection
+    )
+    source = selection.get("source")
+    from_pack = bool(source and source.is_dir())
+    if any(plan.replay is None for plan in plans):
+        click.echo(
+            "Historical RunPlan. The original execution did not record image and workload digests.",
+            err=True,
+        )
+    for plan in plans:
+        if plan.replay:
+            require_portable_submission(plan.replay.inputs, cache_preloaded=from_pack)
+    _submit(
+        _manifest(plans, benchflow_image),
+        plans[0].execution.namespace,
+        follow,
+        output,
+        fmt,
+    )
+
+
+@experiment_group.command("rerun")
+@click.argument("identifier")
+@_execution_namespace
 @click.option(
     "--status",
-    type=click.Choice(LIST_STATUS_CHOICES, case_sensitive=False),
-    default="all",
-    show_default=True,
-    help="Filter executions by lifecycle status.",
+    type=click.Choice(["failed", "succeeded", "all"]),
+    default="failed",
+    help="Rerun only the run or matrix children with this outcome.",
 )
+@_follow
+@_manifest_output
 @click.option(
-    "--format",
-    "format",
-    type=click.Choice(("table", "yaml", "json")),
-    default="table",
-    show_default=True,
-    help="Output format.",
+    "--benchflow-image",
+    help="Select the runner for an execution whose historical plan has no image lock.",
 )
-def experiment_list(**kwargs: object) -> int:
-    return invoke_handler(cmd_list, **kwargs)
+@text_format
+def experiment_rerun(
+    identifier, namespace, status, follow, output, benchflow_image, fmt
+):
+    """Submit a new execution from the recorded plans of a completed run.
+
+    The settings cannot change. To change one, submit a new Experiment.
+    """
+    if not namespace and not Path(identifier).is_file():
+        namespace = get_current_namespace()
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        manifest = render_rerun(
+            namespace or "", identifier, status, benchflow_image=benchflow_image
+        )
+    _submit(
+        manifest,
+        manifest["metadata"].get("namespace") or namespace,
+        follow,
+        output,
+        fmt,
+    )
 
 
-@experiment_group.command(
-    "cancel",
-    help=(
-        "Cancel a running BenchFlow execution by execution name or by "
-        "experiment name label."
-    ),
-    short_help="Cancel a running experiment",
-)
+@experiment_group.command("results")
 @click.argument("identifier")
+@_execution_namespace
 @click.option(
-    "--namespace",
-    help="Namespace that contains the execution. Defaults to the current oc project.",
+    "--output",
+    "-o",
+    required=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="A new or empty directory for the retrieved bundle or matrix.",
 )
+@text_format
+def experiment_results(identifier, namespace, output, fmt):
+    """Download locally the evidence retained on an execution's results claim."""
+    print_path(
+        fetch_execution_results(
+            namespace or get_current_namespace(), identifier, output
+        ),
+        fmt,
+    )
+
+
+@experiment_group.command("list")
+@_execution_namespace
+@click.option(
+    "--status",
+    type=click.Choice(LIST_STATUS_CHOICES),
+    default="all",
+    help="Show only executions in this state.",
+)
+@format_option("table", "yaml", "json")
+def experiment_list(namespace, status, fmt):
+    """List BenchFlow jobs and their admission and execution status."""
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        all_entries = list_benchflow_executions(
+            namespace or get_current_namespace(), include_completed=True
+        )
+    entries = [entry for entry in all_entries if _list_status_matches(entry, status)]
+    if fmt in {"yaml", "json"}:
+        click.echo(dump(entries, fmt))
+    elif entries:
+        click.echo(
+            format_experiment_list(
+                _list_entries_with_matrix_context(all_entries, entries)
+            )
+        )
+    else:
+        click.echo("No BenchFlow experiments found.")
+
+
+@experiment_group.command("cancel")
+@click.argument("identifier")
+@_execution_namespace
 @click.option(
     "--all",
     "all_matches",
     is_flag=True,
-    help="Cancel all active executions that match the experiment name.",
+    help="Cancel every active execution of the named experiment.",
 )
-def experiment_cancel(**kwargs: object) -> int:
-    return invoke_handler(cmd_cancel, **kwargs)
+@text_format
+def experiment_cancel(identifier, namespace, all_matches, fmt):
+    """Request cancellation and allow finalization to finish."""
+    namespace = namespace or get_current_namespace()
+    cancelled = []
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        for target in _resolve_cancel_targets(
+            namespace, identifier, cancel_all=all_matches
+        ):
+            name = str(target["name"])
+            cancel_execution(namespace, name)
+            cancelled.append(name)
+            if fmt == "text":
+                click.echo(name)
+    if fmt == "json":
+        click.echo(dump({"cancelled": cancelled, "namespace": namespace}, fmt))
 
 
-@experiment_group.command(
-    "validate",
-    help="Validate an experiment file or CLI-defined experiment.",
-    short_help="Validate an experiment definition",
-)
-@experiment_input_options
-def experiment_validate(**kwargs: object) -> int:
-    return invoke_handler(cmd_validate, **kwargs)
-
-
-@experiment_group.command(
-    "resolve",
-    help=(
-        "Resolve an experiment into the fully expanded RunPlan used by BenchFlow. "
-        "Matrix experiments resolve to a list of RunPlans."
-    ),
-    short_help="Resolve profiles into a RunPlan",
-)
-@experiment_input_options
+@experiment_group.command("watch")
+@click.argument("identifier")
+@_execution_namespace
 @click.option(
-    "--format",
-    "format",
-    type=click.Choice(("yaml", "json")),
-    default="yaml",
-    show_default=True,
-    help="Output format.",
+    "--timeout",
+    type=click.IntRange(min=1),
+    help="Stop watching after this many seconds and exit 124. The execution continues.",
 )
-def experiment_resolve(**kwargs: object) -> int:
-    return invoke_handler(cmd_resolve, **kwargs)
+@text_format
+def experiment_watch(identifier, namespace, timeout, fmt):
+    """Follow an execution until it finishes. Exits 1 when it failed."""
+    namespace = namespace or get_current_namespace()
+    succeeded = follow_execution(namespace, identifier, timeout_seconds=timeout)
+    if succeeded and fmt == "text":
+        return
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        status = execution_status(namespace, identifier)
+    if fmt == "json":
+        click.echo(dump(status, fmt))
+    if succeeded is None:
+        raise CommandError(
+            f"Execution {identifier} is still {status['status']} after {timeout}s",
+            code="timeout",
+            next_command=status["next"],
+        )
+    if not succeeded:
+        raise _execution_failed(namespace, identifier, status)
 
 
-@experiment_group.command(
-    "render-pipelinerun",
-    help=(
-        "Render the PipelineRun manifest that would be submitted for an experiment. "
-        "Matrix experiments render the supervisor PipelineRun."
-    ),
-    short_help="Render a PipelineRun manifest",
-)
-@experiment_input_options
-@click.option(
-    "--pipeline-name",
-    default="benchflow-e2e",
-    show_default=True,
-    help="Pipeline name to reference in the rendered PipelineRun.",
-)
-@click.option(
-    "--benchflow-image",
-    help="BenchFlow control image to use for all Pipeline tasks.",
-)
-def experiment_render_pipelinerun(**kwargs: object) -> int:
-    return invoke_handler(cmd_render_pipelinerun, **kwargs)
+def _format_status(status):
+    fields = {
+        key: value
+        for key, value in status.items()
+        if key not in {"tasks", "children", "finished", "succeeded", "backend"}
+        and key != "settings"
+    }
+    children = [
+        {k: v for k, v in child.items() if k != "settings"} | child.get("settings", {})
+        for child in status.get("children", [])
+    ]
+    sections = [format_fields(fields), format_fields(status.get("settings", {}))]
+    sections += [format_table(rows) for rows in (status.get("tasks"), children) if rows]
+    return "\n\n".join(filter(None, sections))
 
 
-@experiment_group.command(
-    "render-deployment",
-    help="Render deployment assets for an experiment without submitting a run.",
-    short_help="Render deployment manifests to disk",
-)
-@experiment_input_options
-@click.option(
-    "--output-dir",
-    required=True,
-    type=click.Path(file_okay=False, dir_okay=True, path_type=Path),
-    help="Directory where the rendered deployment assets should be written.",
-)
-def experiment_render_deployment(**kwargs: object) -> int:
-    return invoke_handler(cmd_render_deployment, **kwargs)
+@experiment_group.command("status")
+@click.argument("identifier")
+@_execution_namespace
+@format_option("text", "yaml", "json")
+def experiment_status(identifier, namespace, fmt):
+    """Show one execution's state, settings, tasks and matrix children, then exit.
+
+    Exits 0 whenever the state was read, including for a failed execution.
+    """
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        status = execution_status(namespace or get_current_namespace(), identifier)
+    click.echo(_format_status(status) if fmt == "text" else dump(status, fmt))
 
 
-@experiment_group.command(
-    "run",
-    help=(
-        "Submit an experiment to the cluster and optionally follow it. "
-        "Matrix experiments submit a supervisor execution that submits child "
-        "combinations and lets Kueue admit them when capacity is available."
-    ),
-    short_help="Submit an experiment as an execution",
-)
-@experiment_input_options
+@experiment_group.command("logs")
+@click.argument("identifier")
+@_execution_namespace
+@click.option("--step", "step_name", help="Show the logs of this pipeline task.")
+@click.option("--all", "all_logs", is_flag=True, help="Show the logs of every task.")
 @click.option(
-    "--pipeline-name",
-    default="benchflow-e2e",
-    show_default=True,
-    help="Pipeline name to reference when rendering the PipelineRun.",
-)
-@click.option(
-    "--benchflow-image",
-    help="BenchFlow control image to use for all Pipeline tasks.",
-)
-@click.option(
-    "--output",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Write the rendered PipelineRun manifest to this file before submitting.",
-)
-@click.option(
-    "--follow",
+    "--all-containers",
     is_flag=True,
-    help="Follow the execution after submission.",
+    help="With --step, include sidecar and init containers.",
 )
 @click.option(
-    "--status",
-    type=click.Choice(("failed", "succeeded", "all")),
-    help=(
-        "Rerun a previous execution by status when the positional argument is "
-        "a BenchFlow execution name instead of an experiment file."
-    ),
+    "--tail",
+    type=click.IntRange(min=1),
+    help="Print the last N lines per container and exit instead of following.",
 )
-def experiment_run(**kwargs: object) -> int:
-    return invoke_handler(cmd_run, **kwargs)
-
-
-@experiment_group.command(
-    "cleanup",
-    help="Submit a cleanup-only run for an experiment.",
-    short_help="Submit a cleanup-only execution",
-)
-@experiment_input_options
-@click.option(
-    "--pipeline-name",
-    default="benchflow-e2e",
-    show_default=True,
-    help="Pipeline name to reference when rendering the cleanup PipelineRun.",
-)
-@click.option(
-    "--benchflow-image",
-    help="BenchFlow control image to use for all Pipeline tasks.",
-)
-@click.option(
-    "--output",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Write the rendered cleanup PipelineRun manifest to this file before submitting.",
-)
-@click.option(
-    "--follow/--no-follow",
-    default=True,
-    show_default=True,
-    help="Follow the cleanup execution after submission.",
-)
-def experiment_cleanup(**kwargs: object) -> int:
-    return invoke_handler(cmd_cleanup, **kwargs)
+@text_format
+def experiment_logs(
+    identifier, namespace, step_name, all_logs, all_containers, tail, fmt
+):
+    """List task names or stream logs for the selected tasks."""
+    if all_logs and step_name:
+        raise click.UsageError("Choose --step or --all.")
+    if tail is not None and not (all_logs or step_name):
+        raise click.UsageError("Use --tail with --step or --all.")
+    if fmt == "json" and (all_logs or step_name):
+        raise click.UsageError(
+            "Logs are plain text. Leave out --format json with --step or --all."
+        )
+    namespace = namespace or get_current_namespace()
+    with transient_retry_limit(INTERACTIVE_RETRY_SECONDS):
+        if all_logs or step_name:
+            stream_execution_logs(
+                namespace,
+                identifier,
+                step_name=step_name,
+                all_logs=all_logs,
+                all_containers=all_containers,
+                tail=tail,
+            )
+            return
+        steps = list_execution_steps(namespace, identifier)
+    if fmt == "json":
+        click.echo(dump({"tasks": steps}, fmt))
+        return
+    if not steps:
+        detail("No selectable pipeline tasks were found yet")
+    for task in steps:
+        click.echo(task)

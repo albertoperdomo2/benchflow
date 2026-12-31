@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from .models import ResolvedRunPlan, ValidationError
+from .contracts.models import ResolvedRunPlan, ValidationError
 
 PLACEMENT_POOL_NODE_LABEL = "benchflow.io/placement-pool"
 
@@ -58,7 +58,7 @@ def runtime_topology_spread_constraints(
                 }
             }
             match_label_keys = ["app.kubernetes.io/name"]
-    elif platform == "rhaiis":
+    elif platform == "vllm":
         label_selector = {
             "matchLabels": {
                 "app.kubernetes.io/component": "raw-vllm",

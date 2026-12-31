@@ -5,22 +5,24 @@ from pathlib import Path
 
 import pytest
 
+import yaml
+
 from benchflow.loaders import (
     ProfileCatalog,
     _runtime_placement_from_dict,
     load_experiment,
 )
-from benchflow.deploy.llmd import _patch_values
+from benchflow.deploy.llmd import _patch_recipe_modelserver_overlay
 from benchflow.matrix import resolve_experiment_matrix
 from benchflow.models import RuntimePlacementSpec, ValidationError
-from benchflow.orchestration.service import _submit_matrix_children_in_parallel
+from benchflow.matrix import runs_in_parallel
 from benchflow.placement import (
     PLACEMENT_POOL_NODE_LABEL,
     runtime_node_selector,
 )
 from benchflow.renderers.deployment import (
     render_llmd_values,
-    render_rhaiis_raw_vllm_manifests,
+    render_vllm_manifests,
     render_rhoai_manifest,
 )
 
@@ -59,7 +61,7 @@ def test_sequential_execution_preserves_topology_spread() -> None:
     plan = replace(plan, execution=replace(plan.execution, mode="sequential"))
 
     assert plan.deployment.runtime.placement.mode == "topology-spread"
-    assert not _submit_matrix_children_in_parallel([plan], "llm-d")
+    assert not runs_in_parallel([plan])
 
 
 def test_parallel_execution_preserves_topology_spread() -> None:
@@ -67,7 +69,7 @@ def test_parallel_execution_preserves_topology_spread() -> None:
 
     assert plan.execution.mode == "parallel"
     assert plan.deployment.runtime.placement.mode == "topology-spread"
-    assert _submit_matrix_children_in_parallel([plan], "llm-d")
+    assert runs_in_parallel([plan])
 
 
 def test_node_selector_rejects_conflicting_pool() -> None:
@@ -101,11 +103,11 @@ def test_llmd_values_render_strict_release_scoped_spread() -> None:
 
 def test_llmd_recipe_values_receive_topology_spread(tmp_path: Path) -> None:
     plan = _plan("experiments/smoke/qwen3-06b-llm-d-smoke.yaml")
-    values_path = tmp_path / "values.yaml"
-    values_path.write_text("decode: {}\n", encoding="utf-8")
-
-    decode = _patch_values(plan, values_path)["decode"]
-
+    (tmp_path / "kustomization.yaml").write_text("resources: []\nlabels: []\n")
+    patch = tmp_path / "patch-vllm.yaml"
+    patch.write_text("spec: {template: {spec: {containers: [{name: modelserver}]}}}\n")
+    _patch_recipe_modelserver_overlay(plan, tmp_path)
+    decode = yaml.safe_load(patch.read_text())["spec"]["template"]["spec"]
     assert decode["nodeSelector"] == {PLACEMENT_POOL_NODE_LABEL: "two-h200-nodes"}
     assert (
         decode["topologySpreadConstraints"][0]["labelSelector"]["matchLabels"][
@@ -140,10 +142,10 @@ def test_rhoai_isvc_manifest_uses_kserve_workload_identity() -> None:
     assert constraint["labelSelector"] == {"matchLabels": {}}
 
 
-def test_rhaiis_manifest_uses_release_scoped_spread() -> None:
-    plan = _plan("experiments/smoke/qwen3-06b-rhaiis-raw-vllm-smoke.yaml")
+def test_vllm_manifest_uses_release_scoped_spread() -> None:
+    plan = _plan("experiments/smoke/qwen3-06b-vllm-smoke.yaml")
 
-    manifests = render_rhaiis_raw_vllm_manifests(plan)
+    manifests = render_vllm_manifests(plan)
     workload = next(
         manifest
         for manifest in manifests

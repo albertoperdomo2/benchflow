@@ -58,11 +58,17 @@ spec:
               port: http
             initialDelaySeconds: 10
             periodSeconds: 10
+          # The first start creates the database and can take minutes.
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 60
           livenessProbe:
             httpGet:
               path: /api/health
               port: http
-            initialDelaySeconds: 30
             periodSeconds: 30
       volumes:
         - name: grafana-data

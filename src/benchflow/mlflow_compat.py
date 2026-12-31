@@ -5,7 +5,7 @@ from functools import lru_cache
 
 import requests
 
-from .models import ValidationError
+from .contracts.models import ValidationError
 
 _SERVER_INFO_PATH = "/api/3.0/mlflow/server-info"
 _SERVER_INFO_TIMEOUT_SECONDS = 10

@@ -6,6 +6,7 @@ import click
 
 from ..toolbox.image import build_image
 from ..ui import success
+from .shared import print_result, text_format
 
 
 @click.group(
@@ -25,8 +26,14 @@ def image_group() -> None:
     is_flag=True,
     help="Show the recipe and commands without calling Podman.",
 )
-def image_build(config: Path, dry_run: bool) -> None:
+@text_format
+def image_build(config: Path, dry_run: bool, fmt: str) -> None:
+    if dry_run and fmt == "json":
+        raise click.UsageError("--dry-run prints the recipe as text.")
     result = build_image(config, dry_run=dry_run)
     if result:
-        success(f"Published {result['image']}")
-        success(f"Image record: {config.resolve().with_suffix('.image.json')}")
+        record = config.resolve().with_suffix(".image.json")
+        success(f"Image record: {record}")
+        print_result(
+            {"image": result["image"], "record": str(record)}, result["image"], fmt
+        )

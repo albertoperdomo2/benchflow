@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from benchflow.artifacts import _matches_release
@@ -74,22 +73,16 @@ def test_release_matching_includes_helm_resources_and_epp_pods() -> None:
 
 
 @patch("benchflow.metrics.prometheus.resolve_llmd_epp_identity")
-def test_scheduler_metrics_use_resolved_epp_deployment_name(resolve_identity) -> None:
+@patch("benchflow.metrics.prometheus.require_any_command", return_value="oc")
+def test_scheduler_metrics_use_resolved_epp_deployment_name(
+    _command, resolve_identity
+) -> None:
     resolve_identity.return_value = LlmdEppIdentity(
         helm_release_name=HELM_RELEASE_NAME,
         deployment_name=EPP_DEPLOYMENT_NAME,
         selectors=(f"llm-d-router-gateway={EPP_DEPLOYMENT_NAME}",),
     )
-    plan = SimpleNamespace(
-        deployment=SimpleNamespace(
-            platform="llm-d",
-            repo_ref="v0.9.0",
-            namespace="benchflow",
-            gateway="istio",
-        )
-    )
-
-    pod_regex = _resolved_scheduler_pod_regex(plan, RELEASE_NAME, "oc")
+    pod_regex = _resolved_scheduler_pod_regex("benchflow", RELEASE_NAME, "istio")
 
     assert pod_regex == f"{_promql_regex_escape(EPP_DEPLOYMENT_NAME)}.*"
     resolve_identity.assert_called_once_with("benchflow", RELEASE_NAME, "istio", "oc")

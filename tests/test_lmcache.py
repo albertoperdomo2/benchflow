@@ -12,6 +12,7 @@ import pytest
 import yaml
 
 from benchflow import lmcache
+from benchflow import captures
 from benchflow.deploy.llmd import _patch_recipe_modelserver_overlay
 from benchflow.contracts import ExecutionContext
 from benchflow.loaders import ProfileCatalog, load_experiment, load_run_plan_data
@@ -24,7 +25,6 @@ from benchflow.plans import scope_execution_release
 from benchflow.renderers.deployment import render_rhoai_manifest, render_llmd_values
 from benchflow.renderers.deployment import write_deployment_assets
 from benchflow.toolbox import platform
-from benchflow.toolbox import run_plan as run_plan_toolbox
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "quay.io/benchflow-test/vllm-lmcache:provided"
@@ -97,7 +97,7 @@ def test_reject_invalid_options(plan, options, match):
     [
         ({"replicas": 2}, "one replica"),
         ({"pipeline_parallelism": 2}, "pipeline_parallelism"),
-        ({"image": ""}, "--runtime-image"),
+        ({"image": ""}, "overrides.images.runtime"),
         (
             {
                 "vllm_args": [
@@ -161,7 +161,7 @@ def test_setup_key_isolates_executions_and_configuration(plan):
     assert setup_key_for_plan(first) != setup_key_for_plan(changed)
     assert base_setup_key_for_plan(first) == base_setup_key_for_plan(changed)
     manifest, _ = _materialize_execution_name(
-        render_pipelinerun(plan, pipeline_name="benchflow-e2e", setup_mode="auto")
+        render_pipelinerun(plan, pipeline_name="benchflow-e2e")
     )
     serialized = next(
         p["value"] for p in manifest["spec"]["params"] if p["name"] == "RUN_PLAN"
@@ -190,22 +190,23 @@ def lifecycle(monkeypatch, plan):
         calls.append(("persist", payload["installed_key"]))
 
     monkeypatch.setattr(platform, "persist_cluster_platform_state", persist)
-    monkeypatch.setattr(platform, "ensure_tracing_plane", lambda *_: None)
+    monkeypatch.setattr("benchflow.tracing.ensure_tracing_plane", lambda *_: None)
     monkeypatch.setattr(
-        platform, "ensure_lmcache", lambda *_: calls.append(("ensure",))
+        "benchflow.lmcache.ensure_lmcache", lambda *_: calls.append(("ensure",))
     )
     monkeypatch.setattr(
-        platform, "remove_lmcache", lambda *_: calls.append(("remove",))
+        "benchflow.lmcache.remove_lmcache", lambda *_: calls.append(("remove",))
     )
     monkeypatch.setattr(
-        platform, "release_lmcache_gpu_access", lambda *_: calls.append(("gpu-access",))
+        "benchflow.lmcache_gpu.release_lmcache_gpu_access",
+        lambda *_: calls.append(("gpu-access",)),
     )
     monkeypatch.setattr(
-        platform, "setup_rhoai", lambda *_a, **_kw: pytest.fail("must reuse RHOAI")
+        "benchflow.setup.setup_rhoai",
+        lambda *_a, **_kw: pytest.fail("must reuse RHOAI"),
     )
     monkeypatch.setattr(
-        platform,
-        "reset_rhoai_platform",
+        "benchflow.setup.teardown_rhoai",
         lambda: pytest.fail("must not uninstall RHOAI"),
     )
     return state, calls
@@ -222,6 +223,7 @@ def test_switch_cache_reuses_platform_and_records_setup_state(
     assert calls == [
         ("persist", ""),
         ("remove",),
+        ("gpu-access",),
         ("ensure",),
         ("persist", setup_key_for_plan(plan)),
     ]
@@ -241,7 +243,7 @@ def test_failed_setup_is_recoverable_without_reusing_native_key(
     def fail(*_):
         raise lmcache.CommandError("CUDA unavailable")
 
-    monkeypatch.setattr(platform, "ensure_lmcache", fail)
+    monkeypatch.setattr("benchflow.lmcache.ensure_lmcache", fail)
     with pytest.raises(lmcache.CommandError, match="CUDA"):
         platform.setup_platform(plan)
     assert state["installed_key"] == ""
@@ -251,65 +253,37 @@ def test_failed_setup_is_recoverable_without_reusing_native_key(
             "benchflow.platform_state.load_cluster_platform_state", lambda *_: state
         )
         lmcache.require_lmcache(plan, "oc")
-    monkeypatch.setattr(platform, "ensure_lmcache", lambda *_: None)
+    monkeypatch.setattr("benchflow.lmcache.ensure_lmcache", lambda *_: None)
     platform.setup_platform(plan)
     assert state["installed_key"] == setup_key_for_plan(plan)
 
 
-def test_workflow_cleanup_removes_cache_and_retains_base_platform(
-    plan, lifecycle, monkeypatch, tmp_path
-):
+def test_release_specific_cache_cleanup_keeps_base_services(plan, lifecycle, tmp_path):
     state, calls = lifecycle
-    context = ExecutionContext(state_path=tmp_path / "setup.json")
-    platform.setup_platform(plan, context=context)
+    state_path = tmp_path / "setup.json"
+    platform.setup_platform(plan, context=ExecutionContext(state_path=state_path))
     calls.clear()
-    monkeypatch.setattr(
-        run_plan_toolbox,
-        "cleanup_deployment",
-        lambda *_a, **_kw: calls.append(("model",)),
-    )
-    run_plan_toolbox.cleanup_run_plan(plan, context=context)
-    assert calls == [
-        ("model",),
-        ("persist", ""),
-        ("remove",),
-        ("gpu-access",),
-        ("persist", base_setup_key_for_plan(plan)),
-    ]
-    assert state["setup_state"]["platform"] == "rhoai"
-    assert "lmcache" not in state["setup_state"]
-    assert not context.state_path.exists()
-
-
-def test_cleanup_still_removes_cache_after_model_cleanup_failure(
-    plan, lifecycle, monkeypatch
-):
-    state, calls = lifecycle
-    platform.setup_platform(plan)
-    calls.clear()
-
-    def fail(*_a, **_kw):
-        raise lmcache.CommandError("model cleanup failed")
-
-    monkeypatch.setattr(run_plan_toolbox, "cleanup_deployment", fail)
-    with pytest.raises(lmcache.CommandError, match="model cleanup failed"):
-        run_plan_toolbox.cleanup_run_plan(plan)
+    platform.cleanup_lmcache(plan)
     assert ("remove",) in calls and ("gpu-access",) in calls
     assert state["installed_key"] == base_setup_key_for_plan(plan)
+    assert state["setup_state"]["platform"] == "rhoai"
+    assert "lmcache" not in state["setup_state"]
+    assert state_path.exists()  # A separate operator may still use the setup evidence.
 
 
-def test_failed_setup_cache_is_removed_by_final_cleanup(plan, lifecycle, monkeypatch):
+def test_failed_setup_cache_is_recoverable_by_release_cleanup(
+    plan, lifecycle, monkeypatch
+):
     state, calls = lifecycle
 
     def fail(*_):
         raise lmcache.CommandError("cache startup failed")
 
-    monkeypatch.setattr(platform, "ensure_lmcache", fail)
+    monkeypatch.setattr("benchflow.lmcache.ensure_lmcache", fail)
     with pytest.raises(lmcache.CommandError, match="cache startup failed"):
         platform.setup_platform(plan)
     calls.clear()
-    monkeypatch.setattr(run_plan_toolbox, "cleanup_deployment", lambda *_a, **_kw: None)
-    run_plan_toolbox.cleanup_run_plan(plan)
+    platform.cleanup_lmcache(plan)
     assert ("remove",) in calls and ("gpu-access",) in calls
     assert state["installed_key"] == base_setup_key_for_plan(plan)
 
@@ -332,17 +306,20 @@ def test_cache_cleanup_failure_keeps_owner_for_retry(
 ):
     state, calls = lifecycle
     platform.setup_platform(plan)
-    original = getattr(platform, failure_step)
+    from benchflow import lmcache_gpu
+
+    module = lmcache if failure_step == "remove_lmcache" else lmcache_gpu
+    original = getattr(module, failure_step)
 
     def fail(*_):
         raise lmcache.CommandError("cache cleanup failed")
 
-    monkeypatch.setattr(platform, failure_step, fail)
+    monkeypatch.setattr(module, failure_step, fail)
     with pytest.raises(lmcache.CommandError, match="cache cleanup failed"):
         platform.cleanup_lmcache(plan)
     assert state["installed_key"] == ""
     assert state["setup_state"]["lmcache"]["setup_key"] == setup_key_for_plan(plan)
-    monkeypatch.setattr(platform, failure_step, original)
+    monkeypatch.setattr(module, failure_step, original)
     platform.cleanup_lmcache(plan)
     assert state["installed_key"] == base_setup_key_for_plan(plan)
     assert "lmcache" not in state["setup_state"]
@@ -413,7 +390,7 @@ def test_llmd_recipe_overlay_and_review_assets_include_connector(plan, tmp_path)
             }
         )
     )
-    _patch_recipe_modelserver_overlay(plan, overlay, router_chart=True)
+    _patch_recipe_modelserver_overlay(plan, overlay)
     patch = yaml.safe_load((overlay / "patch-vllm.yaml").read_text())
     container = patch["spec"]["template"]["spec"]["containers"][0]
     assert any("LMCacheMPConnector" in arg for arg in container["args"])
@@ -455,8 +432,11 @@ def test_collect_includes_shared_cache_pods_metrics_and_manifests(
     }
     monkeypatch.setattr(artifacts, "require_any_command", lambda *_: "oc")
     monkeypatch.setattr(artifacts, "_collect_platform_state", lambda *_: 0)
-    monkeypatch.setattr(artifacts, "_collect_cephfs_diagnostics", lambda *_a, **_kw: {})
-    monkeypatch.setattr(artifacts, "collect_traces", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        "benchflow.features.collection.collect_cephfs_diagnostics",
+        lambda *_a, **_kw: {},
+    )
+    monkeypatch.setattr("benchflow.tracing.collect_traces", lambda *_a, **_kw: {})
     monkeypatch.setattr(artifacts, "run_json_command", lambda *_: {"items": [pod]})
     logs = []
     monkeypatch.setattr(
@@ -482,6 +462,7 @@ def test_collect_includes_shared_cache_pods_metrics_and_manifests(
         return SimpleNamespace(returncode=0, stdout=stdout)
 
     monkeypatch.setattr(artifacts, "run_command", command)
+    monkeypatch.setattr("benchflow.cluster.run_command", command)
     artifacts.collect_artifacts(
         plan, artifacts_dir=tmp_path, include_execution_logs=False
     )
@@ -497,7 +478,7 @@ def test_collect_includes_shared_cache_pods_metrics_and_manifests(
 def test_smoke_experiment_requires_and_uses_supplied_image(tmp_path):
     source = ROOT / "experiments/smoke/qwen3-06b-rhoai-lmcache-smoke.yaml"
     catalog = ProfileCatalog.load(ROOT / "profiles")
-    with pytest.raises(ValidationError, match="--runtime-image"):
+    with pytest.raises(ValidationError, match="overrides.images.runtime"):
         resolve_experiment_matrix(load_experiment(source), catalog)
     raw = yaml.safe_load(source.read_text())
     raw["spec"]["overrides"] = {"images": {"runtime": IMAGE}}
@@ -584,9 +565,10 @@ def test_metrics_capture_final_cache_scrape_without_extending_benchmark(
         requested[query] = params
         result = []
         if "lmcache_mp_" in query:
-            evaluation = start_ts + math.ceil(
-                (first_scrape_ts - start_ts) / query_step
-            ) * query_step
+            evaluation = (
+                start_ts
+                + math.ceil((first_scrape_ts - start_ts) / query_step) * query_step
+            )
             if query_end >= evaluation:
                 result = [{"metric": {}, "values": [[evaluation, "24"]]}]
         return StringIO(json.dumps({"status": "success", "data": {"result": result}}))
@@ -601,9 +583,9 @@ def test_metrics_capture_final_cache_scrape_without_extending_benchmark(
     assert int(requested[queries["model_cpu"]]["end"][0]) == end_ts
     expected_end = end_ts
     if cache_enabled:
-        expected_end = start_ts + math.ceil(
-            (end_ts + 30 - start_ts) / query_step
-        ) * query_step
+        expected_end = (
+            start_ts + math.ceil((end_ts + 30 - start_ts) / query_step) * query_step
+        )
         cache_request = requested[cache_query.replace("$namespace", "benchflow")]
         assert int(cache_request["end"][0]) == expected_end
         assert int(cache_request["step"][0][:-1]) == query_step
@@ -628,6 +610,75 @@ def test_metrics_capture_final_cache_scrape_without_extending_benchmark(
             (tmp_path / "metrics/prometheus/cache_loads.json").read_text()
         )
         assert payload["data"]["result"][0]["values"][0][1] == "24"
+
+
+def test_evidence_deadline_keeps_available_metrics_and_skips_future_scrapes(
+    plan, monkeypatch, tmp_path
+):
+    from benchflow import cluster
+    from benchflow.metrics import prometheus
+
+    start = "2026-11-08T20:02:59Z"
+    end = "2026-11-08T20:03:30Z"
+    now = datetime.fromisoformat(end).timestamp() + 1
+    elapsed = [10.0]
+    monkeypatch.setattr(prometheus.time, "time", lambda: now)
+    monkeypatch.setattr(cluster.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(
+        prometheus.time,
+        "sleep",
+        lambda _: pytest.fail("waited for an unreachable scrape"),
+    )
+    monkeypatch.setattr(prometheus, "require_any_command", lambda *_: "offline")
+    monkeypatch.setattr(prometheus, "_resolved_scheduler_pod_regex", lambda *_: "test")
+    token = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+    old_exists, old_read = Path.exists, Path.read_text
+    monkeypatch.setattr(Path, "exists", lambda p: p == token or old_exists(p))
+    monkeypatch.setattr(
+        Path, "read_text", lambda p, **kw: "fake" if p == token else old_read(p, **kw)
+    )
+    plan = replace(
+        plan,
+        metrics=replace(
+            plan.metrics,
+            queries={"cache": "lmcache_mp_request_count", "cpu": "cpu"},
+            verify_tls=False,
+        ),
+    )
+    attempts = []
+
+    def request(url, *, timeout, context):
+        parameters = parse_qs(urlsplit(url.full_url).query)
+        attempts.append(parameters["query"])
+        assert timeout == 2 and parameters["timeout"] == ["2000ms"]
+        assert int(parameters["end"][0]) == now
+        elapsed[0] += 2
+        return StringIO('{"status":"success","data":{"result":[]}}')
+
+    monkeypatch.setattr(prometheus.urllib.request, "urlopen", request)
+    with (
+        cluster.command_deadline(12),
+        pytest.raises(cluster.CommandError, match="time budget exhausted"),
+    ):
+        prometheus.collect_metrics(
+            plan,
+            benchmark_start_time=start,
+            benchmark_end_time=end,
+            artifacts_dir=tmp_path,
+        )
+    assert attempts == [["lmcache_mp_request_count"]]
+    summary = json.loads((tmp_path / "metrics/metrics_summary.json").read_text())
+    assert set(summary["failures"]) == {"cache", "cpu"} and set(summary["queries"]) == {
+        "cache"
+    }
+    assert "Final scrapes" in summary["failures"]["cache"]
+    assert (tmp_path / "metrics/raw/cache.json").is_file()
+    assert (
+        json.loads((tmp_path / "metrics/archive_index.json").read_text())["metrics"][
+            "cache"
+        ]["sample_count"]
+        == 0
+    )
 
 
 @pytest.mark.parametrize(
@@ -657,18 +708,19 @@ def test_readback_gate_requires_new_stores_and_successful_loads(
 
 
 def test_readback_gate_failure_preserves_benchmark_identity(
-    plan, monkeypatch, tmp_path
+    plan, monkeypatch, tmp_path, discovered_serving_endpoint
 ):
     from benchflow.toolbox import benchmark
 
+    monkeypatch.setenv("BENCHFLOW_TARGET_JOB", "1")
     runtime_plan = replace(
         plan,
         deployment=replace(
             plan.deployment, options={"lmcache": {"verify_readback": True}}
         ),
     )
-    monkeypatch.setattr(benchmark, "require_any_command", lambda *_: "oc")
-    monkeypatch.setattr(benchmark, "lmcache_readback_snapshot", lambda *_: {})
+    monkeypatch.setattr(captures, "require_any_command", lambda *_: "oc")
+    monkeypatch.setattr(captures, "lmcache_readback_snapshot", lambda *_: {})
     monkeypatch.setattr(
         benchmark, "run_benchmark", lambda **_: ("run-1", "start", "end")
     )
@@ -676,13 +728,10 @@ def test_readback_gate_failure_preserves_benchmark_identity(
     def fail(*_):
         raise lmcache.CommandError("no successful readback")
 
-    monkeypatch.setattr(benchmark, "verify_lmcache_readback", fail)
+    monkeypatch.setattr(captures, "verify_lmcache_readback", fail)
     with pytest.raises(
         benchmark.BenchmarkRunFailed, match="no successful readback"
     ) as caught:
-        benchmark.run_plan_benchmark(
-            runtime_plan, target_url="http://example.test", output_dir=tmp_path
-        )
-    assert caught.value.run_id == "run-1"
-    assert caught.value.start_time == "start"
-    assert caught.value.end_time == "end"
+        benchmark.run_plan_benchmark(runtime_plan, bundle=tmp_path)
+    assert caught.value.start_time
+    assert caught.value.end_time

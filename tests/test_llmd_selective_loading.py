@@ -48,8 +48,6 @@ spec:
     _patch_scheduler_values(
         plan,
         values_path,
-        recipe_layout=True,
-        router_chart=True,
     )
 
     values = yaml.safe_load(values_path.read_text(encoding="utf-8"))

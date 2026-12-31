@@ -20,7 +20,6 @@ from benchflow.node_exclusive import (
     reserve_nodes,
 )
 from benchflow.orchestration.service import _materialize_execution_name
-from benchflow.toolbox.platform import cleanup_deployment
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -269,24 +268,6 @@ class NodeExclusiveTest(unittest.TestCase):
             release,
         )
         self.assertNotEqual(release, plan.deployment.release_name)
-
-    @patch("benchflow.toolbox.platform.release_nodes")
-    @patch("benchflow.toolbox.platform.cleanup_rhoai", side_effect=RuntimeError("boom"))
-    @patch("benchflow.toolbox.platform.use_kubeconfig")
-    def test_cleanup_releases_nodes_when_platform_cleanup_fails(
-        self, _use_kubeconfig, _cleanup_rhoai, release
-    ) -> None:
-        plan = _plan()
-
-        with self.assertRaisesRegex(RuntimeError, "boom"):
-            cleanup_deployment(
-                plan,
-                wait_for_deletion=True,
-                timeout_seconds=30,
-                skip_if_not_exists=False,
-            )
-
-        release.assert_called_once_with(plan)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from benchflow.benchmark.forge import _compose_version
+from benchflow.benchmarks.readers.forge import _compose_version
 
 
 class ForgeVersionCompositionTest(unittest.TestCase):

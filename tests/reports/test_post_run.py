@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from benchflow.reports import post_run
+from benchflow.reporting import post_run
 
 
 def test_generates_tracing_report_when_benchmark_report_fails(
@@ -11,14 +11,14 @@ def test_generates_tracing_report_when_benchmark_report_fails(
 ) -> None:
     generated: list[Path] = []
 
-    def fail_benchmark_report(**_kwargs):
+    def fail_benchmark_report(*_args, **_kwargs):
         raise RuntimeError("missing benchmark output")
 
     def generate_tracing_report(*, artifacts_dir: Path):
         generated.append(artifacts_dir)
         return artifacts_dir / "reports" / "trace_distribution_report.html"
 
-    monkeypatch.setattr(post_run, "generate_run_report", fail_benchmark_report)
+    monkeypatch.setattr(post_run, "report_run", fail_benchmark_report)
     monkeypatch.setattr(
         post_run,
         "generate_trace_distribution_report",
@@ -40,8 +40,8 @@ def test_generates_benchmark_report_when_tracing_report_fails(
 
     monkeypatch.setattr(
         post_run,
-        "generate_run_report",
-        lambda **_kwargs: benchmark_path,
+        "report_run",
+        lambda *_args, **_kwargs: benchmark_path,
     )
     monkeypatch.setattr(
         post_run,

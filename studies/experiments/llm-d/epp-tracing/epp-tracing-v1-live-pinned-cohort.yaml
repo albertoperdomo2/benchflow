@@ -1,0 +1,47 @@
+# Fresh live cohort: three fixed-order rounds on the same EPP node.
+# Fixed order remains a temporal/order confound; do not describe as randomized.
+apiVersion: benchflow.io/v1alpha1
+kind: Experiment
+metadata:
+  name: epp-tracing-v1-live-pinned
+spec:
+  model:
+    name: Qwen/Qwen3-0.6B
+  deployment_profile: llm-d-epp-tracing-v1-live-recovery
+  benchmark_profile: guidellm-epp-tracing-rate-400-200-100
+  metrics_profile:
+  - epp-tracing-off
+  - epp-tracing-one-percent
+  - epp-tracing-ten-percent
+  - epp-tracing-full
+  - epp-tracing-off
+  - epp-tracing-one-percent
+  - epp-tracing-ten-percent
+  - epp-tracing-full
+  - epp-tracing-off
+  - epp-tracing-one-percent
+  - epp-tracing-ten-percent
+  - epp-tracing-full
+  namespace: benchflow
+  execution:
+    mode: sequential
+    timeout: 2h
+  mlflow:
+    experiment: epp-tracing-overhead-v1
+    tags:
+      issue: llm-d-router#2665
+      source_study: llm-d-router#3068
+      source_blog: llm-d.github.io#543
+      llm_d_version: v1.0.0
+      router_app_version: v1.0.0
+      study_phase: live-pinned-fresh-cohort
+      primary_repetitions: '3'
+      run_order: fixed-off-one-ten-full
+      randomized: 'false'
+      rerun_reason: fresh-three-repetition-cohort-with-fixed-epp-placement
+      rerun_batch: live-pinned-three-rounds-20261203
+      comparison_cohort: live-pinned-three-rounds-20261203
+      epp_node: diadochos-hqxzk-gpu-h100-gjfjh
+      excluded_model_node: diadochos-hqxzk-gpu-h100-mt46x
+      request_diagnostics: full-window
+      prior_cohort: live-fixed-epp-503-diagnostics-v1

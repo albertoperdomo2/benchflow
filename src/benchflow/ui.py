@@ -1,3 +1,5 @@
+"""Terminal output. Progress and diagnostics go to stderr, results to stdout."""
+
 from __future__ import annotations
 
 import logging
@@ -51,9 +53,9 @@ def emit(message: str = "", *, stderr: bool = False, end: str = "\n") -> None:
 def rule(title: str) -> None:
     title = _prefix_message(title)
     if RICH_AVAILABLE:
-        _console.rule(f"[bold cyan]{title}[/bold cyan]")
+        _error_console.rule(f"[bold cyan]{title}[/bold cyan]")
     else:
-        emit(f"== {title} ==")
+        emit(f"== {title} ==", stderr=True)
 
 
 def panel(title: str, rows: Iterable[tuple[str, str]]) -> None:
@@ -67,35 +69,35 @@ def panel(title: str, rows: Iterable[tuple[str, str]]) -> None:
         table.add_column(style="white")
         for label, value in items:
             table.add_row(label, value)
-        _console.print(Panel.fit(table, title=title, border_style="cyan"))
+        _error_console.print(Panel.fit(table, title=title, border_style="cyan"))
         return
-    emit(title)
+    emit(title, stderr=True)
     for label, value in items:
-        emit(f"  {label}: {value}")
+        emit(f"  {label}: {value}", stderr=True)
 
 
 def step(message: str) -> None:
     message = _prefix_message(message)
     if RICH_AVAILABLE:
-        _console.print(f"[bold cyan]›[/bold cyan] {message}")
+        _error_console.print(f"[bold cyan]›[/bold cyan] {message}")
     else:
-        emit(f"> {message}")
+        emit(f"> {message}", stderr=True)
 
 
 def detail(message: str) -> None:
     message = _prefix_message(message)
     if RICH_AVAILABLE:
-        _console.print(f"  [dim]{message}[/dim]")
+        _error_console.print(f"  [dim]{message}[/dim]")
     else:
-        emit(f"  {message}")
+        emit(f"  {message}", stderr=True)
 
 
 def success(message: str) -> None:
     message = _prefix_message(message)
     if RICH_AVAILABLE:
-        _console.print(f"[bold green]✓[/bold green] {message}")
+        _error_console.print(f"[bold green]✓[/bold green] {message}")
     else:
-        emit(f"OK {message}")
+        emit(f"OK {message}", stderr=True)
 
 
 def warning(message: str) -> None:
@@ -137,6 +139,7 @@ def configure_logging(level: str = "INFO") -> None:
     root.handlers.clear()
     if RICH_AVAILABLE:
         handler = RichHandler(
+            console=_error_console,
             show_time=False,
             show_level=True,
             show_path=False,

@@ -1,0 +1,11 @@
+:root { --ink: #172f39; --sea: #08695d; }
+.wy-side-nav-search, .wy-nav-top { background: var(--sea); }
+.wy-nav-side { background: var(--ink); }
+.wy-menu-vertical header, .wy-menu-vertical p.caption { color: #80dbc6; }
+.wy-nav-content { max-width: 64rem; }
+.rst-content h1, .rst-content h2 { color: var(--ink); }
+.rst-content a, .wy-menu-vertical li.current a:hover { color: #075e55; }
+.rst-content pre { tab-size: 4; }
+.rst-content div.highlight { border-inline-start: .2rem solid var(--sea); }
+:focus-visible { outline: 3px solid #d68a27; outline-offset: 2px; }
+.copy-example { float: right; position: relative; margin: .4rem; border: 1px solid #9eb4b1; border-radius: .2rem; background: #fff; color: #18433e; padding: .2rem .55rem; cursor: pointer; }

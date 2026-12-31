@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import yaml
@@ -195,17 +196,11 @@ patches:
 """,
                 encoding="utf-8",
             )
-            plan = type(
-                "Plan",
-                (),
-                {
-                    "deployment": type(
-                        "Deployment",
-                        (),
-                        {"release_name": "qwen36-35b-offloading-abc123"},
-                    )()
-                },
-            )()
+            plan = SimpleNamespace(
+                deployment=SimpleNamespace(
+                    release_name="qwen36-35b-offloading-abc123", options={}
+                )
+            )
 
             _patch_recipe_gateway(plan, gateway_dir)
 

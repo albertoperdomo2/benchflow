@@ -53,6 +53,7 @@ BenchFlow should stay narrow, explicit, and operationally clear. If a change mak
 
 ## Repo Hygiene
 
+- Use Conventional Commits and capitalize the first word of the summary, for example `feat: Support existing model claims`.
 - Keep the README concise, operational, and current.
 - Keep examples only for supported flows.
 - Remove dead code when it stops earning its keep.

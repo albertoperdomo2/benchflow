@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
-import re
 import shutil
 import subprocess
 import sys
@@ -11,15 +9,29 @@ from typing import Any
 
 from ..cluster import (
     CommandError,
-    require_command,
+    require_any_command,
     retry_transient_kubernetes_operation,
     run_command,
     run_json_command,
 )
+from ..contracts.replay import bind_wire_digest
 from ..contracts import ExecutionSummary, ResolvedRunPlan, ValidationError
+from ..contracts.models import duration_ns
+from ..contracts.transport import run_plan_argument
+from ..kube import MOUNTED_TARGET_KUBECONFIG
 from ..kueue import execution_labels_for_matrix, execution_labels_for_plan
 from ..platform_state import SETUP_KEY_ANNOTATION, setup_key_for_plan
-from .matrix_payloads import RUN_PLANS_ANNOTATION, RUN_PLANS_CONFIGMAP_PARAM
+from ..replay.runner_image import runner_node_selector
+from .matrix_payloads import (
+    RUN_PLANS_ANNOTATION,
+    RUN_PLANS_CONFIGMAP_PARAM,
+    matrix_payload_json,
+)
+from .templates import (
+    PIPELINE_ANNOTATION,
+    pipeline_binding,
+    packaged_pipeline_specs as packaged_pipeline_specs,
+)
 from ..ui import detail, step, success, warning
 
 _SPINNER_FRAMES = ("◐", "◓", "◑", "◒")
@@ -28,8 +40,20 @@ _ANSI_DIM = "\033[2m"
 _ANSI_GREEN = "\033[32m"
 _ANSI_RED = "\033[31m"
 _ANSI_CYAN = "\033[36m"
-_TARGET_KUBECONFIG_PATH = "/workspace/target-kubeconfig/kubeconfig"
-_DURATION_PART_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|h|m|s)")
+
+
+def pipeline_parameter(payload: dict[str, object], param_name: str) -> str:
+    params = (payload.get("spec", {}) or {}).get("params", []) or []
+    for param in params:
+        if str((param or {}).get("name") or "").strip() != param_name:
+            continue
+        return str((param or {}).get("value") or "").strip()
+    for source in ("spec", "status"):
+        pipeline = (payload.get(source) or {}).get("pipelineSpec") or {}
+        for param in pipeline.get("params", []):
+            if param.get("name") == param_name:
+                return str(param.get("default") or "").strip()
+    return ""
 
 
 def _common_labels(plan: ResolvedRunPlan, *, backend: str) -> dict[str, str]:
@@ -48,13 +72,14 @@ def _common_annotations(plan: ResolvedRunPlan) -> dict[str, str]:
     }
 
 
-def _serialized_run_plan(plan: ResolvedRunPlan) -> str:
+def _worker_plan(plan: ResolvedRunPlan) -> dict:
     payload = plan.to_dict()
     target_cluster = dict(payload.get("target_cluster") or {})
     if plan.target_cluster.kubeconfig_secret:
-        target_cluster["kubeconfig"] = _TARGET_KUBECONFIG_PATH
+        target_cluster["kubeconfig"] = MOUNTED_TARGET_KUBECONFIG
     payload["target_cluster"] = target_cluster
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    bind_wire_digest(payload)
+    return payload
 
 
 def _pod_host_aliases(host_aliases: dict[str, str]) -> list[dict[str, Any]]:
@@ -71,29 +96,23 @@ def _pod_host_aliases(host_aliases: dict[str, str]) -> list[dict[str, Any]]:
     ]
 
 
-def _parse_duration_seconds(value: str) -> int:
-    cleaned = str(value).strip().lower()
-    if not cleaned:
-        raise ValidationError("execution timeout must not be empty")
-    position = 0
-    total_seconds = 0.0
-    for match in _DURATION_PART_RE.finditer(cleaned):
-        if match.start() != position:
-            raise ValidationError(f"invalid duration: {value!r}")
-        magnitude = float(match.group("value"))
-        unit = match.group("unit")
-        if unit == "h":
-            total_seconds += magnitude * 3600.0
-        elif unit == "m":
-            total_seconds += magnitude * 60.0
-        elif unit == "s":
-            total_seconds += magnitude
-        elif unit == "ms":
-            total_seconds += magnitude / 1000.0
-        position = match.end()
-    if position != len(cleaned):
-        raise ValidationError(f"invalid duration: {value!r}")
-    return max(1, math.ceil(total_seconds))
+def _task_run_template(plan, *, children=()):
+    template = {"serviceAccountName": plan.service_account}
+    pod = {}
+    if aliases := _pod_host_aliases(plan.target_cluster.host_aliases):
+        pod["hostAliases"] = aliases
+    if getattr(plan, "replay", None):
+        pod["nodeSelector"] = runner_node_selector(plan.replay.runner_platform)
+    if not (plan.target_cluster.kubeconfig_secret or plan.target_cluster.kubeconfig):
+        from ..platforms.rhoai_dra import exclude_helper_nodes, helper_exclusions
+
+        excluded = sorted(
+            {node for child in children or [plan] for node in helper_exclusions(child)}
+        )
+        exclude_helper_nodes(pod, excluded)
+    if pod:
+        template["podTemplate"] = pod
+    return template
 
 
 def _format_duration(seconds: int) -> str:
@@ -110,11 +129,46 @@ def _format_duration(seconds: int) -> str:
     return "".join(parts)
 
 
-def _matrix_timeout(plans: list[ResolvedRunPlan]) -> str:
-    total_seconds = sum(
-        _parse_duration_seconds(plan.execution.timeout) for plan in plans
+def cancellation_requested(run: dict | None) -> bool:
+    return bool(
+        run
+        and (run.get("spec") or {}).get("status")
+        in {
+            "Cancelled",
+            "CancelledRunFinally",
+            "StoppedRunFinally",
+        }
     )
-    # Leave room for the supervisor task plus any hoisted setup/teardown work.
+
+
+def _execution_timeouts(duration: str) -> dict[str, str]:
+    total = duration_ns(duration)
+    if total == 0:
+        return {"pipeline": duration, "tasks": "0s", "finally": "0s"}
+    if total < 2:
+        raise ValidationError(
+            "Execution timeout must reserve time for tasks and finalization"
+        )
+    # Leave up to 30 minutes for collection, cleanup/handoff and publication.
+    final = min(1_800_000_000_000, max(1, total // 4))
+
+    def render(ns):
+        seconds, fraction = divmod(ns, 1_000_000_000)
+        return f"{ns}ns" if fraction else _format_duration(seconds)
+
+    return {
+        "pipeline": duration,
+        "tasks": render(total - final),
+        "finally": render(final),
+    }
+
+
+def _matrix_timeout(plans: list[ResolvedRunPlan]) -> str:
+    budgets = [duration_ns(plan.execution.timeout) for plan in plans]
+    if 0 in budgets:
+        return "0s"
+    total_seconds = (sum(budgets) + 999_999_999) // 1_000_000_000
+    # Leave time for supervisor reconciliation and publishing matrix results.
     total_seconds += 3600
     return _format_duration(total_seconds)
 
@@ -123,48 +177,59 @@ def render_pipelinerun(
     plan: ResolvedRunPlan,
     *,
     pipeline_name: str,
-    setup_mode: str,
-    teardown: bool = False,
     skip_kueue_reservation: bool = False,
     benchflow_image: str | None = None,
 ) -> dict[str, Any]:
+    if (
+        plan.stages.benchmark
+        and plan.benchmark.guidellm.replay
+        and not plan.stages.deploy
+    ):
+        raise ValidationError(
+            "A fixed-GPU replay PipelineRun must deploy its serving release. "
+            "Use benchmark run --deployment-ref to replay on an existing release."
+        )
     if plan.target_cluster.kubeconfig and not plan.target_cluster.kubeconfig_secret:
         raise ValidationError(
-            "Tekton execution requires target_cluster.kubeconfig_secret for remote target clusters; "
-            "--target-kubeconfig only works with direct local BenchFlow commands"
+            "Tekton execution requires a registered target_cluster.kubeconfig_secret. "
+            "Register the target with bflow cluster register and onboard its execution namespace."
         )
-    run_plan_json = _serialized_run_plan(plan)
+    binding, benchflow_image = pipeline_binding(plan, pipeline_name, benchflow_image)
+    if "pipelineSpec" in binding and skip_kueue_reservation:
+        raise ValidationError("A sealed single-run execution requires Kueue admission")
+    annotations = _common_annotations(plan)
+    if "pipelineSpec" in binding:
+        annotations[PIPELINE_ANNOTATION] = pipeline_name
+    run_plan_json = run_plan_argument(_worker_plan(plan))
+    models_remote = (
+        plan.target_cluster.enabled()
+        or plan.execution.namespace != plan.deployment.namespace
+    )
     workspaces: list[dict[str, Any]] = [
         {
             "name": "results",
-            "persistentVolumeClaim": {"claimName": "benchmark-results"},
+            "persistentVolumeClaim": {"claimName": plan.resources.results_pvc},
         },
-        {
-            "name": "models-storage",
-            (
-                "emptyDir" if plan.target_cluster.enabled() else "persistentVolumeClaim"
-            ): (
-                {}
-                if plan.target_cluster.enabled()
-                else {"claimName": plan.deployment.model_storage.pvc_name}
-            ),
-        },
-        {"name": "source", "emptyDir": {}},
         {"name": "target-kubeconfig", "emptyDir": {}},
     ]
+    models_storage = {
+        "name": "models-storage",
+        ("emptyDir" if models_remote else "persistentVolumeClaim"): (
+            {}
+            if models_remote
+            else {"claimName": plan.deployment.model_storage.pvc_name}
+        ),
+    }
     if plan.target_cluster.kubeconfig_secret:
         workspaces[-1] = {
             "name": "target-kubeconfig",
             "secret": {"secretName": plan.target_cluster.kubeconfig_secret},
         }
-    task_run_template: dict[str, Any] = {"serviceAccountName": plan.service_account}
-    host_aliases = _pod_host_aliases(plan.target_cluster.host_aliases)
-    if host_aliases:
-        task_run_template["podTemplate"] = {"hostAliases": host_aliases}
     return {
         "apiVersion": "tekton.dev/v1",
         "kind": "PipelineRun",
         "metadata": {
+            "namespace": plan.execution.namespace,
             "generateName": f"{plan.metadata.name}-",
             "labels": {
                 **_common_labels(plan, backend="tekton"),
@@ -172,13 +237,20 @@ def render_pipelinerun(
                     plan, skip_reservation=skip_kueue_reservation
                 ),
             },
-            "annotations": _common_annotations(plan),
+            "annotations": annotations,
         },
         "spec": {
-            "pipelineRef": {"name": pipeline_name},
-            "taskRunTemplate": task_run_template,
+            **binding,
+            "taskRunTemplate": _task_run_template(plan),
+            "taskRunSpecs": [
+                {
+                    "pipelineTaskName": task,
+                    "podTemplate": {"volumes": [models_storage]},
+                }
+                for task in ("download-model", "benchmark")
+            ],
             "ttlSecondsAfterFinished": plan.ttl_seconds_after_finished,
-            "timeouts": {"pipeline": plan.execution.timeout},
+            "timeouts": _execution_timeouts(plan.execution.timeout),
             "params": [
                 {"name": "RUN_PLAN", "value": run_plan_json},
                 *(
@@ -186,8 +258,9 @@ def render_pipelinerun(
                     if benchflow_image
                     else []
                 ),
-                {"name": "SETUP_MODE", "value": setup_mode},
-                {"name": "TEARDOWN", "value": str(teardown).lower()},
+                {"name": "HF_SECRET", "value": plan.resources.hf_secret},
+                {"name": "MLFLOW_SECRET", "value": plan.resources.mlflow_secret},
+                {"name": "MLFLOW_S3_SECRET", "value": plan.resources.mlflow_s3_secret},
             ],
             "workspaces": workspaces,
         },
@@ -204,13 +277,10 @@ def render_matrix_pipelinerun(
     if not plans:
         raise ValidationError("matrix submission requires at least one RunPlan")
 
-    namespaces = {plan.deployment.namespace for plan in plans}
+    namespaces = {plan.execution.namespace for plan in plans}
     service_accounts = {plan.service_account for plan in plans}
     ttl_values = {plan.ttl_seconds_after_finished for plan in plans}
     kubeconfig_secrets = {plan.target_cluster.kubeconfig_secret for plan in plans}
-    inline_kubeconfigs = {
-        str(plan.target_cluster.kubeconfig or "").strip() for plan in plans
-    }
     if len(namespaces) != 1:
         raise ValidationError(
             "matrix submission requires all runs to target one namespace"
@@ -225,18 +295,43 @@ def render_matrix_pipelinerun(
         raise ValidationError(
             "matrix submission requires all runs to use the same target kubeconfig secret"
         )
-    if inline_kubeconfigs - {""}:
+    if any(
+        plan.target_cluster.kubeconfig and not plan.target_cluster.kubeconfig_secret
+        for plan in plans
+    ):
         raise ValidationError(
-            "Tekton matrix submission requires target_cluster.kubeconfig_secret for remote target clusters; "
-            "--target-kubeconfig only works with direct local BenchFlow commands"
+            "Tekton matrix submission requires a registered target_cluster.kubeconfig_secret. "
+            "Register the target with bflow cluster register and onboard its execution namespace."
         )
 
     first_plan = plans[0]
-    run_plans_json = json.dumps(
-        [json.loads(_serialized_run_plan(plan)) for plan in plans],
-        separators=(",", ":"),
-        sort_keys=True,
+    binding, benchflow_image = pipeline_binding(
+        first_plan, pipeline_name, benchflow_image
     )
+    first_lock = getattr(first_plan, "replay", None)
+    for plan in plans:
+        lock = getattr(plan, "replay", None)
+        if (lock is None) != (first_lock is None) or (
+            lock is not None
+            and (
+                lock.runner_image != first_lock.runner_image
+                or lock.runner_platform != first_lock.runner_platform
+                or lock.pipelines.get(pipeline_name)
+                != first_lock.pipelines[pipeline_name]
+            )
+        ):
+            raise ValidationError(
+                "Matrix children must share one sealed runner image, platform and supervisor Pipeline"
+            )
+        if lock:
+            pipeline_binding(plan, child_pipeline_name, benchflow_image)
+    annotations = {
+        RUN_PLANS_ANNOTATION: matrix_payload_json(
+            [_worker_plan(plan) for plan in plans]
+        )
+    }
+    if first_lock:
+        annotations[PIPELINE_ANNOTATION] = pipeline_name
     workspaces: list[dict[str, Any]] = [{"name": "target-kubeconfig", "emptyDir": {}}]
     kubeconfig_secret = next(iter(kubeconfig_secrets))
     if kubeconfig_secret:
@@ -244,19 +339,14 @@ def render_matrix_pipelinerun(
             "name": "target-kubeconfig",
             "secret": {"secretName": kubeconfig_secret},
         }
-    task_run_template: dict[str, Any] = {
-        "serviceAccountName": next(iter(service_accounts))
-    }
-    host_aliases = _pod_host_aliases(first_plan.target_cluster.host_aliases)
-    if host_aliases:
-        task_run_template["podTemplate"] = {"hostAliases": host_aliases}
 
     return {
         "apiVersion": "tekton.dev/v1",
         "kind": "PipelineRun",
         "metadata": {
+            "namespace": first_plan.execution.namespace,
             "generateName": f"{first_plan.metadata.name}-matrix-",
-            "annotations": {RUN_PLANS_ANNOTATION: run_plans_json},
+            "annotations": annotations,
             "labels": {
                 "app.kubernetes.io/name": "benchflow",
                 "benchflow.io/experiment": first_plan.metadata.name,
@@ -268,10 +358,10 @@ def render_matrix_pipelinerun(
             },
         },
         "spec": {
-            "pipelineRef": {"name": pipeline_name},
-            "taskRunTemplate": task_run_template,
+            **binding,
+            "taskRunTemplate": _task_run_template(first_plan, children=plans),
             "ttlSecondsAfterFinished": next(iter(ttl_values)),
-            "timeouts": {"pipeline": _matrix_timeout(plans)},
+            "timeouts": _execution_timeouts(_matrix_timeout(plans)),
             "params": [
                 {"name": RUN_PLANS_CONFIGMAP_PARAM, "value": ""},
                 *(
@@ -286,12 +376,31 @@ def render_matrix_pipelinerun(
     }
 
 
+def wait_for_next_poll(poll_interval: float, deadline: float | None) -> bool:
+    """Sleep until the next read. Return False when the deadline has passed."""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        poll_interval = min(poll_interval, remaining)
+    time.sleep(poll_interval)
+    return True
+
+
+def execution_not_found(namespace: str, name: str) -> CommandError:
+    return CommandError(
+        f"PipelineRun {name} in namespace {namespace} was not found",
+        code="not_found",
+        next_command=f"bflow experiment list --namespace {namespace}",
+    )
+
+
 def _get_pipelinerun(namespace: str, name: str) -> dict[str, Any] | None:
-    require_command("oc")
+    client = require_any_command("oc", "kubectl")
 
     def read() -> dict[str, Any] | None:
         result = run_command(
-            ["oc", "get", "pipelinerun", name, "-n", namespace, "-o", "json"],
+            [client, "get", "pipelinerun", name, "-n", namespace, "-o", "json"],
             capture_output=True,
             check=False,
         )
@@ -301,7 +410,7 @@ def _get_pipelinerun(namespace: str, name: str) -> dict[str, Any] | None:
         if "notfound" in output.lower() or "not found" in output.lower():
             return None
         raise CommandError(
-            f"oc get pipelinerun {name} -n {namespace} -o json: "
+            f"{client} get pipelinerun {name} -n {namespace} -o json: "
             f"{output or 'command failed'}"
         )
 
@@ -314,8 +423,13 @@ def _get_pipelinerun(namespace: str, name: str) -> dict[str, Any] | None:
 def _list_pipelineruns(
     namespace: str, *, label_selector: str = ""
 ) -> list[dict[str, Any]]:
-    require_command("oc")
-    argv = ["oc", "get", "pipelinerun", "-n", namespace]
+    argv = [
+        require_any_command("oc", "kubectl"),
+        "get",
+        "pipelinerun",
+        "-n",
+        namespace,
+    ]
     if label_selector:
         argv.extend(["-l", label_selector])
     argv.extend(["-o", "json"])
@@ -328,9 +442,9 @@ def _list_pipelineruns(
 
 
 def _get_pipeline(namespace: str, name: str) -> dict[str, Any] | None:
-    require_command("oc")
+    client = require_any_command("oc", "kubectl")
     result = run_command(
-        ["oc", "get", "pipeline", name, "-n", namespace, "-o", "json"],
+        [client, "get", "pipeline", name, "-n", namespace, "-o", "json"],
         capture_output=True,
         check=False,
     )
@@ -340,9 +454,8 @@ def _get_pipeline(namespace: str, name: str) -> dict[str, Any] | None:
 
 
 def _list_taskruns(namespace: str, pipeline_run_name: str) -> list[dict[str, Any]]:
-    require_command("oc")
     argv = [
-        "oc",
+        require_any_command("oc", "kubectl"),
         "get",
         "taskrun",
         "-n",
@@ -400,24 +513,21 @@ def _pipeline_task_names(pipelinerun: dict[str, Any]) -> list[str]:
     spec = pipelinerun.get("spec", {}) or {}
     pipeline_ref = spec.get("pipelineRef", {}) or {}
     pipeline_name = str(pipeline_ref.get("name", "") or "").strip()
-    names: list[str] = []
-
-    if namespace and pipeline_name:
+    pipeline_spec = spec.get("pipelineSpec") or (pipelinerun.get("status") or {}).get(
+        "pipelineSpec"
+    )
+    if not pipeline_spec and namespace and pipeline_name:
         pipeline = _get_pipeline(namespace, pipeline_name)
-        if pipeline is not None:
-            pipeline_spec = pipeline.get("spec", {}) or {}
-            names.extend(
-                str(task.get("name", "") or "").strip()
-                for task in (pipeline_spec.get("tasks", []) or [])
-                if str(task.get("name", "") or "").strip()
-            )
-            names.extend(
-                str(task.get("name", "") or "").strip()
-                for task in (pipeline_spec.get("finally", []) or [])
-                if str(task.get("name", "") or "").strip()
-            )
-            if names:
-                return names
+        pipeline_spec = (pipeline or {}).get("spec")
+    if pipeline_spec:
+        names = [
+            task["name"]
+            for key in ("tasks", "finally")
+            for task in pipeline_spec.get(key, [])
+            if task.get("name")
+        ]
+        if names:
+            return names
 
     seen: list[str] = []
     child_refs = (pipelinerun.get("status", {}) or {}).get("childReferences", []) or []
@@ -428,18 +538,19 @@ def _pipeline_task_names(pipelinerun: dict[str, Any]) -> list[str]:
     return seen
 
 
-def _task_status_pairs(pipelinerun: dict[str, Any]) -> list[tuple[str, str]]:
+def _task_records(pipelinerun: dict[str, Any]) -> list[dict[str, str]]:
+    """Describe every pipeline task, including those that have not started."""
     metadata = pipelinerun.get("metadata", {}) or {}
     namespace = str(metadata.get("namespace", "") or "").strip()
     pipeline_run_name = str(metadata.get("name", "") or "").strip()
     step_names = _pipeline_task_names(pipelinerun)
-    status_by_step = {name: "Pending" for name in step_names}
+    records = {name: {"name": name, "status": "Pending"} for name in step_names}
 
     skipped = (pipelinerun.get("status", {}) or {}).get("skippedTasks", []) or []
     for item in skipped:
         name = str(item.get("name", "") or "").strip()
         if name:
-            status_by_step[name] = "Skipped"
+            records[name] = {"name": name, "status": "Skipped"}
 
     if namespace and pipeline_run_name:
         for taskrun in _list_taskruns(namespace, pipeline_run_name):
@@ -447,11 +558,25 @@ def _task_status_pairs(pipelinerun: dict[str, Any]) -> list[tuple[str, str]]:
             step_name = str(labels.get("tekton.dev/pipelineTask", "") or "").strip()
             if not step_name:
                 continue
-            status_by_step[step_name] = _taskrun_state(taskrun)
-            if step_name not in step_names:
-                step_names.append(step_name)
+            status = taskrun.get("status", {}) or {}
+            state = _taskrun_state(taskrun)
+            condition = (status.get("conditions") or [{}])[0]
+            record = {
+                "name": step_name,
+                "status": state,
+                "start_time": str(status.get("startTime") or ""),
+                "completion_time": str(status.get("completionTime") or ""),
+                "message": str(condition.get("message") or "")
+                if state == "Failed"
+                else "",
+            }
+            records[step_name] = {k: v for k, v in record.items() if v}
 
-    return [(name, status_by_step.get(name, "Pending")) for name in step_names]
+    return list(records.values())
+
+
+def _task_status_pairs(pipelinerun: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(task["name"], task["status"]) for task in _task_records(pipelinerun)]
 
 
 def _taskruns_for_step(
@@ -466,25 +591,37 @@ def _taskruns_for_step(
     return matches
 
 
+def _stream_logs(command: list[str]) -> None:
+    """Pass log lines through to stdout and report a client that could not read them."""
+    status = subprocess.run(command, check=False).returncode
+    if status:
+        raise CommandError(f"{' '.join(command)} exited with status {status}")
+
+
 def _stream_taskrun_logs(
-    namespace: str, taskrun: dict[str, Any], *, all_containers: bool
+    namespace: str,
+    taskrun: dict[str, Any],
+    *,
+    all_containers: bool,
+    tail: int | None = None,
 ) -> None:
     taskrun_name = str(
         (taskrun.get("metadata", {}) or {}).get("name", "") or ""
     ).strip()
     if not taskrun_name:
         return
-    if shutil.which("tkn") is not None:
+    if tail is None and shutil.which("tkn") is not None:
         step(f"Following logs for TaskRun {taskrun_name} in namespace {namespace}")
         command = ["tkn", "taskrun", "logs", "-f", "-n", namespace, taskrun_name]
         if all_containers:
             command.append("--all")
-        subprocess.run(command, check=False)
+        _stream_logs(command)
         return
 
+    client = require_any_command("oc", "kubectl")
     payload = run_json_command(
         [
-            "oc",
+            client,
             "get",
             "pod",
             "-n",
@@ -504,17 +641,18 @@ def _stream_taskrun_logs(
         pod_name = str((item.get("metadata", {}) or {}).get("name", "") or "").strip()
         if not pod_name:
             continue
-        step(f"Following logs from pod {pod_name} in namespace {namespace}")
-        command = ["oc", "logs", "-f", "pod/" + pod_name, "-n", namespace, "--prefix"]
+        step(f"Reading logs from pod {pod_name} in namespace {namespace}")
+        command = [client, "logs", "pod/" + pod_name, "-n", namespace, "--prefix"]
+        command.append("-f" if tail is None else f"--tail={tail}")
         if all_containers:
             command.append("--all-containers=true")
-        subprocess.run(command, check=False)
+        _stream_logs(command)
 
 
-def _pipelinerun_log_stream_limit(namespace: str, name: str) -> int:
+def _pipelinerun_log_stream_limit(client: str, namespace: str, name: str) -> int:
     payload = run_json_command(
         [
-            "oc",
+            client,
             "get",
             "pod",
             "-n",
@@ -589,10 +727,10 @@ class _TerminalWatchUI:
 
     def update(self, line: str) -> None:
         if self._initialized:
-            sys.stdout.write("\033[1F")
-        sys.stdout.write("\033[2K")
-        sys.stdout.write(f"  {_truncate_live_line(line)}\n")
-        sys.stdout.flush()
+            sys.stderr.write("\033[1F")
+        sys.stderr.write("\033[2K")
+        sys.stderr.write(f"  {_truncate_live_line(line)}\n")
+        sys.stderr.flush()
         self._initialized = True
 
 
@@ -604,16 +742,12 @@ class TektonOrchestrator:
         plan: ResolvedRunPlan,
         *,
         execution_name: str,
-        setup_mode: str,
-        teardown: bool,
         skip_kueue_reservation: bool = False,
         benchflow_image: str | None = None,
     ) -> dict[str, Any]:
         return render_pipelinerun(
             plan,
             pipeline_name=execution_name,
-            setup_mode=setup_mode,
-            teardown=teardown,
             skip_kueue_reservation=skip_kueue_reservation,
             benchflow_image=benchflow_image,
         )
@@ -665,23 +799,10 @@ class TektonOrchestrator:
         )
 
     def cancel(self, namespace: str, name: str) -> None:
-        require_command("oc")
-        if shutil.which("tkn") is not None:
-            result = subprocess.run(
-                ["tkn", "pipelinerun", "cancel", "-n", namespace, name],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if result.returncode == 0:
-                return
-            warning(
-                "tkn pipelinerun cancel failed; falling back to oc patch: "
-                + (result.stderr.strip() or result.stdout.strip() or "unknown error")
-            )
+        client = require_any_command("oc", "kubectl")
         run_command(
             [
-                "oc",
+                client,
                 "patch",
                 "pipelinerun",
                 name,
@@ -690,13 +811,24 @@ class TektonOrchestrator:
                 "--type",
                 "merge",
                 "-p",
-                '{"spec":{"status":"Cancelled"}}',
+                '{"spec":{"status":"CancelledRunFinally"}}',
             ]
         )
 
-    def follow(self, namespace: str, name: str, *, poll_interval: int = 5) -> bool:
+    def tasks(self, resource: dict[str, Any]) -> list[dict[str, str]]:
+        return _task_records(resource)
+
+    def follow(
+        self,
+        namespace: str,
+        name: str,
+        *,
+        poll_interval: int = 5,
+        deadline: float | None = None,
+    ) -> bool | None:
+        """Return the outcome, or None when the deadline passes first."""
         step(f"Watching PipelineRun {name} in namespace {namespace}")
-        interactive = sys.stdout.isatty()
+        interactive = sys.stderr.isatty()
         watch_ui: _TerminalWatchUI | None = _TerminalWatchUI() if interactive else None
         last_state: tuple[str, bool, bool, str] | None = None
         last_pairs: list[tuple[str, str]] | None = None
@@ -704,9 +836,7 @@ class TektonOrchestrator:
         while True:
             payload = _get_pipelinerun(namespace, name)
             if payload is None:
-                raise CommandError(
-                    f"PipelineRun {name} in namespace {namespace} was not found"
-                )
+                raise execution_not_found(namespace, name)
             state = _pipelinerun_state(payload)
             pairs = _task_status_pairs(payload)
             spinner_frame = _SPINNER_FRAMES[spinner_index % len(_SPINNER_FRAMES)]
@@ -741,14 +871,13 @@ class TektonOrchestrator:
                 if message:
                     detail(message)
                 return succeeded
-            time.sleep(poll_interval)
+            if not wait_for_next_poll(poll_interval, deadline):
+                return None
 
     def list_steps(self, namespace: str, name: str) -> list[str]:
         pipelinerun = _get_pipelinerun(namespace, name)
         if pipelinerun is None:
-            raise CommandError(
-                f"PipelineRun {name} in namespace {namespace} was not found"
-            )
+            raise execution_not_found(namespace, name)
         return _pipeline_task_names(pipelinerun)
 
     def logs(
@@ -759,29 +888,28 @@ class TektonOrchestrator:
         step_name: str | None = None,
         all_logs: bool = False,
         all_containers: bool = False,
+        tail: int | None = None,
     ) -> None:
         pipelinerun = _get_pipelinerun(namespace, name)
         if pipelinerun is None:
-            raise CommandError(
-                f"PipelineRun {name} in namespace {namespace} was not found"
-            )
+            raise execution_not_found(namespace, name)
 
         if all_logs:
-            if shutil.which("tkn") is not None:
+            if tail is None and shutil.which("tkn") is not None:
                 step(f"Following PipelineRun {name} logs in namespace {namespace}")
-                subprocess.run(
-                    ["tkn", "pipelinerun", "logs", "-f", "-n", namespace, name],
-                    check=False,
+                _stream_logs(
+                    ["tkn", "pipelinerun", "logs", "-f", "-n", namespace, name]
                 )
                 return
 
-            step(f"Following PipelineRun {name} logs in namespace {namespace}")
-            max_log_requests = _pipelinerun_log_stream_limit(namespace, name)
-            subprocess.run(
+            step(f"Reading PipelineRun {name} logs in namespace {namespace}")
+            client = require_any_command("oc", "kubectl")
+            max_log_requests = _pipelinerun_log_stream_limit(client, namespace, name)
+            _stream_logs(
                 [
-                    "oc",
+                    client,
                     "logs",
-                    "-f",
+                    "-f" if tail is None else f"--tail={tail}",
                     "-n",
                     namespace,
                     "-l",
@@ -790,8 +918,7 @@ class TektonOrchestrator:
                     "--prefix",
                     "--max-log-requests",
                     str(max_log_requests),
-                ],
-                check=False,
+                ]
             )
             return
 
@@ -803,7 +930,9 @@ class TektonOrchestrator:
         if step_name not in available_steps:
             choices = ", ".join(available_steps) or "<none>"
             raise ValidationError(
-                f"unknown step {step_name!r} for PipelineRun {name}; available steps: {choices}"
+                f"unknown step {step_name!r} for PipelineRun {name}; available steps: {choices}",
+                code="not_found",
+                next_command=f"bflow experiment logs {name} --namespace {namespace}",
             )
 
         taskruns = _taskruns_for_step(namespace, name, step_name)
@@ -812,4 +941,6 @@ class TektonOrchestrator:
                 f"PipelineRun step {step_name!r} exists but has no TaskRun logs yet"
             )
         for taskrun in taskruns:
-            _stream_taskrun_logs(namespace, taskrun, all_containers=all_containers)
+            _stream_taskrun_logs(
+                namespace, taskrun, all_containers=all_containers, tail=tail
+            )
